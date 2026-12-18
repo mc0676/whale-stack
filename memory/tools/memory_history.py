@@ -1,0 +1,132 @@
+"""Scoped history and operator actions. Only evidence still visible in the source can be returned."""
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+import memory_versions as versions
+from group_delta import memory_body, pilot_owner, BLOCK, authorized, compact, digest
+
+
+def targets(db,scope,changes):
+    seen=set()
+    for c in changes:
+        topic=c.get('topic','')
+        if c['kind']=='person':
+            suffix=('facet',topic) if topic else ('source',[e['mid'] for e in c['evidence']])
+            key='person:'+digest([c['people'][0],suffix])
+        else:
+            key=c['key']
+        if key in seen:
+            raise ValueError('conflicting change in same batch')
+        seen.add(key)
+        head=versions.latest(db,scope,key)
+        if head and (not head[3] or not topic or c['kind']!='person'):
+            raise ValueError('manual resolution required')
+        if head:
+            prior=json.loads(head[2])
+            if prior.get('manual') or not safe(db,scope,prior):
+                raise ValueError('protected profile')
+        c['key']=key
+        c['expected']=head[0] if head else 0
+
+
+def safe(db,scope,item):
+    if not item.get('evidence'):
+        return False
+    for e in item['evidence']:
+        if not authorized(db,scope,e):
+            return False
+        row=db.execute('SELECT is_admin,raw_text,user_id FROM g.messages WHERE chat_id=? AND seq=?',(scope,e['seq'])).fetchone()
+        if not row or (row[0]!=0 and not (row[0]==1 and str(row[2])==pilot_owner(scope))) or BLOCK.search(memory_body(db,scope,row[1]) or '@'):
+            return False
+    return True
+
+
+def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versions_mode=False,visible=None):
+    if not re.fullmatch(r'group:[1-9][0-9]*',scope) or not 1<=limit<=30:
+        raise ValueError('invalid selection')
+    if not key and versions_mode:
+        raise ValueError('version selection requires key')
+    sql="""SELECT rowid,key,version,kind,payload,active,recorded_at FROM whale_revision r
+        WHERE scope=? AND (?='' OR key=?) AND (?='' OR kind=?)
+        AND (? OR (active=1 AND NOT EXISTS (SELECT 1 FROM whale_revision n
+          WHERE n.scope=r.scope AND n.key=r.key AND n.version>r.version)))
+        ORDER BY """
+    sql+=("r.version DESC" if versions_mode else
+          """(SELECT MAX(CAST(json_extract(e.value,'$.ts') AS INTEGER))
+              FROM json_each(r.payload,'$.evidence') e) DESC, r.rowid DESC""")
+    seeking=bool(before)
+    count=0
+    entries=[]
+    more=False
+    for ident,k,v,t,payload,active,stamp in db.execute(sql,(scope,key,key,kind,kind,versions_mode)):
+        item=json.loads(payload)
+        if person and person not in item['people']:
+            continue
+        label=item.get('topic','')
+        if topic and topic.casefold() not in (label+' '+item['text']).casefold():
+            continue
+        if not safe(db,scope,item) or (visible is not None and not visible(item['evidence'])):
+            continue
+        count+=1
+        if seeking:
+            seeking=ident!=before
+            continue
+        if len(entries)>=limit:
+            more=True
+            continue
+        evidence=item['evidence']
+        entries.append(dict(id=ident,key=k,version=v,kind=t,active=bool(active),topic=label,
+                            text=item['text'],people=item['people'],stamp=stamp,manual=item.get('manual',False),
+                            occurred=max(e['ts'] for e in evidence),
+                            refs=[dict(mid=e['mid'],qq=e['qq'],alias=e['who']) for e in evidence]))
+    return dict(total=count,entries=entries,next=entries[-1]['id'] if more else None)
+
+
+def edit(db,scope,key,expected,op,text=''):
+    with versions.writer(db):
+        head=versions.latest(db,scope,key)
+        if not head or head[0]!=expected or not safe(db,scope,json.loads(head[2])):
+            raise ValueError('version or visibility changed')
+        if op=='undo':
+            previous=db.execute('SELECT payload FROM whale_revision WHERE scope=? AND key=? AND version=?',
+                                (scope,key,expected-1)).fetchone()
+            if previous and not safe(db,scope,json.loads(previous[0])):
+                raise ValueError('previous evidence revoked')
+            versions.revert(db,scope,key,expected)
+        elif op in ('edit','retire'):
+            item=json.loads(head[2])
+            if not head[3]:
+                raise ValueError('inactive')
+            if op=='edit':
+                if not isinstance(text,str) or not 1<=len(text.strip())<=240 or BLOCK.search(text):
+                    raise ValueError('invalid text')
+                item['text']=text.strip()
+            item['manual']=True
+            db.execute('INSERT INTO whale_revision(scope,key,version,batch,kind,payload,active) VALUES(?,?,?,?,?,?,?)',
+                       (scope,key,expected+1,'operator:'+op,head[1],compact(item),op=='edit'))
+        else:
+            raise ValueError('unknown operation')
+    return {'ok':True,'version':expected+1}
+
+
+if __name__=='__main__':
+    args=json.load(sys.stdin)
+    scope=args['chatId']
+    if not re.fullmatch(r'group:[1-9][0-9]*',scope):
+        raise ValueError('group required')
+    op=args.get('action','list')
+    file=Path(os.environ['WHALE_MEMORY_DB']).resolve()
+    mode='ro' if op=='list' else 'rw'
+    db=sqlite3.connect(file.as_uri()+'?mode='+mode,uri=True,timeout=2)
+    db.execute('ATTACH DATABASE ? AS g',(Path(os.environ['WHALE_GATEWAY_DB']).resolve().as_uri()+'?mode=ro',))
+    if op=='list':
+        key=args.get('key','')
+        result=timeline(db,scope,str(args.get('person','')),str(args.get('topic',''))[:80],
+                        key,int(args.get('before',0)),versions_mode=bool(key))
+    else:
+        result=edit(db,scope,args['key'],int(args['version']),op,args.get('text',''))
+    print(compact(result))

@@ -1,0 +1,46 @@
+{
+  "upstream": {
+    "url": ""
+  },
+  "downstream": {
+    "listen": "127.0.0.1:3010",
+    "httpPrefix": "/bridge"
+  },
+  "storage": {
+    "contextDefaultLimit": 15,
+    "contextBootstrapLimit": 12,
+    "contextMaxBytes": 3200,
+    "todayMaxBytes": 640
+  },
+  "behavior": {
+    "dryRun": true,
+    "expandQuotedForward": false,
+    "scenes": {},
+    "trigger": {
+      "attention": {
+        "enabled": false,
+        "shadow": true,
+        "anchorQQs": [],
+        "topics": [],
+        "anchorWindowMs": 180000,
+        "hourlyLimit": 2
+      }
+    },
+    "repeatEcho": {
+      "enabled": true,
+      "minSenders": 3
+    },
+    "mood": {
+      "enabled": false,
+      "judgeMode": "off"
+    }
+  },
+  "bili": {
+    "ownerMid": ""
+  },
+  "capabilityRoutes": {
+    "enabled": false,
+    "complexChars": 320
+  },
+  "models": []
+}

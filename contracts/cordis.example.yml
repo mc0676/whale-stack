@@ -1,0 +1,214 @@
+# ---------------------------------------------------------------------------
+# cordis.example.yml —— 开源示例配置（脱敏模板 / 唯一结构参考）
+# 用法：复制到 ~/.dsh/profiles/web/cordis.patch.yml 后填入本机真实值；
+#       真实配置文件严禁入库。
+# 所有 QQ 号与路径均为占位符，所有凭据均为空串或环境变量名。
+# ---------------------------------------------------------------------------
+
+- id: ui-settings-general
+  name: "@deepseek-ai/dsh-client-ui-settings-general"
+  config:
+    welcomeNoticeVersion: 2026-09-28.1
+
+# OneBot v11 接入层（连接 whale-gateway 下游 WS）
+- id: dsh-onebot
+  config:
+    mode: forward
+    url: ws://127.0.0.1:3010/onebot/v11/ws
+    accessToken: ""                 # 本机真实 token 写在 cordis.patch.yml
+    workspacePath: /data/workspace
+    adminUsers:
+      - "100000001"                 # 管理员 QQ（占位）
+    botQQ: "100000002"              # Bot QQ（占位）
+    allowAllUsers: true
+    dmPolicy: open
+    allowFrom: []
+    requireMention: true
+    interimMessages: true
+    interimRecall: false
+    newMessagePolicy: steer
+    autoSteerPolicy: all
+    textImageThreshold: 390
+    gifFramesEnabled: true
+    textImageTheme: dark
+    textImageBackground: ""
+    # Linux / WSL 中文渲染字体示例（按宿主系统实际路径调整）
+    # fontFiles:
+    #   - /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc
+    # fontFamilies:
+    #   - WenQuanYi Zen Hei
+    restrictedMemberPrefix: false
+    permissions:
+      memberTools: all
+    agentPreset: whale
+    groupPolicy: allowlist
+    groupAllowFrom:
+      - "200000001"                 # 测试群 A（占位）
+      - "200000002"                 # 测试群 B（占位）
+    wakeNamesAdmin:
+      - Bot
+    wakeNamesMember:
+      - Bot
+    wakeSkipUserIds: []             # 本机需要忽略唤醒的机器人 QQ 列表
+    inboxQueueEnabled: true
+    inboxQueueDelayMs: 8000
+    notices:
+      queue: false
+      steerAccepted: false
+      answerAccepted: false
+    replyCountsAsMention: true
+    atAllCountsAsMention: true
+
+# 自研插件挂载（请替换为实际绝对路径）
+- insert:
+    - id: whale-qzone
+      name: <DSH_HOME>/plugins/dsh-whale-qzone/lib/index.js
+
+- insert:
+    - id: whale-groups
+      name: <DSH_HOME>/plugins/dsh-whale-groups/lib/index.js
+
+- insert:
+    - id: bridge-context
+      name: <WHALE_GATEWAY_DIR>/adapters/dsh-bridge-context/index.js
+      config:
+        bridgeUrl: http://127.0.0.1:3010/bridge
+        timeoutMs: 350
+        limit: 15
+        extraGuidance: ""
+        # 可按角色覆盖运行时提示与近因锚点：
+        # turnAnchor: |
+        #   - 短句先落，不抢话，不写解释性括号。
+        # runtimeRules: |
+        #   ## 运行工具、查梗与协作规范
+        #   ...
+        # worldContext: |
+        #   ## 边界、信息保密与各渠道节奏
+        #   ...
+
+# 密码墙由反向代理负责，DSH 侧关闭避免重复
+- id: web-password-auth
+  disabled: true
+
+# 自进化插件：只提方案，不自动改代码
+- id: self-evolve
+  config:
+    mode: propose
+    observation:
+      toolFailureThreshold: 3
+      repeatThreshold: 3
+      requestErrorThreshold: 3
+      windowMs: 300000
+    proposal:
+      maxProposalsPerTrigger: 1
+      maxEpisodesPerProposal: 5
+      maxPromptChars: 24000
+      maxTokens: 2000
+    validation:
+      maxTrialMs: 30000
+      maxToolCalls: 20
+      maxTrialSteps: 12
+      maxTrialTokens: 8000
+
+- id: dsh-context
+  name: dsh-context
+  config:
+    defaultOverviewRange: 30d
+
+# ── whale preset：轻量化按需版（面向聊天场景）
+- insert:
+    - id: preset-whale
+      name: "@deepseek-ai/dsh-agent-preset"
+      config:
+        id: whale
+        order: 2
+        name: 工作版（轻量按需）
+        description: 带共享记忆的轻量按需版本
+        plugins:
+          - id: persona
+            name: "@deepseek-ai/dsh-persona"
+            config:
+              prefix: You are an AI agent powered by {{model}}.
+          - id: agent-instructions
+            name: "@deepseek-ai/dsh-agent-instructions"
+            config:
+              maxBytes: 8192
+          - id: time-context
+            name: "@deepseek-ai/dsh-time-context"
+          - id: tool-bash
+            name: "@deepseek-ai/dsh-tool-bash"
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: "@deepseek-ai/dsh-tool-fs"
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: "@deepseek-ai/dsh-compaction-basic"
+              - id: command-compact
+                name: "@deepseek-ai/dsh-command-compact"
+              - id: tool-result-pruner
+                name: "@deepseek-ai/dsh-compaction-tool-result-pruner"
+                config:
+                  thresholdChars: 4096
+                  headChars: 2048
+                  tailChars: 1024
+          - id: whale-memory
+            name: <DSH_HOME>/plugins/dsh-whale-memory/lib/index.js
+
+# ── 外部 LLM 通道（示意，baseURL 与 key 均为占位）
+- id: llm-pi-ai
+  config:
+    providers:
+      example-provider:
+        displayName: Example Provider
+        apiKeyEnv: PROVIDER_API_KEY
+        api: openai-completions
+        baseURL: https://api.example.com/v1
+        models:
+          - id: example-large
+            name: Example Large
+            contextWindow: 200000
+          - id: example-fast
+            name: Example Fast
+            contextWindow: 128000
+
+- id: agent-default-model
+  config:
+    provider: example-provider
+    model: example-fast
+
+- id: agent-preset-registry
+  name: "@deepseek-ai/dsh-agent-preset-registry"
+  config:
+    default: standard
+    selectedDefault: whale
+
+- id: chinese-thinking-mode
+  disabled: true
+
+# 账号登录版与 API key 版重复，只保留其一
+- id: llm-deepseek-account
+  disabled: true
+
+# 视觉镜像 provider 会注册空模型列表，关闭；看图工具不受影响
+- id: modlens
+  config:
+    visionProvider: false
+
+# 按需关闭的重型内置扩展
+- id: memewiki
+  disabled: true
+
+- id: tool-agent-team
+  disabled: true
+
+- id: workspace-dependencies
+  disabled: true
+
+- id: cordis-inspect-providers
+  disabled: true

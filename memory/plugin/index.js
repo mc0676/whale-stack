@@ -1,0 +1,273 @@
+// dsh-whale-memory —— 给服务器上每一个会话挂一段「共享记忆」。
+// 2026-11-29 优化版：
+//   1) 经 agent.ctx.systemPrompt.context 注入召回记忆（修复 dsh-agent-loop 0.2.2 丢弃 source.kind='runtime-context' 自定义消息的问题）。
+//   2) 跳过 plugin:dsh-bridge-context 注入的增量上下文消息，确保图召回 query 只取当前真发言。
+//   3) 移除每步同步写 recall-debug.log（改走 ctx.logger.info）。
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+export const name = 'dsh-whale-memory'
+import { registerMemory } from './memory-tool.mjs'
+export const inject = ['systemPrompt', 'tools']
+
+const HOME = os.homedir()
+const DSH_HOME = process.env.DSH_HOME || path.join(HOME, '.dsh')
+const MEM_FILE = path.join(DSH_HOME, 'persona-card.md')
+const MEM_CAP = 8000
+const RECALL_SCRIPT = path.join(DSH_HOME, 'memory', 'memory_graph.py')
+// 可信私聊白名单：环境变量逗号分隔；缺省空集 → 私聊一律按 group scope
+const TRUSTED = new Set((process.env.WHALE_TRUSTED_QQS || '').split(',').map(s => s.trim()).filter(Boolean))
+
+const RECALL_TOPK = 3
+const RECALL_MIN_QUERY = 4
+const RECALL_COOLDOWN_MS = 60_000
+const RECALL_ID_COOLDOWN_MS = 15 * 60_000
+const RECALL_STOPWORDS = new Set(['我们','你们','他们','她们','什么','怎么','为什么','是不是','没有','这个','那个','觉得','感觉','刚才','现在','已经','但是','因为','所以','如果','可以','不是','这里','那里','哈哈','哈哈哈','呜呜','啊啊','那个啥','怎么说','干嘛'])
+
+const run = promisify(execFile)
+const lastRecall = new Map() // sessionKey -> { text, recallText, ts }
+const recentRecallIds = new Map() // sessionKey -> Map<id, ts>
+const recallBySession = new Map() // sessionKey -> string (for systemPrompt.context)
+
+function cleanRecallQuery(raw) {
+  return String(raw || '')
+    .replace(/\[引用[^\]]*\]/g, ' ')
+    .replace(/\[(?:图片|表情包|动画表情|语音[^\]]*|视频|文件|卡片)\]/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/[\s\p{P}\p{S}]+/gu, ' ')
+    .trim()
+}
+
+function extractRecallTokens(q) {
+  const toks = new Set()
+  for (const m of String(q || '').toLowerCase().matchAll(/[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}/gu)) {
+    const w = m[0]
+    if (/^[a-z0-9]+$/.test(w)) {
+      if (!RECALL_STOPWORDS.has(w)) toks.add(w)
+    } else if (w.length <= 4) {
+      if (!RECALL_STOPWORDS.has(w)) toks.add(w)
+    } else {
+      for (let i = 0; i <= w.length - 2; i++) {
+        const bg = w.slice(i, i + 2)
+        if (!RECALL_STOPWORDS.has(bg)) toks.add(bg)
+      }
+    }
+  }
+  return toks
+}
+
+function filterRelevantHits(hits, query, sessionKey, now) {
+  const toks = extractRecallTokens(query)
+  let seen = recentRecallIds.get(sessionKey)
+  if (!seen) {
+    seen = new Map()
+    recentRecallIds.set(sessionKey, seen)
+  }
+  for (const [id, ts] of seen) {
+    if (now - ts >= RECALL_ID_COOLDOWN_MS) seen.delete(id)
+  }
+  const kept = []
+  for (const m of hits) {
+    if (!m || typeof m.content !== 'string') continue
+    if (m.id != null && seen.has(m.id)) continue
+    const hay = (m.content + ' ' + (m.context || '')).toLowerCase()
+    const tokenHit = toks.size === 0 || [...toks].some(t => hay.includes(t))
+    const highScore = Number(m.score) >= 0.08
+    if (!tokenHit && !highScore) continue
+    kept.push(m)
+    if (m.id != null) seen.set(m.id, now)
+  }
+  if (recentRecallIds.size > 200) recentRecallIds.delete(recentRecallIds.keys().next().value)
+  return kept
+}
+
+function readFileCapped(file, cap) {
+  try {
+    const s = fs.readFileSync(file, 'utf8').trim()
+    return s.length > cap ? s.slice(-cap) : s
+  } catch { return '' }
+}
+
+export function memoryText() {
+  return readFileCapped(MEM_FILE, MEM_CAP)
+}
+
+/** 提取本轮最后一条真用户发言（跳过 runtime-context 与桥增量上下文）。 */
+function lastUserText(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || m.role !== 'user') continue
+    const sk = m.source?.kind
+    if (sk === 'runtime-context' || sk === 'plugin:dsh-bridge-context') continue
+    const text = (m.content || [])
+      .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+      .map(b => b.text)
+      .join('\n')
+      .trim()
+    if (text) {
+      const match = text.match(/<user_message[^>]*>([\s\S]*?)<\/user_message>/)
+      if (match && match[1] != null) {
+        return match[1].replace(/@\d+/g, '').trim()
+      }
+      return text
+    }
+  }
+  return ''
+}
+
+function glyph(text) {
+  const t = text.replace(/\s+/g, ' ').trim()
+  return t.length <= 90 ? t : t.slice(0, 90) + '…'
+}
+
+async function recallMemory(query, scope = 'group') {
+  try {
+    const trustedPriv = /^private:[1-9]\d+$/.test(scope) ? scope.slice(8)
+      : scope === 'bili:owner' && TRUSTED.size ? [...TRUSTED][0] : ''
+    const { stdout } = await run(
+      'python3',
+      [RECALL_SCRIPT, 'recall', query, '--topk', String(RECALL_TOPK), '--scope', scope, '--json'],
+      { timeout: 8_000, maxBuffer: 1 << 20,
+        env: {...process.env, WHALE_VERIFIED_PRIVATE_QQ: trustedPriv, WHALE_RECALL_LONG_ONLY: '1'} }
+    )
+    const list = JSON.parse(stdout || '[]')
+    if (!Array.isArray(list)) return []
+    // score 是 PPR 概率质量，随图规模稀释（节点越多值越小），不做固定阈值过滤；
+    // recall 内部已在无种子/PPR 全零时返回空，这里只要 content 合法即可。
+    return list.filter(m => m && typeof m.content === 'string')
+  } catch { return [] }
+}
+
+function formatRecall(hits) {
+  if (!hits.length) return ''
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim()
+  const tag = (m) => (m.created_at ? `[${String(m.created_at).slice(0, 10)}] ` : '')
+  const top = hits[0]
+  const rest = hits.slice(1, RECALL_TOPK)
+  // 最贴切 1 条：带日期与完整细节；其余仅列 1 行要点
+  let detail = '重点：' + tag(top) + clean(top.content)
+  if (top.context) detail += '\n细节：' + clean(top.context)
+  let restTxt = ''
+  if (rest.length) {
+    restTxt = '\n其余：\n' + rest.map(m => '- ' + tag(m) + clean(m.content).slice(0, 72)).join('\n')
+  }
+  return '[记忆] 你想到了这些：\n' + detail + restTxt + '\n（仅与当前话题直接相关时自然带过，无关则完全忽略，不生硬转折。）'
+}
+
+// sessionId -> chatId（onebot-group-<qq> / onebot-private-<qq> / bili:owner）
+function chatIdOfKey(key) {
+  const k = String(key || '')
+  const g = k.match(/^onebot-group-(\d+)(?:-|$)/)
+  if (g) return 'group:' + g[1]
+  const p = k.match(/^onebot-private-(\d+)(?:-|$)/)
+  if (p) return 'private:' + p[1]
+  if (/^bili-whale-(?:chat|night)(?:-|$)/.test(k) && TRUSTED.size) return 'bili:owner'
+  return ''
+}
+
+export function apply(ctx, rawConfig = {}) {
+  const bindMemory = registerMemory(ctx, DSH_HOME, process.env.WHALE_GATEWAY_DB || path.join(HOME,'whale-gateway','data','gateway.db'), undefined, rawConfig)
+  const cfg = { bridgeUrl: 'http://127.0.0.1:3010/bridge', accessToken: '', ...rawConfig };
+  const base = String(cfg.bridgeUrl).replace(/\/+$/, '');
+  const skipStrangerPriv = cfg.skipStrangerPrivateRecall ?? (process.env.WHALE_SKIP_STRANGER_PRIVATE_RECALL === '1')
+
+  // 召回文本或跳过原因上报到桥（注入检视器展示；fire-and-forget，失败静默）
+  function reportRecall(chatId, sessionId, text, mid, skippedReason = '') {
+    if (!chatId || (!text && !skippedReason)) return
+    try {
+      const headers = { 'Content-Type': 'application/json' }
+      if (cfg.accessToken) headers.Authorization = 'Bearer ' + cfg.accessToken
+      fetch(base + '/report/memory', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ chatId, sessionId, text: text || '', mid: mid || '', skippedReason, ts: Date.now() }),
+        signal: AbortSignal.timeout(500),
+      }).catch(() => {})
+    } catch { /* ignore */ }
+  }
+
+  ctx.effect(() => ctx.systemPrompt.section({
+    name: 'whale:persona-card',
+    order: 60,
+    interpolate: false,
+    text: () => memoryText(),
+  }), 'whale.persona.section')
+
+  if (typeof ctx.systemPrompt?.context === 'function') {
+    ctx.effect(() => ctx.systemPrompt.context({
+      name: 'whale:memory-recall',
+      order: 905,
+      interpolate: false,
+      text: (c) => {
+        const sid = String(c?.session?.id ?? c?.agent?.session?.id ?? c?.agent?.id ?? '')
+        return recallBySession.get(sid) || ''
+      },
+    }), 'whale.memory.context')
+  }
+
+  const lastTurnBySession = new Map()
+
+  ctx.effect(() => ctx.on('agent/pre-step', async ({ agent, signal, turn }, next) => {
+    const decision = await next()
+    if (!decision || decision.kind !== 'enter' || signal?.aborted) return decision
+    const key = String((agent && agent.session && agent.session.id) || (agent && agent.id) || '')
+    if (key && Number.isInteger(turn)) {
+      if (lastTurnBySession.get(key) === turn) return decision
+      lastTurnBySession.set(key, turn)
+      if (lastTurnBySession.size > 200) lastTurnBySession.delete(lastTurnBySession.keys().next().value)
+    }
+    const list = Array.isArray(decision.messages) ? decision.messages : []
+    const query = lastUserText(list)
+    const senderMessage=list.findLast(m=>m?.source?.kind==='plugin:dsh-onebot'&&m.role==='user')
+    const mid=senderMessage?.content?.find(b=>b?.type==='text'&&b.text?.includes('<user_message'))?.text?.match(/<user_message\b[^>]*\bmid="(-?\d+)"/)?.[1]
+    bindMemory(agent)
+
+    const cleanedQuery = cleanRecallQuery(query)
+    const chatForSkip = chatIdOfKey(key)
+    if (!cleanedQuery || cleanedQuery.length < RECALL_MIN_QUERY) {
+      if (key) recallBySession.delete(key)
+      if (chatForSkip) reportRecall(chatForSkip, key, '', mid, '查询过短(<4字)')
+      return decision
+    }
+
+    const now = Date.now()
+    const prev = lastRecall.get(key)
+    if (prev && now - prev.ts < RECALL_COOLDOWN_MS && prev.text === query) {
+      recallBySession.set(key, prev.recallText || '')
+      if(mid)reportRecall(chatIdOfKey(key),key,prev.recallText,mid)
+      return decision
+    }
+
+    const chat = chatIdOfKey(key)
+    if (skipStrangerPriv && chat?.startsWith('private:') && !TRUSTED.has(chat.slice(8))) {
+      if (key) recallBySession.delete(key)
+      reportRecall(chat, key, '', mid, '陌生私聊跳过群记忆')
+      return decision
+    }
+    const scope = (chat?.startsWith('private:') && TRUSTED.has(chat.slice(8))) || (chat === 'bili:owner' && TRUSTED.size) ? chat : 'group'
+    const rawHits = await recallMemory(cleanedQuery, scope)
+    const hits = filterRelevantHits(rawHits, cleanedQuery, key, now)
+    const recallText = formatRecall(hits)
+    recallBySession.set(key, recallText)
+    lastRecall.set(key, { text: query, recallText, ts: now })
+
+    // 上报召回文本或跳过原因到桥（注入检视器展示；fire-and-forget）
+    if (chat) {
+      const skipWhy = hits.length ? '' : (rawHits.length ? '相关性过滤未命中' : '图谱无命中')
+      try { reportRecall(chat, key, recallText, mid, skipWhy) } catch { /* ignore */ }
+    }
+    if (lastRecall.size > 200) lastRecall.delete(lastRecall.keys().next().value)
+    if (recallBySession.size > 200) recallBySession.delete(recallBySession.keys().next().value)
+
+    try {
+      if (hits.length === 0) ctx.logger?.info?.('[whale-memory] 召回 0 条 | ' + glyph(query))
+      else ctx.logger?.info?.('[whale-memory] 召回 ' + hits.length + ' 条 ' + hits.map(h => '#' + h.id).join(',') + ' | ' + glyph(query))
+    } catch { /* ignore */ }
+
+    return decision
+  }), 'whale.memory.hook')
+}

@@ -1,0 +1,28 @@
+{
+  "name": "whale-gateway",
+  "version": "0.2.0",
+  "description": "General-purpose OneBot v11 enhancement gateway & context bridge (decoupled inbound preprocessing, SQLite delta context, audit logging, and fault tolerance).",
+  "type": "module",
+  "main": "src/index.mjs",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "dry": "node src/index.mjs --dry",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "onebot",
+    "onebot-v11",
+    "qq",
+    "gateway",
+    "proxy",
+    "chatbot",
+    "dsh"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}

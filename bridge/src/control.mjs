@@ -1,0 +1,390 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import {createHash,randomUUID,timingSafeEqual} from 'node:crypto'
+import {EMOTIONS,DRIVES,BONDS,RESIDUALS,DIM_CN,BASELINES,AFTERMATH} from './mood.mjs'
+
+const groups={A:EMOTIONS,B:DRIVES,C:BONDS,D:RESIDUALS}
+const templates={A1:'即时 · 随回合回落',A2:'即时 · 阈值放大',B1:'驱力 · 随时间积累',B2:'驱力 · 活动与恢复',C1:'关系 · 按人维持',C2:'关系 · 缓慢回落',D1:'残余 · 长效衰减',D2:'残余 · 保持至解除'}
+const desc={desire:'亲近的欲望',fatigue:'疲劳程度',guard:'戒备程度',curiosity:'对新信息的兴趣',intimacy:'关系亲密程度',attachment:'对特定对象的依恋',companionship:'陪伴的满足程度',knot:'未解的负面经历',burnout:'持续耗竭',afterglow:'愉快经历的余韵'}
+const defaults=Object.entries(groups).flatMap(([g,list])=>list.map((id,i)=>({id,name:DIM_CN[id],description:AFTERMATH[id]||desc[id]||DIM_CN[id],template:g+(g==='B'?'2':'1'),baseline:BASELINES[id]??0,threshold:90,speed:1,show:g==='A'&&i<5,enabled:true})))
+const string=(v,n)=>typeof v==='string'&&v.length<=n
+const check=ok=>{if(!ok) throw Error('invalid')}
+const validGroup=s=>/^group:[1-9]\d{0,19}$/.test(s)
+const sha=s=>createHash('sha256').update(s).digest('hex')
+const day=86400000
+const unique=(a,k)=>new Set(a.map(x=>x[k])).size===a.length
+function validate(c,prior){
+  check(c && string(c.persona,8000) && c.persona.trim() && Array.isArray(c.dims)&&c.dims.length<=64)
+  check(c.scenes&&c.rules&&c.aliases&&!Array.isArray(c.scenes)&&!Array.isArray(c.rules)&&!Array.isArray(c.aliases))
+  const dims=c.dims
+  check(unique(dims,'id')&&unique(dims.filter(x=>x.enabled),'name'))
+  for(const d of dims){
+    check(/^[a-z][a-z0-9_]{0,29}$/.test(d.id)&&!(d.id in Object.prototype)&&Object.hasOwn(templates,d.template))
+    check(string(d.name,16)&&d.name.trim()&&string(d.description,100)&&typeof d.show==='boolean'&&typeof d.enabled==='boolean')
+    check([d.baseline,d.threshold].every(n=>Number.isInteger(n)&&n>=0&&n<=100)&&Number.isFinite(d.speed)&&d.speed>=0&&d.speed<=5)
+  }
+  for(const d of prior.dims)check(dims.some(x=>x.id===d.id&&x.template[0]===d.template[0]))
+  check(dims.some(d=>d.enabled&&d.template[0]==='A')&&dims.filter(d=>d.enabled).length<=32)
+  for(const [id,p] of Object.entries(c.scenes)){
+    check(validGroup(id)&&string(p.name??'',64)&&string(p.note??'',360)&&/^(?:[1-9]\d{0,19})?$/.test(p.ownerQQ??''))
+  }
+  check(c.rules.global)
+  for(const [id,r] of Object.entries(c.rules)){
+    check(id==='global'||validGroup(id))
+    for(const k of ['enabled','at','reply','keyword'])check(typeof r[k]==='boolean')
+    for(const [k,max] of Object.entries({rate:1,cooldownMs:86400000,hourly:500,consecutive:30,pauseMs:86400000})){
+      check(Number.isFinite(r[k])&&r[k]>=0&&r[k]<=max&&(k==='rate'||Number.isInteger(r[k])))
+    }
+  }
+  check(string(c.prefix,8)&&c.prefix.trim()&&Object.keys(c.aliases).length<=64)
+  for(const [k,v] of Object.entries(c.aliases))check(/^[\p{L}\d_-]{1,24}$/u.test(k)&&!(k in Object.prototype)&&['dive','cruise','drift','toggle','reset','sonar','help'].includes(v))
+  check(Buffer.byteLength(JSON.stringify(c))<96000)
+}
+export class Control {
+  constructor(bridge){
+    this.b=bridge
+    this.db=bridge.storage.db
+    this.recent=new Map()
+    this.recalls=new Map()
+    this.running=new Map()
+    this.decisions=new Map()
+    this.names=new Map()
+    this.limits=new Map()
+    this.file=bridge.runtimePaths.personaPath
+    this.keyFile=bridge.cfg.storage.dbPath+'.operator.sha256'
+    if(!this.db?.exec){this.version=0;this.config={dims:defaults,rules:{global:{}}};this.dims=defaults;return}
+    this.db.exec('CREATE TABLE IF NOT EXISTS console_versions(id INTEGER PRIMARY KEY,at INTEGER,body TEXT);CREATE TABLE IF NOT EXISTS console_drafts(id TEXT PRIMARY KEY,base INTEGER,at INTEGER,body TEXT);CREATE TABLE IF NOT EXISTS console_balance(id INTEGER PRIMARY KEY,provider TEXT,currency TEXT,amount REAL,at INTEGER,source TEXT);CREATE TABLE IF NOT EXISTS console_turns(trace TEXT PRIMARY KEY,chat TEXT,at INTEGER,body TEXT)')
+    this.loadTurns()
+    const current=this.db.prepare('SELECT * FROM console_versions ORDER BY id DESC LIMIT 1').get()
+    const {behavior:b}=bridge.cfg,t=b.trigger??{},p=t.randomPoke??{},cmd=b.commands??{}
+    this.version=current?.id||0
+    this.config=current?JSON.parse(current.body):{dims:structuredClone(defaults),scenes:b.scenes??{},prefix:cmd.prefix||'!',aliases:cmd.aliases||{},
+      rules:{global:{enabled:p.enabled!==false,at:t.at!==false,reply:t.reply!==false,keyword:true,rate:p.rate??0.03,cooldownMs:p.cooldownMs??300000,hourly:0,consecutive:0,pauseMs:0}}}
+    this.sync()
+  }
+  sync(){
+    const c=this.config
+    this.dims=c.dims.filter(d=>d.enabled)
+    this.b.mood.defs=Object.fromEntries(this.dims.map(d=>[d.id,d]))
+    if(this.version){
+      this.b.cfg.behavior.scenes=c.scenes
+      Object.assign(this.b.cfg.behavior.commands,{prefix:c.prefix,aliases:c.aliases})
+    }
+  }
+  ids(g){return this.dims.filter(d=>d.template[0]===g).map(d=>d.id)}
+  readCard(){try{return fs.readFileSync(this.file,'utf8')}catch{return ''}}
+  authorize(){
+    return true
+  }
+  current(){return {...this.config,persona:this.readCard()}}
+  edit(action,data){
+    if(action==='config'){
+      const row=data.id?this.db.prepare('SELECT body FROM console_versions WHERE id=?').get(data.id):null
+      return {version:this.version,original:sha(JSON.stringify(this.current())),templates,config:row?JSON.parse(row.body):this.current(),
+        versions:this.db.prepare('SELECT id,at FROM console_versions ORDER BY id DESC LIMIT 40').all(),
+        drafts:this.db.prepare('SELECT id,at,base FROM console_drafts ORDER BY at DESC LIMIT 8').all()}
+    }
+    const live=this.current()
+    if(action==='draft'){
+      check(data.base===this.version && data.original===sha(JSON.stringify(live)))
+      validate(data.config,this.config)
+      const id=randomUUID()
+      this.db.prepare('DELETE FROM console_drafts WHERE at<?').run(Date.now()-day*7)
+      this.db.prepare('INSERT INTO console_drafts VALUES(?,?,?,?)').run(id,this.version,Date.now(),JSON.stringify({config:data.config,original:data.original}))
+      return {id}
+    }
+    const row=this.db.prepare('SELECT * FROM console_drafts WHERE id=?').get(data.id)
+    check(row&&row.base===this.version)
+    const {config,original}=JSON.parse(row.body)
+    check(original===sha(JSON.stringify(live)))
+    if(action==='preview')return {config,live}
+    check(action==='publish'&&data.confirm===true)
+    validate(config,this.config)
+    const changed=live.persona!==config.persona
+    const saveCard=value=>{
+      const target=fs.realpathSync(this.file)
+      const tmp=target+'.'+randomUUID()
+      const stat=fs.statSync(target)
+      try{
+        fs.writeFileSync(tmp,value,{flag:'wx',mode:0o600})
+        if(process.getuid?.()===0)fs.chownSync(tmp,stat.uid,stat.gid)
+        fs.chmodSync(tmp,stat.mode&0o777)
+        fs.renameSync(tmp,target)
+      }finally{fs.rmSync(tmp,{force:true})}
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    let saved=false
+    try{
+      const add=this.db.prepare('INSERT INTO console_versions(at,body) VALUES(?,?)')
+      if(!this.version)add.run(Date.now(),JSON.stringify(live))
+      const result=add.run(Date.now(),JSON.stringify(config))
+      if(changed){saveCard(config.persona);saved=true}
+      this.db.prepare('DELETE FROM console_drafts WHERE id=?').run(row.id)
+      this.db.exec('COMMIT')
+      this.config=config;this.version=Number(result.lastInsertRowid)
+    }catch(e){
+      this.db.exec('ROLLBACK')
+      if(saved)saveCard(live.persona)
+      throw e
+    }
+    this.sync()
+    return {version:this.version}
+  }
+
+  rules(chat){return this.config.rules[chat]??this.config.rules.global}
+  eligible(chat,now){
+    const r=this.rules(chat)
+    const history=(this.limits.get(chat)??[]).filter(t=>now-t<3600000)
+    if(r.hourly&&history.length>=r.hourly)return false
+    if(r.consecutive&&r.pauseMs&&history.length>=r.consecutive&&now-history.at(-1)<r.pauseMs){
+      const tail=history.slice(-r.consecutive)
+      if(tail.every((v,i)=>!i||v-tail[i-1]<r.pauseMs))return false
+    }
+    return true
+  }
+  decide(chat,mid,trig){
+    if(!mid)return
+    this.decisions.set(chat+'/'+mid,{reason:trig.reason||'未唤醒',triggered:!!trig.triggered,auto:!!trig.randomPoke||trig.reason==='attention'})
+    if(this.decisions.size>1500)this.decisions.delete(this.decisions.keys().next().value)
+  }
+  values(actor){
+    return Object.fromEntries(this.dims.map(d=>[d.id,d.template[0]==='C'?
+      (actor?this.b.mood.getScope('bond:'+actor)[d.id]?.value??d.baseline:null):
+      this.b.mood.get('global',d.id).value]))
+  }
+  recall(chat,sid,mid,text){
+    if(!mid||!sid||!chat||!text)return
+    const key=JSON.stringify([chat,sid,String(mid)])
+    const t=[...this.recent.values()].reverse().find(r=>r.chat===chat&&r.sid===sid&&r.mid===String(mid))
+    if(t){t.sections.recall=text.slice(0,6000);t.recallSkip='';this.saveTurn(t)}
+    else this.recalls.set(key,{text:text.slice(0,6000),at:Date.now()})
+    if(this.recalls.size>64)this.recalls.delete(this.recalls.keys().next().value)
+  }
+  recallSkip(chat,sid,mid,reason){
+    if(!chat||!reason)return
+    const skip=String(reason).slice(0,120)
+    const t=[...this.recent.values()].reverse().find(r=>r.chat===chat&&(!sid||r.sid===sid)&&(!mid||r.mid===String(mid)))
+    if(t){t.recallSkip=skip;this.saveTurn(t)}
+    else if(sid&&mid){
+      const key=JSON.stringify([chat,sid,String(mid)])
+      this.recalls.set(key,{skip,at:Date.now()})
+      if(this.recalls.size>64)this.recalls.delete(this.recalls.keys().next().value)
+    }
+  }
+  recordRequest(traceId,raw){
+    const t=this.recent.get(traceId)
+    if(!t||!raw)return
+    if(Array.isArray(raw.requests))t.requests=raw.requests
+    if(raw.diagnostics)t.diagnostics=raw.diagnostics
+    if(raw.layers)t.layers=raw.layers
+    if(raw.moodChars!=null)t.moodChars=raw.moodChars
+    if(raw.attention!==undefined)t.attention=raw.attention
+    this.saveTurn(t)
+  }
+  loadTurns(){
+    if(!this.db?.prepare)return
+    try{
+      const cutoff=Date.now()-day
+      this.db.prepare('DELETE FROM console_turns WHERE at<?').run(cutoff)
+      const rows=this.db.prepare('SELECT body FROM console_turns WHERE at>=? ORDER BY at ASC LIMIT 256').all(cutoff)
+      for(const r of rows){
+        const t=JSON.parse(r.body)
+        if(t?.trace){t.ended=true;this.recent.set(t.trace,t)}
+      }
+    }catch{}
+  }
+  saveTurn(t){
+    if(!t?.trace||!this.db?.prepare)return
+    try{
+      this.db.prepare('INSERT INTO console_turns(trace,chat,at,body) VALUES(?,?,?,?) ON CONFLICT(trace) DO UPDATE SET chat=excluded.chat,at=excluded.at,body=excluded.body')
+        .run(t.trace,String(t.chat||''),Number(t.at)||Date.now(),JSON.stringify(t))
+      this.db.prepare('DELETE FROM console_turns WHERE at<? OR trace NOT IN (SELECT trace FROM console_turns ORDER BY at DESC LIMIT 256)').run(Date.now()-day)
+    }catch{}
+  }
+  start(chat,mid,trace,sections,sid,reason,actor){
+    for(const [id,t] of this.recent)if(Date.now()-t.at>=day)this.recent.delete(id)
+    if(!trace||this.recent.has(trace))return
+    const d=this.decisions.get(chat+'/'+mid)
+    const t={trace,chat,mid:String(mid),sid,at:Date.now(),version:this.version,reason:reason||d?.reason,actor,
+      auto:d?.auto||['random_poke','attention'].includes(reason),status:'已准备',replies:[],changes:{},
+      values:this.values(actor),labels:Object.fromEntries(this.dims.map(d=>[d.id,d.name])),
+      sections:Object.fromEntries(['sceneProfile','annotationText','direct','background','dayText'].map(k=>[k,sections[k]]))}
+    const key=JSON.stringify([chat,sid,String(mid)])
+    const pending=this.recalls.get(key)
+    if(pending&&Date.now()-pending.at<30000){
+      if(pending.text)t.sections.recall=pending.text
+      if(pending.skip)t.recallSkip=pending.skip
+    }
+    this.recalls.delete(key)
+    this.recent.set(trace,t)
+    if(this.recent.size>256)this.recent.delete(this.recent.keys().next().value)
+    this.saveTurn(t)
+  }
+  adopt(body){
+    const t=this.recent.get(body.traceId)
+    if(!t||t.chat!==body.chatId||t.mid!==String(body.mid)||t.adopted)return
+    t.adopted=true;t.adoptedAt=Date.now();if(!t.ended&&!t.replies.length)t.status='已采用'
+    t.mood=string(body.moodText,3000)?body.moodText:''
+    if(!t.ended)this.running.set(t.chat,t.trace)
+    this.saveTurn(t)
+  }
+  stop(body){
+    const t=this.recent.get(body.traceId)
+    if(!t||t.chat!==body.chatId||t.mid!==String(body.mid))return
+    if(this.running.get(t.chat)===t.trace)this.running.delete(t.chat)
+    t.ended=true;t.endedAt=Date.now()
+    if(!t.replies.length&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
+    this.saveTurn(t)
+  }
+  hasActiveTurn(chat, now = Date.now()) {
+    const run = this.recent.get(this.running.get(chat));
+    if (run && !run.ended && now - run.at < 180_000) return true;
+    for (const t of this.recent.values()) {
+      if (t.chat === chat && !t.ended && !t.endedAt && now - t.at < 180_000) return true;
+    }
+    return false;
+  }
+  outgoing(chat,reply){
+    const t=this.recent.get(this.running.get(chat))
+    if(t&&!t.ended&&Date.now()-t.at<300000)return t.trace
+    if(reply){
+      const exact=this.b.turnTrace.find(chat,String(reply))
+      if(exact&&this.recent.has(exact.traceId))return exact.traceId
+    }
+    if(!reply&&String(chat).startsWith('bili:')){
+      return [...this.recent.values()].reverse().find(r=>r.chat===chat&&Date.now()-r.at<300000&&!r.replies.length)?.trace||null
+    }
+    return null
+  }
+  result(info,mid,success){
+    const t=this.recent.get(info.trace)
+    if(!t||t.chat!==info.chatId)return
+    if(!success){if(!t.replies.length)t.status='发送失败';return}
+    if(t.auto&&!t.replies.length){
+      const now=Date.now()
+      this.limits.set(t.chat,[...(this.limits.get(t.chat)||[]).filter(x=>now-x<3600000),now].slice(-500))
+    }
+    t.sentAt??=info.ts;t.confirmedAt=Date.now()
+    t.status='已回复'
+    if(mid&&!t.replies.includes(String(mid)))t.replies.push(String(mid))
+    this.saveTurn(t)
+  }
+  change(trace,dim,before,after,reason){
+    const t=this.recent.get(trace)
+    if(!t||before===after)return
+    const from=t.changes[dim]?.before??before
+    t.changes[dim]={before:from,after,delta:after-from,reason}
+    this.saveTurn(t)
+  }
+  tick(){
+    for(const d of this.dims){
+      if(d.template==='C1'||d.template==='D2')continue
+      const scopes=d.template==='C2'?this.b.mood.db.prepare("SELECT scope FROM mood_state WHERE dim=? AND scope LIKE 'bond:%'").all(d.id).map(x=>x.scope):['global']
+      for(const scope of scopes){
+        const m=this.b.mood,v=Number(m.get(scope,d.id).value)
+        if(d.template==='B1')m.setValue(scope,d.id,Math.min(100,v+d.speed))
+        else if(d.speed&&v>d.baseline){
+          const scale=d.template==='D1'||d.template==='C2'?0.01:0.05
+          m.setValue(scope,d.id,Math.max(d.baseline,v-Math.ceil(v*scale*d.speed)))
+        }
+        const next=m.get(scope,d.id).value
+        if(v!==next)m.stmts.insertEvent.run(Date.now(),scope,d.id,v,next,next-v,'定时变化',null,null,'decay')
+      }
+    }
+  }
+  async namesFromQQ(){
+    const requests=[['get_group_list','group','group_id'],['get_friend_list','private','user_id']]
+    await Promise.all(requests.map(async ([method,type,key])=>{
+      const result=await this.b.callUpstream(method,{},2800).catch(()=>null)
+      if(Array.isArray(result))for(const row of result){
+        const label=type==='group'?row.group_name:(row.nickname||row.remark)
+        if(label&&row[key])this.names.set(type+':'+row[key],String(label).slice(0,64))
+      }
+    }))
+    return {count:this.names.size}
+  }
+  async strangerName(qq){
+    const uid=String(qq||'').trim()
+    if(!/^[1-9]\d*$/.test(uid))return ''
+    const key='private:'+uid
+    if(this.names.has(key))return this.names.get(key)||''
+    if(!this.b.upstreamConnected||this.b.cfg?.behavior?.dryRun)return ''
+    try{
+      const res=await this.b.callUpstream('get_stranger_info',{user_id:Number(uid)},2000)
+      const obj=res?.data&&typeof res.data==='object'?res.data:res
+      const nick=String(obj?.nickname||'').trim().slice(0,64)
+      this.names.set(key,nick)
+      return nick
+    }catch{return ''}
+  }
+  label(t){
+    const key=String(t.id).includes(':')?t.id:t.type+':'+t.id
+    return this.config.scenes[key]?.name||this.names.get(key)||
+      (key.startsWith('group:')?this.b.sceneFacts.groups.get(key)?.name:'')||
+      (key.startsWith('private:')?this.db.prepare("SELECT nick FROM messages WHERE chat_id=? AND is_bot=0 AND nick IS NOT NULL AND nick!='' AND nick!=user_id ORDER BY seq DESC LIMIT 1").get(key)?.nick:'')||''
+  }
+  adjust(data){
+    const d=this.dims.find(d=>d.id===data.dim)
+    check(d&&data.version===this.version&&Number.isFinite(data.value)&&data.value>=0&&data.value<=100)
+    const bond=d.template[0]==='C'
+    if(bond)check(/^[1-9]\d{3,19}$/.test(data.actor)&&this.db.prepare('SELECT 1 FROM messages WHERE user_id=? AND is_bot=0 LIMIT 1').get(data.actor))
+    const scope=bond?'bond:'+data.actor:'global'
+    const old=this.b.mood.get(scope,d.id).value
+    this.b.mood.setValue(scope,d.id,data.value)
+    this.b.mood.stmts.insertEvent.run(Date.now(),scope,d.id,old,data.value,data.value-old,'面板手动调整',null,null,'manual')
+    return {ok:true}
+  }
+  async balance(data){
+    let {provider,currency,amount}=data
+    check(['deepseek','aihubmix','a6api'].includes(provider)&&['CNY','USD'].includes(currency))
+    let source='manual'
+    if(data.fetch){
+      check(provider==='deepseek')
+      let key=process.env.DEEPSEEK_API_KEY
+      if(!key&&process.env.WHALE_BALANCE_ENV){
+        const line=fs.readFileSync(process.env.WHALE_BALANCE_ENV,'utf8').split(/\r?\n/).find(s=>s.startsWith('DEEPSEEK_API_KEY='))
+        key=line?.slice('DEEPSEEK_API_KEY='.length).trim().replace(/^(['"])(.*)\1$/,'$2')
+      }
+      check(key&&/^[a-zA-Z0-9_.-]+$/.test(key))
+      const res=await fetch('https://api.deepseek.com/user/balance',{headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(6000),redirect:'error'})
+      check(res.ok)
+      amount=Number((await res.json()).balance_infos.find(x=>x.currency===currency)?.total_balance)
+      source='provider'
+    }
+    check(Number.isFinite(amount)&&amount>=0&&amount<1e10)
+    this.db.prepare('INSERT INTO console_balance(provider,currency,amount,at,source) VALUES(?,?,?,?,?)').run(provider,currency,amount,Date.now(),source)
+    return {ok:true}
+  }
+  snapshot(chat,windowId){
+    const turns=[...this.recent.values()].filter(t=>t.chat===chat&&Date.now()-t.at<day)
+    const windows=this.db.prepare("SELECT session_id AS sid,MAX(ts) AS stamp FROM turn_injections WHERE chat_id=? AND session_id<>'' GROUP BY session_id ORDER BY stamp DESC LIMIT 30").all(chat)
+    const window=windows.find(w=>w.sid===windowId)
+    const rows=this.db.prepare('SELECT seq,message_id AS mid,ts,user_id AS uid,nick,is_bot AS bot,triggered,text_summary AS text FROM messages WHERE chat_id=? AND ts<=? ORDER BY seq DESC LIMIT 180').all(chat,window?Math.floor(window.stamp/1000)+300:2147483647).reverse()
+    const valid=window?new Set(this.db.prepare('SELECT mid FROM turn_injections WHERE chat_id=? AND session_id=? ORDER BY ts DESC LIMIT 180').all(chat,window.sid).map(r=>String(r.mid))):null
+    const trace=this.b.turnTrace
+    const items=turns.filter(t=>!window||t.sid===window.sid).map(t=>{
+      const raw=trace.find(chat,t.mid)
+      const requests=(raw?.traceId===t.trace&&raw.requests?.length)?raw.requests:(t.requests||[])
+      const {sections,mood,judge,recallSkip,...info}=t
+      return {...info,judge:judge?{error:!!judge.error,code:judge.code}:null,requests,
+        diagnostics:raw?.diagnostics||t.diagnostics,layers:raw?.layers||t.layers,
+        status:!t.replies.length&&requests.some(r=>['error','failed','blocked'].includes(r.state))?'请求异常':t.status}
+    })
+    const known=new Set(items.map(t=>t.mid))
+    const older=trace.list(chat).filter(t=>!known.has(String(t.mid))&&(!valid||valid.has(String(t.mid))))
+    for(const t of older)items.push({trace:t.traceId,mid:String(t.mid),at:t.prepared,changes:{},replies:Array.isArray(t.replies)?t.replies.map(String):[],status:t.replies?.length?'已回复 · 历史':t.adopted?'已采用 · 历史':'已准备',requests:t.requests||[],diagnostics:t.diagnostics,layers:t.layers})
+    items.sort((a,b)=>a.at-b.at)
+    const selected=new Set(items.flatMap(t=>t.replies))
+    const messages=rows.filter(m=>!window||valid.has(String(m.mid))||selected.has(String(m.mid))).map(m=>({...m,reason:this.decisions.get(chat+'/'+m.mid)?.reason}))
+    const actor=chat.startsWith('private:')?chat.slice(8):messages.findLast(r=>!r.bot)?.uid
+    const series=this.b.mood.getLedger('global',500).map(({ts,dim,before,after,source})=>({ts,dim,before,after,source}))
+    if(actor)for(const e of this.b.mood.getLedger('bond:'+actor,100))series.push({ts:e.ts,dim:e.dim,before:e.before,after:e.after,source:e.source})
+    return {series,windows,items,messages,version:this.version,dims:this.dims,values:this.values(actor),actor,
+      rules:this.rules(chat),inherit:!this.config.rules[chat],prefix:this.config.prefix,aliases:this.config.aliases,
+      mode:validGroup(chat)?this.b.storage.getGroupMode(chat):null,
+      cooldown:Math.max(0,(this.b.lastRandomPokeAt.get(chat)||0)+this.rules(chat).cooldownMs-Date.now()),
+      balance:this.db.prepare('SELECT * FROM console_balance ORDER BY id DESC LIMIT 64').all(),
+      canFetch:!!(process.env.DEEPSEEK_API_KEY||process.env.WHALE_BALANCE_ENV)}
+  }
+}
+

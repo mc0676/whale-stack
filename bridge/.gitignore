@@ -1,0 +1,7 @@
+config.json
+node_modules/
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm

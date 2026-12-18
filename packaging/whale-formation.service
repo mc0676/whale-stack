@@ -1,0 +1,15 @@
+[Unit]
+Description=Whale authorized group memory formation
+After=network-online.target whale-p1-intake.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/whale-p1/worker.env
+ExecStart=/usr/bin/python3 -B /root/.dsh/memory/p1/tools/formation.py cycle
+ExecStart=/usr/bin/python3 -B /root/.dsh/memory/p1/tools/legacy_import.py
+UMask=0077
+TimeoutStartSec=240
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/root/.dsh/memory /root/whale-memory-review

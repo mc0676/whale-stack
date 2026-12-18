@@ -1,0 +1,275 @@
+diff --git a/lib/bridge.js b/lib/bridge.js
+index 412c10b525a49011859a568d2e336acd5103aed3..0e2337cc74a7ab73bdf7ce440a6ec246cc276cba 100755
+--- a/lib/bridge.js
++++ b/lib/bridge.js
+@@ -1,3 +1,4 @@
++import { SessionIdle } from './session-idle.js';
+ /**
+  * The chat↔agent bridge: one Agent per QQ chat, inbound message pipeline
+  * (policy → parse → media → STT → quote/forward expansion → followup),
+@@ -135,6 +136,12 @@ export class ChatBridge {
+         // T4 (PR port 提示词文件/上下文尾巴)：两个新域对象（都不碰网络行为）。
+         this.prompts = new PromptLoader({ log: (level, message) => deps.log(level, message) });
+         this.tails = new ChatTails({ mediaDir: deps.config.mediaDir, log: (level, message) => deps.log(level, message) });
++        // 空闲换新会话：同一聊天隔太久没消息，下一条进来就换新会话（旧会话留档）。
++        this.idleReset = new SessionIdle({
++            mediaDir: deps.config.mediaDir,
++            config: deps.config.sessionIdleReset,
++            log: (level, message) => deps.log(level, message),
++        });
+         // T7 (PR port 入站连发合并)：开关开启才构造调度器（deliver 复用既有
+         // handleInboundOnce；injectDeliver 与既有 handleInbound 的注入分支同一
+         // 形态——注入回合 ALS 包裹后直通本会话串行链，不排队不合并）。
+@@ -496,6 +503,14 @@ export class ChatBridge {
+         return scope;
+     }
+     async processInbound(inbound) {
++        // 先看这个聊天歇了多久：超阈值就先把会话换成新的，再把这条交给新会话。
++        // 换失败只记 warn，这条仍走旧会话，不丢消息。
++        await this.idleReset.maybeRotate(inbound, async (chatId) => {
++            const existing = await this.sessionIdFromMapping(chatId);
++            if (existing === undefined)
++                return;
++            await this.registry.resetChat(chatId);
++        });
+         await this.inbound.processInbound(inbound);
+     }
+     /** Feed one user message into a chat's agent (create on demand). Records
+diff --git a/lib/inbound.js b/lib/inbound.js
+index cb4b5aff6714fc3a7dc7f77cc74a101ff499c228..ab114a5aa07776de22d9e88a746e72f0219f7f14 100755
+--- a/lib/inbound.js
++++ b/lib/inbound.js
+@@ -339,17 +339,18 @@
+         // messages always queue so the full media pipeline runs for their own
+         // turn). Seam absent = pre-T2 behavior (straight dispatch).
+         const plain = inbound.media.length === 0 && inbound.replyId === undefined && inbound.forwardId === undefined;
++        const steerPlain = inbound.media.length === 0 && inbound.forwardId === undefined;
+         // T2-B3: the ask_user_question answer seam runs BEFORE the busy-turn seam
+         // and only for plain text (media/quote/forward never parse as answers).
+         // A consumed answer ends here; any fall-through continues below unchanged.
+         // The @ segment stays in the text as @<qq> (cq.ts); drop the bot's own, or
+         // "@bot 1" never parses under requireMention. Only the parse sees this.
+         if (plain && this.ctx.interceptQuestionAnswer !== undefined
+             && await this.ctx.interceptQuestionAnswer(chatId, stripLeadingBotMention(inbound.text, inbound.segments, inbound.raw, this.ctx.selfId(), this.ctx.config.botQQ))) {
+             currentTrace()?.emit('dispatch', { ok: true, reason: TRACE_REASONS.questionAnswered });
+             return;
+         }
+         if (this.ctx.interceptBusyTurn !== undefined
+-            && await this.ctx.interceptBusyTurn(chatId, final, role, nickname, plain, message)) {
++            && await this.ctx.interceptBusyTurn(chatId, final, role, nickname, steerPlain, message)) {
+             return;
+         }
+@@ -543,7 +544,34 @@ export class InboundPipeline {
+             const data = verifiedData ?? await this.ctx.call('get_msg', { message_id: numericId });
+             const segments = Array.isArray(data.message) ? data.message : undefined;
+             const raw = typeof data.raw_message === 'string' ? data.raw_message : '';
+-            const text = cqUnescape(segmentText(segments, raw));
++            let text = cqUnescape(segmentText(segments, raw));
++            // T-Forward: 引用合并转发时自动展开
++            let forwardText = '';
++            for (const segment of segments ?? []) {
++                if (segment?.type === 'forward' && segment.data?.id) {
++                    try {
++                        const expansion = await this.expandForward(String(segment.data.id));
++                        if (expansion && expansion.text) {
++                            forwardText = expansion.text;
++                            break;
++                        }
++                    } catch {}
++                }
++            }
++            if (!forwardText && /forward/i.test(raw)) {
++                const match = /\[CQ:forward,id=([^,\]]+)\]/.exec(raw);
++                if (match) {
++                    try {
++                        const expansion = await this.expandForward(match[1]);
++                        if (expansion && expansion.text) {
++                            forwardText = expansion.text;
++                        }
++                    } catch {}
++                }
++            }
++            if (forwardText) {
++                text = text ? text + String.fromCharCode(10) + forwardText : forwardText;
++            }
+             // T1 (PR port): 引用里带图片时把图落成本地文件喂给模型（上游只留
+             // 文字）。单图落地失败只降级为纯文字引用，不影响其余内容。
+             const imageNotes = [];
+@@ -573,11 +601,11 @@ export class InboundPipeline {
+             if (withImages.trim() === '')
+                 return '';
+             const name = data.sender?.nickname ?? '';
++            const refInfo = ' [引用消息 mid=' + numericId + ']';
+             if (this.promptStyle() === 'plain') {
+-                // plain：「引用了 名字 的话：…」，没名字「引用了一句：…」。
+-                return (name !== '' ? '引用了 ' + name + ' 的话：' : '引用了一句：') + withImages;
++                return (name !== '' ? '引用了 ' + name + ' 的话' + refInfo + '：' : '引用了一句' + refInfo + '：') + withImages;
+             }
+-            return '[引用]' + (name !== '' ? name + ': ' : '') + withImages;
++            return '[引用 mid=' + numericId + ']' + (name !== '' ? name + ': ' : '') + withImages;
+         }
+         catch (error) {
+             this.ctx.log('debug', 'quote expansion failed: ' + describeError(error));
+@@ -749,10 +777,10 @@ export class InboundPipeline {
+     /** 合并转发没展开时给模型看的那一句。tag：`[合并转发 id=… 未展开: 原因码]`
+      * （原样）；plain：`一段合并转发（编号 …，没展开：原因）`。 */
+     forwardFailedText(forwardId, reason) {
++        const why = reason === 'api-error' ? '图片/节点载荷未就绪' : reason === 'empty-response' ? '接口返回空载荷' : '暂无文本节点';
+         if (this.promptStyle() !== 'plain')
+-            return '[合并转发 id=' + forwardId + ' 未展开: ' + reason + ']';
+-        const why = reason === 'api-error' ? '接口调用失败' : reason === 'empty-response' ? '接口返回是空的' : '里面没有文字';
+-        return '一段合并转发（编号 ' + forwardId + '，没展开：' + why + '）';
++            return '[合并转发 resId=' + forwardId + '（' + why + '），可通过 OneBot 接口 get_forward_msg 自行调阅或使用引用链接]';
++        return '一段合并转发（resId: ' + forwardId + '，' + why + '；如有需要可调阅工具查看）';
+     }
+ }
+ /**
+diff --git a/lib/session-idle.js b/lib/session-idle.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..df443d5db7602eff958478afaf78ea2f385d0e80
+--- /dev/null
++++ b/lib/session-idle.js
+@@ -0,0 +1,117 @@
++/**
++ * Idle session rotation: when a chat has been quiet longer than its threshold,
++ * the next inbound message starts a brand-new session instead of resuming the
++ * (possibly huge) old one. The old session stays on disk; nothing is deleted.
++ *
++ * Thresholds: groups 3h, private 12h. Override per deployment with
++ * `config.sessionIdleReset` ({ enabled, groupMs, dmMs }).
++ *
++ * Messages are never dropped by this: the rotation happens before the inbound
++ * pipeline runs, and a rotation failure merely keeps the old session.
++ */
++import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
++import { join } from 'node:path';
++
++const FILE = 'session-idle.json';
++const HOUR = 60 * 60 * 1000;
++const DEFAULTS = { enabled: true, groupMs: 3 * HOUR, dmMs: 12 * HOUR };
++
++export class SessionIdle {
++    constructor(options) {
++        this.file = options.mediaDir ? join(options.mediaDir, FILE) : '';
++        this.log = options.log ?? (() => {});
++        this.config = { ...DEFAULTS, ...(options.config ?? {}) };
++        this.seen = new Map();
++        this.loading = undefined;
++        this.saving = undefined;
++        this.dirty = false;
++    }
++
++    /** Load the persisted last-seen map once. Missing/corrupt files are ignored. */
++    async load() {
++        if (this.loading !== undefined)
++            return this.loading;
++        this.loading = (async () => {
++            if (!this.file)
++                return;
++            try {
++                const raw = JSON.parse(await readFile(this.file, 'utf8'));
++                for (const [chatId, ts] of Object.entries(raw?.seen ?? {})) {
++                    if (typeof ts === 'number' && Number.isFinite(ts))
++                        this.seen.set(chatId, ts);
++                }
++            }
++            catch {
++                // first run or unreadable file: start empty
++            }
++        })();
++        return this.loading;
++    }
++
++    /** Persist the last-seen map (atomic rename; failures only warn). */
++    async save() {
++        if (!this.file)
++            return;
++        if (this.saving !== undefined)
++            return this.saving;
++        this.saving = (async () => {
++            try {
++                await mkdir(this.file.slice(0, this.file.lastIndexOf('/')) || '.', { recursive: true });
++                const tmp = this.file + '.tmp';
++                const body = JSON.stringify({ seen: Object.fromEntries(this.seen) });
++                await writeFile(tmp, body, 'utf8');
++                await rename(tmp, this.file);
++                this.dirty = false;
++            }
++            catch (error) {
++                this.log('warn', 'session-idle 状态写入失败: ' + String(error));
++            }
++            finally {
++                this.saving = undefined;
++            }
++        })();
++        return this.saving;
++    }
++
++    /**
++     * Record this inbound message and rotate the chat's session first when the
++     * previous message is older than the threshold.
++     * @param inbound normalized OneBot11 inbound ({ chatId, kind }).
++     * @param rotate called with the chatId when a rotation is due; its failure
++     *   keeps the old session and never blocks the message.
++     */
++    async maybeRotate(inbound, rotate) {
++        if (this.config.enabled === false)
++            return;
++        const chatId = inbound?.chatId;
++        if (typeof chatId !== 'string' || chatId === '')
++            return;
++        await this.load();
++        const now = Date.now();
++        const last = this.seen.get(chatId);
++        this.seen.set(chatId, now);
++        this.dirty = true;
++        // Debounced persist: at most one write per second under burst traffic.
++        if (this.saveTimer === undefined) {
++            this.saveTimer = setTimeout(() => {
++                this.saveTimer = undefined;
++                if (this.dirty)
++                    void this.save();
++            }, 1000);
++            if (typeof this.saveTimer.unref === 'function')
++                this.saveTimer.unref();
++        }
++        if (last === undefined)
++            return;
++        const limit = inbound.kind === 'private' ? this.config.dmMs : this.config.groupMs;
++        if (now - last < limit)
++            return;
++        this.log('info', `idle ${Math.round((now - last) / 60000)}min, starting a new session for ${chatId}`);
++        try {
++            await rotate(chatId);
++        }
++        catch (error) {
++            this.log('warn', 'idle session rotate failed for ' + chatId + ': ' + String(error));
++        }
++    }
++}
+--- a/lib/t2i/fonts.js
++++ b/lib/t2i/fonts.js
+@@ -219,9 +219,20 @@
+             if (data[i] < 128)
+                 ink += 1;
+         }
+-        // A real CJK glyph at 40px has well over 600 dark pixels; a hollow
+-        // fallback box stays far below that (measured ~224 for a missing family).
+-        if (ink < 600) {
++        ctx.fillStyle = '#ffffff';
++        ctx.fillRect(0, 0, 60, 60);
++        ctx.font = '40px "' + family + '"';
++        ctx.fillStyle = '#000000';
++        ctx.fillText('的', 5, 45);
++        const data2 = ctx.getImageData(0, 0, 60, 60).data;
++        let diff = 0;
++        for (let i = 0; i < data.length; i += 4) {
++            if ((data[i] < 128) !== (data2[i] < 128))
++                diff += 1;
++        }
++        // Missing glyphs render identical hollow tofu boxes (diff=0, ink~204);
++        // real Linux CJK fonts render ~300+ ink pixels and distinct glyphs.
++        if (ink < 250 || diff < 120) {
+             this.cjkFamilies.shift();
+         }
+     }

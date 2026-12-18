@@ -1,0 +1,9 @@
+{
+  "prices": {},
+  "request": { "input": 0, "output": 0, "total": 0, "micro_cny": 0 },
+  "turn": { "input": 0, "output": 0, "total": 0, "micro_cny": 0 },
+  "day": { "input": 0, "output": 0, "total": 0, "micro_cny": 0 },
+  "all": { "input": 0, "output": 0, "total": 0, "micro_cny": 0 },
+  "autonomous": { "input": 0, "output": 0, "total": 0, "micro_cny": 0 },
+  "chatReserve": { "input": 0, "output": 0, "total": 0, "micro_cny": 0 }
+}

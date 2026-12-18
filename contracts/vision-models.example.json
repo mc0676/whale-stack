@@ -1,0 +1,32 @@
+{
+  "text": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "why": "文档/长截图/表格/界面截图（文字密集，DS 适合逐字吃）"
+  },
+  "visual": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "why": "默认走 DeepSeek 视觉"
+  },
+  "fast": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "why": "小图 / 表情包 / 单张照片"
+  },
+  "standard": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "why": "普通截图，文字不多"
+  },
+  "deep": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "why": "长截图 / 表格 / 文字密集"
+  },
+  "group": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "why": "群里的图默认"
+  }
+}

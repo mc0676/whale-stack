@@ -1,0 +1,15 @@
+[Unit]
+Description=whale-gateway OneBot v11 proxy & context bridge
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/whale-gateway
+ExecStart=/usr/bin/node /opt/whale-gateway/src/index.mjs
+Restart=always
+RestartSec=2
+MemoryMax=150M
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

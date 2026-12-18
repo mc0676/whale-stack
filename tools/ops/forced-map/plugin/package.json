@@ -1,0 +1,12 @@
+{
+  "license": "MIT",
+  "name": "dsh-forced-map",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "lib/index.mjs",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Whale memory queue and metered legacy backlog
+
+[Timer]
+OnActiveSec=10min
+OnUnitInactiveSec=10min
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target
