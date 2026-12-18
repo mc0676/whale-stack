@@ -370,6 +370,7 @@ def tick(src,db,scope,key,now,auto=False):
         if str(error)=='budget':
             with versions.writer(db):
                 db.execute("UPDATE formation_queue SET state='waiting',batch=NULL WHERE batch=? AND state='held'",(held[0],))
+                db.execute('DELETE FROM formation_claim WHERE batch=?',(held[0],))
             return 'budget'
         return 'held'
     if result=='review' and auto:
