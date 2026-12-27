@@ -5,7 +5,7 @@
   "type": "module",
   "main": "src/index.mjs",
   "scripts": {
-    "build:panels": "esbuild src/operator-client.mjs --bundle --format=iife --target=es2022 --minify --outfile=src/operator-panels.bundle.js",
+    "build:panels": "esbuild src/operator-client.mjs --bundle --loader:.md=text --format=iife --target=es2022 --minify --outfile=src/operator-panels.bundle.js",
     "start": "node src/index.mjs",
     "dry": "node src/index.mjs --dry",
     "test": "node --test test/*.test.mjs"

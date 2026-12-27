@@ -1,5 +1,52 @@
 import {mount as galaxy} from '../../modules/memory-galaxy/src/ui.mjs';
 import {mount as health} from '../../modules/health-dashboard/index.mjs';
+import guide from '../docs/使用指南.md';
+
+function manual(host){
+  const make=(tag,text='')=>Object.assign(document.createElement(tag),{textContent:text});
+  const style=make('style',`
+    article{max-width:780px;margin:auto;padding:0 5px 26px;line-height:1.8;font-size:15px;color:#d9e5f4}
+    details{padding:12px 0;border-bottom:1px solid #304050}
+    summary{color:#78e5cc;cursor:pointer;font-size:16px;font-weight:600}
+    p{margin:10px 0}li{margin:10px 0 10px 18px;list-style:disc}
+    input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #465970;background:#101822;color:inherit;font:inherit}
+    a{color:#86caff}strong{color:#ffd499}
+  `);
+  const root=make('article'),input=make('input'),none=make('p','未找到相关用法，试试“通话”“权限”或“视频”。');
+  input.type='search';input.placeholder='搜索功能或指令';input.setAttribute('aria-label',input.placeholder);
+  none.hidden=true;
+  root.append(input,none);
+  let section=root;
+  const blocks=[];
+  for(const line of guide.split(/\r?\n/)){
+    if(!line||line.startsWith('# '))continue;
+    if(line.startsWith('## ')){
+      section=make('details');
+      section.open=!blocks.length;
+      section.append(make('summary',line.slice(3)));
+      blocks.push(section);root.append(section);continue;
+    }
+    const item=make(line.startsWith('- ')?'li':line.startsWith('注意')?'strong':'p');
+    const text=line.replace(/^- /,'');
+    let start=0;
+    for(const match of text.matchAll(/\[([^\]]+)\]\(https:\/\/startiney\.top\/bridge\/console#([a-z]+)\)/g)){
+      const link=make('a',match[1]);link.href='#'+match[2];
+      link.onclick=e=>{e.preventDefault();document.dispatchEvent(new CustomEvent('whale-guide-page',{detail:match[2]}))};
+      item.append(text.slice(start,match.index),link);
+      start=match.index+match[0].length;
+    }
+    item.append(text.slice(start));section.append(item);
+  }
+  input.oninput=()=>{
+    const query=input.value.trim().toLowerCase();
+    for(const block of blocks){
+      block.hidden=!block.textContent.toLowerCase().includes(query);
+      block.open=query?!block.hidden:block===blocks[0];
+    }
+    none.hidden=blocks.some(x=>!x.hidden);
+  };
+  host.replaceChildren(style,root);
+}
 
 let current=null;
 function clear(){
@@ -15,6 +62,7 @@ async function show(host,view,chatId){
   clear();
   const owner={host,abort:new AbortController()};
   current=owner;
+  if(view==='guide')return manual(host);
   const token=new URL(location.href).searchParams.get('access_token');
   const note=document.createElement('p');
   const root=document.createElement('div');

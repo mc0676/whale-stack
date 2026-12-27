@@ -85,6 +85,14 @@ async function studio(page) {
       await page.locator('#closePanelModal').click();
       await page.locator(selector).waitFor({state:'detached'});
     }
+    await page.locator('#nav [data-page=guide]').click();
+    const search=page.getByRole('searchbox',{name:'搜索功能或指令'});
+    await search.fill('鲸 通话');
+    await page.getByText('6  相机、语音和连续通话',{exact:true}).waitFor();
+    await search.fill('运行健康');
+    await page.getByRole('link',{name:'运行健康',exact:true}).click();
+    await page.locator('.whd-root').waitFor();
+    await page.locator('#closePanelModal').click();
     console.log('studio',width,'passed');
   }
   let release;

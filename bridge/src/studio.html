@@ -646,14 +646,15 @@ function commandEditor(p,config){
  const labels={}
  const description=el('small')
  const cameraHelp=el('p','','hint')
+ p.append(el('p','在管理员私聊发送群模式指令将影响所有群，并清除各群单设的口令模式。只改一个群请在该群操作。','hint'))
  for(const [verb,help] of Object.entries({
   full:'开启当前对话的完全权限，允许在工作区以外操作。新建对话后自动恢复默认沙箱。',
   sandbox:'立即收回当前对话的完全权限，恢复默认工作区沙箱。',
   reset:'新建当前对话，同时收回完全权限。',
   sonar:'查看当前状态、权限与用量。',
   help:'查看可用的管理员命令。',
-  dive:'关闭 @ 唤醒、关键词唤醒和随机插话。',
-  cruise:'开启 @ 唤醒、关键词唤醒和随机插话。',
+  dive:'关闭 @、引用唤醒、关键词唤醒和随机插话。',
+  cruise:'打开 @、引用唤醒、关键词唤醒和随机插话，仍受群规则限制。',
   drift:'关闭关键词唤醒，保留其他触发设置。',
   toggle:'切换随机插话的开关。'
  })){
@@ -1459,7 +1460,8 @@ async function show(k,id,trace){
 return {show,clear,update:()=>show(page,sel||chat)}
 })()
 const PANEL_TITLES={mood:'情绪全维与趋势',turns:'回合对比与明细',flow:'系统诊断与队列',memory:'记忆与回放',cost:'模型用量与费用',ops:'用量与运维',balance:'账户余额'}
-const isOperatorPage=k=>k==='galaxy'||k==='health'
+const isOperatorPage=k=>k==='galaxy'||k==='health'||k==='guide'
+document.addEventListener('whale-guide-page',e=>run(()=>openPanel(e.detail)))
 const operatorHost=document.createElement('div')
 operatorHost.style.cssText='min-width:0;flex:1;overflow:auto;padding:12px'
 operatorHost.hidden=true
@@ -1467,7 +1469,7 @@ $('panelModal').append(operatorHost)
 const operatorRoot=operatorHost.attachShadow({mode:'open'})
 const operatorBox=document.createElement('div')
 operatorRoot.append(operatorBox)
-for(const [key,title] of [['galaxy','记忆星图'],['health','运行健康']]){
+for(const [key,title] of [['galaxy','记忆星图'],['health','运行健康'],['guide','使用指南']]){
  PANEL_TITLES[key]=title
  const button=document.createElement('button')
  button.dataset.page=key;button.textContent=title
@@ -1498,7 +1500,7 @@ async function openPanel(k,trace){
    feature.clear()
    operatorHost.scrollTop=0
    if(window.whalePanels)await window.whalePanels.show(operatorBox,k,chat)
-   else operatorBox.textContent='面板资源未构建，请在 bridge 目录执行 npm run build:panels。'
+   else operatorBox.textContent='面板暂不可用，请刷新页面或联系维护者。'
   }else if(state)await feature.show(k,chat,trace)
  }
 }
