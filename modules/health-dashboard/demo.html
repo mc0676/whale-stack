@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>鲸栈 · 健康 / 费用 / 工具面板（离线演示预览）</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #0a0f16;
+      color: #dce7f2;
+      font: 13px/1.5 system-ui, "Microsoft YaHei", sans-serif;
+    }
+    .demo-bar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 14px;
+      background: #1b1610;
+      border-bottom: 1px solid #594426;
+      color: #f6ba66;
+    }
+    .demo-bar strong { margin-right: 4px; }
+    .demo-bar button {
+      appearance: none;
+      border: 1px solid #6b5230;
+      background: #2b2116;
+      color: #ffe3b8;
+      border-radius: 6px;
+      padding: 4px 10px;
+      font: inherit;
+      cursor: pointer;
+    }
+    .demo-bar button:hover { background: #3b2d1d; }
+    .demo-bar .sep {
+      width: 1px;
+      height: 18px;
+      background: #594426;
+      margin: 0 2px;
+    }
+    .demo-status {
+      margin-left: auto;
+      font-size: 12px;
+      color: #cbb08a;
+    }
+    #stage {
+      margin: 0 auto;
+      transition: max-width 180ms ease;
+      max-width: 1280px;
+    }
+    #stage.mobile {
+      max-width: 390px;
+      border-left: 1px dashed #33455d;
+      border-right: 1px dashed #33455d;
+      min-height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <div class="demo-bar">
+    <strong>演示数据预览</strong>
+    <span>仅供离线手动验收；组件本身不含演示数据兜底</span>
+    <span class="sep"></span>
+    <button type="button" id="btn-demo">综合演示</button>
+    <button type="button" id="btn-empty">空集合</button>
+    <button type="button" id="btn-anomaly">异常与缺项</button>
+    <button type="button" id="btn-badver">错误版本</button>
+    <span class="sep"></span>
+    <button type="button" id="btn-width">切换 390px 移动宽</button>
+    <button type="button" id="btn-remount">重复挂载</button>
+    <button type="button" id="btn-destroy">销毁</button>
+    <span class="demo-status" id="demo-status">已挂载</span>
+  </div>
+  <div id="stage"></div>
+
+  <script type="module">
+    import { mount } from './index.mjs';
+    import { DEMO_SNAPSHOT, EMPTY_SNAPSHOT, ANOMALY_SNAPSHOT } from './fixtures.mjs';
+
+    const stage = document.getElementById('stage');
+    const status = document.getElementById('demo-status');
+    let handle = mount(stage, DEMO_SNAPSHOT);
+
+    const setStatus = (msg) => { status.textContent = msg; };
+
+    document.getElementById('btn-demo').addEventListener('click', () => {
+      handle = handle ? (handle.update(DEMO_SNAPSHOT), handle) : mount(stage, DEMO_SNAPSHOT);
+      setStatus('当前：综合演示');
+    });
+    document.getElementById('btn-empty').addEventListener('click', () => {
+      handle = handle ? (handle.update(EMPTY_SNAPSHOT), handle) : mount(stage, EMPTY_SNAPSHOT);
+      setStatus('当前：空集合');
+    });
+    document.getElementById('btn-anomaly').addEventListener('click', () => {
+      handle = handle ? (handle.update(ANOMALY_SNAPSHOT), handle) : mount(stage, ANOMALY_SNAPSHOT);
+      setStatus('当前：异常与缺项');
+    });
+    document.getElementById('btn-badver').addEventListener('click', () => {
+      const bad = { version: 2 };
+      handle = handle ? (handle.update(bad), handle) : mount(stage, bad);
+      setStatus('当前：错误版本 (version=2)');
+    });
+    document.getElementById('btn-width').addEventListener('click', () => {
+      stage.classList.toggle('mobile');
+      setStatus(stage.classList.contains('mobile') ? '视口：390px 移动预览' : '视口：桌面宽屏');
+    });
+    document.getElementById('btn-remount').addEventListener('click', () => {
+      handle = mount(stage, DEMO_SNAPSHOT);
+      setStatus('已重复挂载（旧实例应自动清理）');
+    });
+    document.getElementById('btn-destroy').addEventListener('click', () => {
+      if (handle) {
+        handle.destroy();
+        handle = null;
+      }
+      setStatus('已销毁（容器应为空）');
+    });
+  </script>
+</body>
+</html>
