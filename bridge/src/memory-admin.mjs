@@ -4,7 +4,7 @@ const script=fileURLToPath(new URL('../../memory/tools/memory_history.py',import
 export function memoryAdmin(data){
   return new Promise((resolve,reject)=>{
     const child=execFile(process.env.WHALE_PYTHON||'python3',['-B',process.env.WHALE_HISTORY_SCRIPT||script],
-      {timeout:4000,maxBuffer:131072},(err,out)=>{
+      {timeout:4000,maxBuffer:data.graph===true?2097152:131072},(err,out)=>{
         if(err)return reject(Error('operation unavailable'));
         try{resolve(JSON.parse(out))}catch{reject(Error('unreadable response'))}
       });

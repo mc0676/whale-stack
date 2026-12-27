@@ -184,6 +184,7 @@ pre,.msg,.led,.kv,#sessions .tgt{margin:4px 0;padding:7px 9px;background:#0b141f
 <section data-page="mood flow turns"><h2>触发与满溢</h2><h3>场景与触发标注</h3><pre id="ann"></pre><h3>最近触发</h3><pre id="trig"></pre><h3>情绪满溢</h3><pre id="over"></pre></section>
 <section data-page="memory"><h2>回放对象</h2><div id="chosen"></div><p>回放使用回合页选中的记录。切换对象时清除已展开的私密记录。</p></section>
 </div></div></template>
+<!--operator-panels-->
 <script>
 const $=id=>document.getElementById(id)
 const el=(tag,text='',cls='')=>{const n=document.createElement(tag);n.textContent=text;n.className=cls;return n}
@@ -259,7 +260,11 @@ async function choose(id,windowId=''){
  $('rate').textContent='切换中…'
  $('detail').replaceChildren(el('h2','当前注入与回合'),el('p','正在读取会话数据…','hint'))
  $('title').textContent=targets.find(t=>t.id===chat)?.name||'对话'
- if(activePage!=='home')feature.clear()
+ if(activePage!=='home'){
+   window.whalePanels?.clear()
+   feature.clear()
+   if(isOperatorPage(activePage))void openPanel(activePage)
+ }
  await refresh()
 }
 function stats(p,entries){const n=el('div','','stats');for(const [k,v] of entries)add(n,add(el('div'),el('small',k),el('b',v)));p.append(n)}
@@ -274,7 +279,7 @@ async function refresh(){
  $('windows').replaceChildren(new Option('全部窗口',''),...s.windows.map(w=>new Option(time(w.stamp),w.sid)))
  $('windows').value=sid
  $('rate').textContent=chat.startsWith('group:')?'随机 '+fmt(s.rules.rate*100)+'% · '+fmt(s.rules.cooldownMs/1000)+' 秒':chat.startsWith('bili:')?'B站通道':'私聊直达'
- rings();chart();stream();if(activePage!=="home")await feature.update()
+ rings();chart();stream();if(activePage!=="home"&&!isOperatorPage(activePage))await feature.update()
 }
 function rings(){
  const root=$('rings');root.replaceChildren()
@@ -1454,8 +1459,25 @@ async function show(k,id,trace){
 return {show,clear,update:()=>show(page,sel||chat)}
 })()
 const PANEL_TITLES={mood:'情绪全维与趋势',turns:'回合对比与明细',flow:'系统诊断与队列',memory:'记忆与回放',cost:'模型用量与费用',ops:'用量与运维',balance:'账户余额'}
+const isOperatorPage=k=>k==='galaxy'||k==='health'
+const operatorHost=document.createElement('div')
+operatorHost.style.cssText='min-width:0;flex:1;overflow:auto;padding:12px'
+operatorHost.hidden=true
+$('panelModal').append(operatorHost)
+const operatorRoot=operatorHost.attachShadow({mode:'open'})
+const operatorBox=document.createElement('div')
+operatorRoot.append(operatorBox)
+for(const [key,title] of [['galaxy','记忆星图'],['health','运行健康']]){
+ PANEL_TITLES[key]=title
+ const button=document.createElement('button')
+ button.dataset.page=key;button.textContent=title
+ $('nav').insertBefore(button,$('openOwnerDm'))
+}
 async function openPanel(k,trace){
- if(!['home','mood','turns','flow','memory','cost','ops','balance'].includes(k))k='home'
+ if(!isOperatorPage(k)&&!['home','mood','turns','flow','memory','cost','ops','balance'].includes(k))k='home'
+ window.whalePanels?.clear()
+ operatorHost.hidden=!isOperatorPage(k)
+ $('panels').hidden=isOperatorPage(k)
  if($('modal').open)$('modal').close()
  activePage=k;pane('feed')
  for(const n of $('nav').children){
@@ -1472,7 +1494,12 @@ async function openPanel(k,trace){
   for(const b of $('panelSubNav').querySelectorAll('.mem-only'))b.hidden=k!=='memory'
   for(const b of $('panelSubNav').querySelectorAll('[data-page]'))b.classList.toggle('active',b.dataset.page===k)
   if(!$('panelModal').open)$('panelModal').showModal()
-  if(state)await feature.show(k,chat,trace)
+  if(isOperatorPage(k)){
+   feature.clear()
+   operatorHost.scrollTop=0
+   if(window.whalePanels)await window.whalePanels.show(operatorBox,k,chat)
+   else operatorBox.textContent='面板资源未构建，请在 bridge 目录执行 npm run build:panels。'
+  }else if(state)await feature.show(k,chat,trace)
  }
 }
 $('closePanelModal').onclick=()=>run(()=>openPanel('home'))

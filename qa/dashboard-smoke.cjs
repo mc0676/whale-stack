@@ -45,6 +45,69 @@ async function check(page, name) {
   }
 }
 
+async function studio(page) {
+  const {studioPage, galaxySnapshot, healthSnapshot}=await import('../bridge/src/operator-panels.mjs');
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  page.setDefaultTimeout(3500);
+  const health=healthSnapshot({storage:{db:{prepare:()=>({all:()=>[]})}}});
+  const galaxy=galaxySnapshot({entries:[{kind:'event',active:true,people:['1']}],total:1});
+  let blocked=false;
+  let delay=null;
+  await page.route('**/*',async route=>{
+    const r=route.request(), url=new URL(r.url());
+    if(url.origin!=='http://offline.test')return route.abort();
+    const path=url.pathname.slice('/bridge/'.length);
+    if(path==='console')return route.fulfill({contentType:'text/html; charset=utf-8',body:studioPage(),
+      headers:{'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"}});
+    if(path==='operator/panels'){
+      const {view,chatId}=r.postDataJSON();
+      if(r.headers()['x-whale-operator']!=='1'||r.headers().authorization!=='Bearer mock')errors.push('missing auth');
+      if(view==='galaxy'&&chatId!=='group:1')errors.push('wrong scope');
+      if(delay&&view==='galaxy')await delay;
+      return blocked?route.fulfill({status:403,body:''}):route.fulfill({json:view==='health'?health:galaxy});
+    }
+    if(path.startsWith('avatar'))return route.abort();
+    const fixtures={
+      'debug/targets':{groups:[{type:'group',id:'1',name:'G'}],privates:[]},
+      studio:{items:[],messages:[],dims:[],series:[],windows:[],rules:{rate:0,cooldownMs:0}},
+      status:{upstream:{},downstream:{}}
+    };
+    return route.fulfill({json:fixtures[path]||{}});
+  });
+  await page.goto('http://offline.test/bridge/console?access_token=mock');
+  await page.locator('#targets button').first().waitFor();
+  for(const width of [1440,390]){
+    await page.setViewportSize({width,height:860});
+    for(const [name,selector] of [['health','.whd-root'],['galaxy','.wmg-root']]){
+      await page.locator('#nav [data-page='+name+']').click();
+      await page.locator(selector).waitFor();
+      await page.locator('#closePanelModal').click();
+      await page.locator(selector).waitFor({state:'detached'});
+    }
+    console.log('studio',width,'passed');
+  }
+  let release;
+  delay=new Promise(resolve=>{release=resolve});
+  const pending=page.waitForRequest(r=>r.url().endsWith('/operator/panels'));
+  await page.locator('#nav [data-page=galaxy]').click();
+  await pending;
+  await page.keyboard.press('Escape');
+  await page.locator('#panelModal').waitFor({state:'hidden'});
+  await page.locator('#nav [data-page=health]').click();
+  await page.locator('.whd-root').waitFor();
+  release();
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await page.locator('.wmg-root').count(),0);
+  assert.equal(await page.locator('.whd-root').count(),1);
+  await page.locator('#closePanelModal').click();
+  blocked=true;
+  await page.locator('#nav [data-page=health]').click();
+  await page.getByText('仅限已认证的本机操作员。').waitFor();
+  assert.equal(await page.locator('.whd-root,.wmg-root').count(),0);
+  assert.deepEqual(errors,[]);
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.WHALE_BROWSER_EXE || undefined });
   try {
@@ -53,6 +116,7 @@ async function check(page, name) {
       await check(page, name);
       await page.close();
     }
+    await studio(await browser.newPage({serviceWorkers:'block'}));
   } finally {
     await browser.close();
   }

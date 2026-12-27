@@ -45,8 +45,23 @@ def safe(db,scope,item):
     return True
 
 
-def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versions_mode=False,visible=None):
-    if not re.fullmatch(r'group:[1-9][0-9]*',scope) or not 1<=limit<=30:
+def graph_counts(db, evidence, columns):
+    """Only called after safe() authorizes every source within this read transaction."""
+    ids = sorted({int(e['legacy']) for e in evidence})
+    if not ids:
+        return {}
+    available = {k: col for k, col in [('hitsRetrieved','hits_retrieved'),
+                 ('hitsInjected','hits_injected'), ('hitsUsed','hits_used')] if col in columns}
+    if not available:
+        return {}
+    sums = ','.join(f'CASE WHEN count({col})=count(*) THEN sum({col}) END'
+                    for col in available.values())
+    row = db.execute(f"SELECT count(*),{sums} FROM memories WHERE id IN ({','.join('?' for _ in ids)})",ids).fetchone()
+    return dict(zip(available,row[1:])) if row[0] == len(ids) else {}
+
+
+def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versions_mode=False,visible=None,graph=False):
+    if not re.fullmatch(r'group:[1-9][0-9]*',scope) or not 1<=limit<=(500 if graph else 30):
         raise ValueError('invalid selection')
     if not key and versions_mode:
         raise ValueError('version selection requires key')
@@ -61,6 +76,7 @@ def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versio
     seeking=bool(before)
     count=0
     entries=[]
+    columns = {r[1] for r in db.execute('PRAGMA table_info(memories)')} if graph else set()
     more=False
     for ident,k,v,t,payload,active,stamp in db.execute(sql,(scope,key,key,kind,kind,versions_mode)):
         item=json.loads(payload)
@@ -78,12 +94,17 @@ def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versio
         if len(entries)>=limit:
             more=True
             continue
+        if graph:
+            entries.append(dict(kind=t,version=v,active=bool(active),topic=label,
+                                text=item['text'],people=item['people'],stamp=stamp,
+                                **graph_counts(db,item['evidence'],columns)))
+            continue
         evidence=item['evidence']
         entries.append(dict(id=ident,key=k,version=v,kind=t,active=bool(active),topic=label,
                             text=item['text'],people=item['people'],stamp=stamp,manual=item.get('manual',False),
                             occurred=max(e['ts'] for e in evidence),
                             refs=[dict(mid=e['mid'],qq=e['qq'],alias=e['who']) for e in evidence]))
-    return dict(total=count,entries=entries,next=entries[-1]['id'] if more else None)
+    return dict(total=count,entries=entries,next=entries[-1]['id'] if more and not graph else None)
 
 
 def edit(db,scope,key,expected,op,text=''):
@@ -123,7 +144,10 @@ if __name__=='__main__':
     mode='ro' if op=='list' else 'rw'
     db=sqlite3.connect(file.as_uri()+'?mode='+mode,uri=True,timeout=2)
     db.execute('ATTACH DATABASE ? AS g',(Path(os.environ['WHALE_GATEWAY_DB']).resolve().as_uri()+'?mode=ro',))
-    if op=='list':
+    if op=='list' and args.get('graph') is True:
+        db.execute('BEGIN')
+        result=timeline(db,scope,limit=500,graph=True)
+    elif op=='list':
         key=args.get('key','')
         result=timeline(db,scope,str(args.get('person','')),str(args.get('topic',''))[:80],
                         key,int(args.get('before',0)),versions_mode=bool(key))

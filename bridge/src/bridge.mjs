@@ -26,6 +26,7 @@ import { readBudget } from './budget-view.mjs';
 import { archive, readArchive } from './private-replay.mjs';
 import { STATIC_CONTEXT_SECTIONS } from '../adapters/dsh-bridge-context/index.js';
 import { memoryAdmin } from './memory-admin.mjs';
+import { panelRequest, studioPage } from './operator-panels.mjs';
 import { CapabilityRoutes } from './capability-routes.mjs';
 import {
   parseCommand,
@@ -456,13 +457,19 @@ export class WhaleBridge {
         }
       }
       const sub = p.slice(prefix.length) || '/';
-      if (sub==='/operator/history' || sub==='/operator/replay') {
+      if (sub==='/operator/history' || sub==='/operator/replay' || sub==='/operator/panels') {
         res.setHeader('Cache-Control','no-store');
         if (!isLoopback || !httpTok || req.headers.authorization!=='Bearer '+httpTok ||
             req.method!=='POST' || req.headers['x-whale-operator']!=='1') {
           return send(403,{error:'local authenticated operator required'});
         }
         const body=await readJsonBody(req);
+        if(sub==='/operator/panels'){
+          try {
+            const data=await panelRequest(this,body);
+            return data?send(200,data):send(400,{error:'invalid panel scope'});
+          } catch {return send(503,{error:'panel source unavailable'})}
+        }
         if(!/^group:[1-9]\d*$/.test(body?.chatId))return send(400,{error:'invalid scope'});
         try{
           if(sub==='/operator/replay')return send(200,readArchive(body.chatId,body.mid));
@@ -1118,7 +1125,7 @@ export class WhaleBridge {
         return send(200,{jobs,usage});
       }
       if ((sub === '/console' || sub === '/debug') && req.method === 'GET') {
-        const page=readConsoleFile(new URL('./studio.html',import.meta.url));
+        const page=studioPage();
         res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
           'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',
           'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"});

@@ -1,0 +1,83 @@
+import {readFileSync} from 'node:fs';
+import {memoryAdmin} from './memory-admin.mjs';
+
+export function studioPage() {
+  const html=readFileSync(new URL('./studio.html',import.meta.url),'utf8');
+  try {
+    const script=readFileSync(new URL('./operator-panels.bundle.js',import.meta.url),'utf8');
+    if (/<\/script/i.test(script)) throw Error('invalid inline asset');
+    return html.replace('<!--operator-panels-->',()=>'<script>'+script+'</script>');
+  } catch (e) {
+    if (e.code!=='ENOENT') throw e;
+    return html;
+  }
+}
+
+const metric=n=>Number.isSafeInteger(n)&&n>=0?n:null;
+const states=new Set(['已准备','已采用','已回复','主动沉默','等待超时','已被后续消息接替','已取消',
+  '请求失败','发送失败','已拦截','结束 · 未关联出站']);
+function aliases(prefix){
+  const map=new Map();
+  return key=>{
+    if(typeof key!=='string'||!key)return null;
+    if(!map.has(key))map.set(key,prefix+(map.size+1));
+    return map.get(key);
+  };
+}
+export function healthSnapshot(bridge,now=Date.now()){
+  const from=now-86400000;
+  const rows=bridge.storage.db.prepare(
+    'SELECT body FROM console_turns WHERE at BETWEEN ? AND ? ORDER BY at DESC LIMIT 256'
+  ).all(from,now);
+  const requestId=aliases('r'),turns=[];
+  for(const row of rows){
+    let t;
+    try{ t=JSON.parse(row.body); }catch{continue}
+    if(!t||metric(t.at)===null)continue;
+    const channel=String(t.chat).split(':')[0];
+    const requests=(Array.isArray(t.requests)?t.requests:[]).filter(Boolean).map(r=>({
+      id:requestId(r.requestId),model:typeof r.model==='string'&&/^[\w./:-]{1,96}$/.test(r.model)?r.model:null,
+      state:['started','finished','interrupted','failed','blocked'].includes(r.state)?r.state:null,
+      input:metric(r.input),cached:metric(r.cached),output:metric(r.output),
+      microCny:metric(r.microCny),startedAt:metric(r.startedAt),finishedAt:metric(r.finishedAt)
+    }));
+    turns.push({id:'t'+(turns.length+1),channel:['private','group','bili'].includes(channel)?channel:'other',
+      at:t.at,endedAt:metric(t.endedAt),status:states.has(t.status)?t.status:'待核',
+      replyCount:Array.isArray(t.replies)?t.replies.length:null,requests});
+  }
+  const services=[['网关',true],['QQ 上游',bridge.upstreamConnected],['主宿主',bridge.primary?.readyState===1]]
+    .map(([name,up])=>({name,state:up?'up':'down',checkedAt:now}));
+  // Point observations do not establish continuous coverage.
+  return {version:1,from,to:now,services,coverage:null,turns,tools:null};
+}
+
+export function galaxySnapshot(page,now=Date.now()){
+  const nodes=[],edges=[],actors=new Map();
+  for(const x of page.entries){
+    if(!x.active||!['person','event','impression'].includes(x.kind))continue;
+    const id='m'+(nodes.length+1);
+    const stamp=Date.parse(String(x.stamp).replace(' ','T')+'Z');
+    const title={person:'人物记录',event:'事件',impression:'印象'}[x.kind];
+    nodes.push({id,kind:x.kind==='event'?'event':'person',scope:'当前群',
+      label:x.topic||title+' '+(nodes.length+1),summary:x.text,sourceLabel:title+' v'+x.version,
+      createdAt:metric(stamp),lastUsedAt:null,hitsRetrieved:metric(x.hitsRetrieved),
+      hitsInjected:metric(x.hitsInjected),hitsUsed:metric(x.hitsUsed)});
+    for(const key of new Set((x.people||[]).map(String))){
+      if(!key)continue;
+      if(!actors.has(key)){
+        const person='p'+(actors.size+1);
+        actors.set(key,person);
+        nodes.push({id:person,kind:'person',scope:'当前群',label:'成员 '+actors.size,
+          sourceLabel:'当前快照内匿名编号',createdAt:null});
+      }
+      edges.push({from:actors.get(key),to:id,kind:'关联人物',strength:null});
+    }
+  }
+  return {version:1,asOf:now,nodes,edges,total:page.total,count:page.entries.length};
+}
+
+export async function panelRequest(bridge,body,read=memoryAdmin){
+  if(body?.view==='health')return healthSnapshot(bridge);
+  if(body?.view!=='galaxy'||typeof body.chatId!=='string'||!/^group:[1-9]\d*$/.test(body.chatId))return null;
+  return galaxySnapshot(await read({action:'list',chatId:body.chatId,graph:true}));
+}
