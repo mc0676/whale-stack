@@ -26,7 +26,7 @@ import { readBudget } from './budget-view.mjs';
 import { archive, readArchive } from './private-replay.mjs';
 import { STATIC_CONTEXT_SECTIONS } from '../adapters/dsh-bridge-context/index.js';
 import { memoryAdmin } from './memory-admin.mjs';
-import { panelRequest, studioPage } from './operator-panels.mjs';
+import { panelProxy, panelRequest, studioPage } from './operator-panels.mjs';
 import { CapabilityRoutes } from './capability-routes.mjs';
 import {
   parseCommand,
@@ -459,7 +459,9 @@ export class WhaleBridge {
       const sub = p.slice(prefix.length) || '/';
       if (sub==='/operator/history' || sub==='/operator/replay' || sub==='/operator/panels') {
         res.setHeader('Cache-Control','no-store');
-        if (!isLoopback || !httpTok || req.headers.authorization!=='Bearer '+httpTok ||
+        const credential=(httpTok && req.headers.authorization==='Bearer '+httpTok) ||
+          (sub==='/operator/panels' && isLoopback && panelProxy(req));
+        if (!isLoopback || !credential ||
             req.method!=='POST' || req.headers['x-whale-operator']!=='1') {
           return send(403,{error:'local authenticated operator required'});
         }

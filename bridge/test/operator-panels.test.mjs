@@ -3,7 +3,19 @@ import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { WhaleBridge } from '../src/bridge.mjs';
-import { panelRequest, healthSnapshot } from '../src/operator-panels.mjs';
+import { panelProxy, panelRequest, healthSnapshot } from '../src/operator-panels.mjs';
+
+test('panel proxy rejects absent, mismatched and cross-site credentials',()=>{
+  const value='a'.repeat(64),read=()=>value;
+  const headers={};
+  assert.equal(panelProxy({headers},read),false);
+  headers['x-whale-panel-key']=value;
+  assert.equal(panelProxy({headers},()=>''),false);
+  assert.equal(panelProxy({headers},()=>'b'.repeat(64)),false);
+  assert.equal(panelProxy({headers},read),true);
+  headers['sec-fetch-site']='cross-site';
+  assert.equal(panelProxy({headers},read),false);
+});
 
 test('operator panels require loopback, bearer, operator header and POST',async t=>{
   const db=new DatabaseSync(':memory:');

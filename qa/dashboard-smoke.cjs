@@ -103,7 +103,7 @@ async function studio(page) {
   await page.locator('#closePanelModal').click();
   blocked=true;
   await page.locator('#nav [data-page=health]').click();
-  await page.getByText('仅限已认证的本机操作员。').waitFor();
+  await page.getByText('请登录控制台后重试，或检查操作员权限。').waitFor();
   assert.equal(await page.locator('.whd-root,.wmg-root').count(),0);
   assert.deepEqual(errors,[]);
 }

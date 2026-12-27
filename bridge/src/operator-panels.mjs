@@ -1,5 +1,17 @@
 import {readFileSync} from 'node:fs';
 import {memoryAdmin} from './memory-admin.mjs';
+import {timingSafeEqual} from 'node:crypto';
+
+// Only the authenticated, exact-match proxy location can supply this server-only key.
+export function panelProxy(req,read=readFileSync){
+  const value=req.headers['x-whale-panel-key'];
+  if(typeof value!=='string'||!/^[a-f0-9]{64}$/.test(value))return false;
+  if(req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin')return false;
+  try{
+    const key=read(new URL('../data/operator-panel.key',import.meta.url),'utf8').trim();
+    return /^[a-f0-9]{64}$/.test(key)&&timingSafeEqual(Buffer.from(value),Buffer.from(key));
+  }catch{return false}
+}
 
 export function studioPage() {
   const html=readFileSync(new URL('./studio.html',import.meta.url),'utf8');
