@@ -497,9 +497,13 @@ export class DayDigest {
     }
 
     // 同域未完事项（openLoops）：最多 2 条、mentioned_count < 2、本窗口未注入过
+    const domains = isOwnerPriv
+      ? ['bili:owner', 'bili:chat', ...Array.from(ownerSet, id => 'private:' + id)]
+      : [chatId];
     const allOpen = this.db.prepare(
-      "SELECT * FROM open_loops WHERE status = 'open' AND expires_at > ? AND mentioned_count < 2 ORDER BY updated_at DESC LIMIT 20"
-    ).all(now);
+      `SELECT * FROM open_loops WHERE chat_id IN (${domains.map(() => '?').join(',')})
+       AND status = 'open' AND expires_at > ? AND mentioned_count < 2 ORDER BY updated_at DESC, id DESC`
+    ).all(...domains, now);
     let addedLoops = 0;
     for (const lp of allOpen) {
       if (addedLoops >= 2) break;

@@ -132,7 +132,7 @@ test('adapter apply maps turn/end reasons to timeout/cancelled/blocked outcomes 
 });
 
 test('Control timeout/blocked/waiting/cancelled notice gating and outgoing() rejection after timeout', (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100_000 });
   const sent = [];
   const fakeBridge = { sendDirectReply: (_type, chat, text) => sent.push({ chat, text }), lastInboundByChat: new Map() };
   const c = Object.create(Control.prototype);

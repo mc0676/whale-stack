@@ -35,6 +35,8 @@ export function projectHistory(messages, quoted=false) {
   for (let i=0; i<messages.length; i++) {
     const m=messages[i];
     if (m?.role==='user' && m.source?.kind==='plugin:dsh-onebot') {
+      // A later turn's final answer cannot complete interrupted tool calls.
+      calls.clear();
       user=m;
       active=true;
     } else if (active && m?.role==='assistant' && Array.isArray(m.content)) {

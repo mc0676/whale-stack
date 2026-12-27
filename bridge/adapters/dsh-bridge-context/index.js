@@ -205,7 +205,7 @@ export function apply(ctx, rawConfig = {}) {
     if(!info || info.turn!==event.data?.turn)return
     const reason=event.data.reason
     const outcome=reason?.kind==='error'?
-      (/timeout|timed out|超时/i.test([reason.error?.code,reason.error?.message].join(' '))?'timeout':'failed'):reason?.kind==='aborted'
+      (/timeout|timed\s*out|超时/i.test([reason.error?.code,reason.error?.message].join(' '))?'timeout':'failed'):reason?.kind==='aborted'
       ? (reason.reason?.kind==='hook' && reason.reason.reason==='whale-qq-idle'?'timeout':'cancelled')
       : reason?.kind==='blocked'?'blocked':'completed'
     close(info,outcome)
