@@ -1,0 +1,190 @@
+import { DAY_MS, SNAPSHOT_VERSION, VALID_KINDS } from './constants.mjs';
+
+/**
+ * 确定性 Mulberry32 PRNG，仅用于抽象合成基准与手动预览页。
+ */
+function createRng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const EDGE_KINDS = ['related', 'co_occurs', 'mentions', 'refines', 'same_topic'];
+
+/**
+ * 生成仅含抽象编号与数字统计的合成星图数据集。
+ * 不含任何真实聊天、昵称、身份标识或原生事件。
+ */
+export function generateAbstractDataset({
+  nodeCount = 5000,
+  edgeCount = 10000,
+  scopeCount = 8,
+  seed = 20261227,
+  asOf = Date.UTC(2026, 11, 27, 10, 0, 0),
+} = {}) {
+  const rand = createRng(seed);
+  const scopes = Array.from({ length: scopeCount }, (_, i) => `scope-${String(i + 1).padStart(2, '0')}`);
+  const sources = Array.from({ length: 12 }, (_, i) => `source-${String(i + 1).padStart(2, '0')}`);
+  const nodes = [];
+
+  for (let i = 0; i < nodeCount; i += 1) {
+    const num = String(i + 1).padStart(4, '0');
+    const kind = VALID_KINDS[Math.floor(rand() * VALID_KINDS.length)];
+    const scope = scopes[Math.floor(rand() * scopes.length)];
+    const ageDays = Math.floor(rand() * 180);
+    const createdAt = asOf - ageDays * DAY_MS - Math.floor(rand() * DAY_MS);
+
+    // 幂律使用次数：部分节点为 0（合法零值），少量核心节点高频
+    const u = rand();
+    const hitsUsed = u < 0.14 ? 0 : Math.floor((u ** 4) * 420);
+    const hitsInjected = hitsUsed + Math.floor(rand() * (hitsUsed === 0 ? 5 : 40));
+    const hitsRetrieved = hitsInjected + Math.floor(rand() * 60);
+    const lastUsedAt = hitsUsed === 0
+      ? null
+      : Math.min(asOf, createdAt + Math.floor(rand() * Math.max(1, asOf - createdAt)));
+
+    nodes.push({
+      id: `M-${num}`,
+      kind,
+      label: `抽象节点 #${num}`,
+      scope,
+      createdAt,
+      lastUsedAt,
+      hitsRetrieved,
+      hitsInjected,
+      hitsUsed,
+      summary: `抽象合成条目 ${num}（类型=${kind}，域=${scope}），仅用于性能压测与布局预览。`,
+      sourceLabel: sources[Math.floor(rand() * sources.length)],
+    });
+  }
+
+  const edges = [];
+  const usedPairs = new Set();
+  const maxPossible = Math.floor((nodeCount * (nodeCount - 1)) / 2);
+  const targetEdges = Math.min(edgeCount, maxPossible);
+  let attempts = 0;
+
+  while (edges.length < targetEdges && attempts < targetEdges * 6) {
+    attempts += 1;
+    const a = Math.floor(rand() * nodeCount);
+    // 70% 概率同域附近连边，30% 跨星域连接
+    let b;
+    if (rand() < 0.7) {
+      const span = Math.max(2, Math.floor(nodeCount / scopeCount));
+      b = (a + 1 + Math.floor(rand() * span)) % nodeCount;
+    } else {
+      b = Math.floor(rand() * nodeCount);
+    }
+    if (a === b) continue;
+    const lo = a < b ? a : b;
+    const hi = a < b ? b : a;
+    const key = lo * nodeCount + hi;
+    if (usedPairs.has(key)) continue;
+    usedPairs.add(key);
+
+    edges.push({
+      from: nodes[a].id,
+      to: nodes[b].id,
+      kind: EDGE_KINDS[Math.floor(rand() * EDGE_KINDS.length)],
+      strength: Number((0.08 + rand() * 0.92).toFixed(3)),
+    });
+  }
+
+  return {
+    version: SNAPSHOT_VERSION,
+    asOf,
+    nodes,
+    edges,
+  };
+}
+
+/**
+ * 异常与安全边界抽象样本：
+ * 覆盖断边、自环、重复 ID、零值、未知值、未知类型与脚本/样式文本。
+ */
+export function generateEdgeCaseDataset() {
+  const base = Date.UTC(2026, 11, 20, 8, 0, 0);
+  return {
+    version: SNAPSHOT_VERSION,
+    asOf: base + 5 * DAY_MS,
+    nodes: [
+      {
+        id: 'E-001',
+        kind: 'knowledge',
+        label: '<script>alert(1)</script> 抽象条目',
+        scope: 'scope-alpha',
+        createdAt: base,
+        lastUsedAt: base + DAY_MS,
+        hitsRetrieved: 12,
+        hitsInjected: 5,
+        hitsUsed: 3,
+        summary: '<style>body{display:none!important}</style><img src=x onerror=alert(2)> 纯文本校验',
+        sourceLabel: 'source-a',
+      },
+      {
+        id: 'E-001',
+        kind: 'person',
+        label: '重复 ID 应被忽略',
+        scope: 'scope-beta',
+        createdAt: base,
+        lastUsedAt: null,
+        hitsRetrieved: 99,
+        hitsInjected: 99,
+        hitsUsed: 99,
+        summary: 'duplicate',
+        sourceLabel: 'source-dup',
+      },
+      {
+        id: 'E-002',
+        kind: 'event',
+        label: '零值统计条目',
+        scope: 'scope-alpha',
+        createdAt: 0,
+        lastUsedAt: 0,
+        hitsRetrieved: 0,
+        hitsInjected: 0,
+        hitsUsed: 0,
+        summary: '合法零值应显示 0 而非未知。',
+        sourceLabel: 'source-b',
+      },
+      {
+        id: 'E-003',
+        kind: 'invalid_kind',
+        label: '',
+        scope: null,
+        createdAt: undefined,
+        lastUsedAt: Number.NaN,
+        hitsRetrieved: -3,
+        hitsInjected: Number.POSITIVE_INFINITY,
+        hitsUsed: null,
+        summary: '   ',
+        sourceLabel: undefined,
+      },
+      {
+        id: 'E-004',
+        kind: 'place',
+        label: '越界强度邻居',
+        scope: 'scope-beta',
+        createdAt: base + 2 * DAY_MS,
+        lastUsedAt: base + 3 * DAY_MS,
+        hitsRetrieved: 20,
+        hitsInjected: 15,
+        hitsUsed: 10,
+        summary: '用于验证强度截断与未知强度边。',
+        sourceLabel: 'source-c',
+      },
+    ],
+    edges: [
+      { from: 'E-001', to: 'E-002', kind: 'related', strength: 0 },
+      { from: 'E-001', to: 'E-004', kind: 'refines', strength: 1.8 },
+      { from: 'E-002', to: 'E-003', kind: null, strength: null },
+      { from: 'E-001', to: 'E-001', kind: 'self', strength: 0.5 },
+      { from: 'E-001', to: 'E-MISSING', kind: 'broken', strength: 0.9 },
+      { from: 'NO-SUCH-A', to: 'NO-SUCH-B', kind: 'broken', strength: 0.3 },
+    ],
+  };
+}
