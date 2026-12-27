@@ -258,3 +258,236 @@ test('dsh-bridge-context registers bridge:turn-anchor only when turnAnchor is se
   assert.equal(spec.text({ session: { id: 'bili-whale-chat' } }), '[状态锚点] 测试');
   assert.equal(spec.text({ session: { id: 'web-main' } }), '');
 });
+
+test('dsh-bridge-context syncs per-session permission presets in system-prompt/assemble', async () => {
+  let modeResp = { mode: 'workspace-write', active: false, explicit: false };
+  const resetCalls = [];
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/bridge/session-permission') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ chatId: u.searchParams.get('chatId'), sessionId: u.searchParams.get('sessionId'), ...modeResp }));
+      return;
+    }
+    if (u.pathname === '/bridge/session-permission/reset') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        resetCalls.push(JSON.parse(body || '{}'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  let currentPreset = 'workspace-write';
+  const presetCalls = [];
+  const handlers = {};
+  const presetsSvc = {
+    current: () => currentPreset,
+    set: (_session, preset) => { currentPreset = preset; presetCalls.push(preset); },
+  };
+  apply({
+    get: (name) => name === 'permissionPresets' ? presetsSvc : (name === 'sandboxPolicy' ? { resolve: () => ({ workspaceRoot: '/root' }) } : undefined),
+    on(evt, fn) { handlers[evt] = fn; return () => {}; },
+    systemPrompt: {
+      section() { return () => {}; },
+      context() { return () => {}; },
+    },
+  }, { bridgeUrl: `http://127.0.0.1:${port}/bridge` });
+
+  const agent = { session: { id: 'onebot-private-10002-s1', header: { cwd: '/root' } } };
+  const makeAssembly = () => ({
+    contexts: [
+      { name: 'sandbox:policy', text: 'Current DSH file policy: workspace-write.' },
+      { name: 'approval:policy', text: 'Approval prompts are enabled.' },
+    ],
+  });
+
+  // Untouched default session: no set() calls
+  const a0 = await handlers['system-prompt/assemble'](makeAssembly(), { agent, scope: agent }, async () => makeAssembly());
+  assert.deepEqual(presetCalls, []);
+  assert.match(a0.contexts[0].text, /workspace-write/);
+
+  // Elevated session: switches to danger-full-access and rewrites contexts
+  modeResp = { mode: 'danger-full-access', active: true, explicit: true };
+  const a1 = await handlers['system-prompt/assemble'](makeAssembly(), { agent, scope: agent }, async () => makeAssembly());
+  assert.deepEqual(presetCalls, ['danger-full-access']);
+  assert.match(a1.contexts[0].text, /danger-full-access/);
+  assert.match(a1.contexts[1].text, /disabled/);
+
+  // Explicitly closed via 鲸 收权: switches back to workspace-write and rewrites contexts
+  modeResp = { mode: 'workspace-write', active: false, explicit: true };
+  const a2 = await handlers['system-prompt/assemble'](makeAssembly(), { agent, scope: agent }, async () => makeAssembly());
+  assert.deepEqual(presetCalls, ['danger-full-access', 'workspace-write']);
+  assert.match(a2.contexts[0].text, /workspace-write/);
+  assert.match(a2.contexts[1].text, /enabled/);
+
+  // Disposed notifies gateway
+  handlers['agent/disposed']({ agent });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(resetCalls, [{ chatId: 'private:10002', sessionId: 'onebot-private-10002-s1' }]);
+
+  await new Promise((r) => srv.close(r));
+});
+
+test('mountDirectory keeps ALWAYS_OPEN tools open and whale_owner_dm posts to /owner-dm', async () => {
+  const prevAll = process.env.WHALE_ALL_QQ;
+  process.env.WHALE_ALL_QQ = '1';
+  const dmRequests = [];
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/bridge/owner-dm' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        dmRequests.push(JSON.parse(body || '{}'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, message: 'owner_notified' }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  try {
+    const handlers = {};
+    const denied = [];
+    const registeredTools = [];
+    const mockCtx = {
+      on: (ev, fn) => { handlers[ev] = fn; return () => {}; },
+      systemPrompt: { section() { return () => {}; }, context() { return () => {}; } },
+      tools: { register: (def) => { registeredTools.push(def); return () => {}; } },
+    };
+    apply(mockCtx, { bridgeUrl: `http://127.0.0.1:${port}/bridge` });
+
+    const ownerDmTool = registeredTools.find((t) => t.name === 'whale_owner_dm');
+    const browser = registeredTools.find(t => t.name === 'whale_browser');
+    const video = registeredTools.find(t => t.name === 'whale_video');
+    assert.ok(video);
+    assert.deepEqual(Object.keys(video.parameters.properties), ['bvid','mode','at']);
+    assert.equal((await video.execute({}, {})).text, 'current_turn_required');
+    assert.ok(browser);
+    const guarded=await browser.execute({op:'gui_open',url:'https://example.com/'},{agent:{session:{id:'onebot-group-200000001-s1'}}});
+    assert.equal(JSON.parse(guarded.text).error,'human_control_required');
+    assert.equal((await browser.execute({ op: 'open' }, {})).text, 'browser_unavailable');
+    assert.ok(ownerDmTool, 'whale_owner_dm should be registered');
+    const res = await ownerDmTool.execute(
+      { kind: 'link', url: 'https://example.com', note: 'hi' },
+      { agent: { session: { id: 'onebot-group-200000001-s1' } } }
+    );
+    assert.equal(res.text, 'owner_notified');
+    assert.equal(dmRequests.length, 1);
+    assert.equal(dmRequests[0].chatId, 'group:200000001');
+    assert.equal(dmRequests[0].kind, 'link');
+
+    const agent = {
+      session: { id: 'onebot-group-200000001-s1' },
+      ctx: {
+        tools: {
+          definitions: () => [
+            { name: 'modlens_read_image' },
+            { name: 'qq_send_image' },
+            { name: 'whale_owner_dm' },
+            { name: 'whale_browser' },
+            { name: 'whale_video' },
+            ...['whale_memory','whale_recent_chat','whale_draw','whale_qq'].map(name=>({name})),
+            { name: 'bash' },
+          ],
+          executable: () => true,
+          restrict: ({ deny }) => { denied.push(...deny); return () => {}; },
+          register: () => () => {},
+        },
+      },
+    };
+    handlers['agent/inbox/claimed']({ agent, turn: 1 });
+    assert.ok(denied.includes('bash'));
+    assert.ok(!denied.includes('modlens_read_image'));
+    assert.ok(!denied.includes('qq_send_image'));
+    assert.ok(!denied.includes('whale_owner_dm'));
+    assert.ok(!denied.includes('whale_browser'));
+    assert.ok(!denied.includes('whale_video'));
+    assert.ok(registeredTools.some(t => t.name === 'whale_bili_search'));
+    assert.equal(video.parameters.properties.bvid.pattern, undefined);
+    assert.equal(video.parameters.properties.bvid.maxLength, 512);
+    for (const n of ['whale_memory','whale_recent_chat','whale_draw','whale_qq','whale_bili_search'])assert.ok(!denied.includes(n));
+    for (const n of ['whale_qq','whale_draw','whale_bili_search']) {
+      const task=registeredTools.find(t=>t.name===n);
+      assert.ok(task);
+      assert.equal(JSON.parse((await task.execute({},{})).text).error,'current_turn_required');
+      for(const field of ['chatId','sessionId','target','group_id','user_id','file_id'])assert.ok(!task.parameters.properties[field]);
+    }
+  } finally {
+    if (prevAll === undefined) delete process.env.WHALE_ALL_QQ;
+    else process.env.WHALE_ALL_QQ = prevAll;
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+test('mountDirectory hides shell/file in group default sandbox and allows after elevation', async () => {
+  const prevAll = process.env.WHALE_ALL_QQ;
+  process.env.WHALE_ALL_QQ = '1';
+  try {
+    let sandboxed = true;
+    let elevated = false;
+    const handlers = {};
+    const denied = [];
+    const registered = [];
+    const mockCtx = {
+      on: (ev, fn) => { handlers[ev] = fn; return () => {}; },
+    };
+    mountDirectory(mockCtx, parseChatIdFromSessionId, undefined, {
+      isGroupSandbox: () => sandboxed,
+      verifyElevated: async () => elevated,
+    });
+    const makeAgent = () => ({
+      session: { id: 'onebot-group-200000001-sbx' },
+      ctx: {
+        tools: {
+          definitions: () => [
+            { name: 'bash' },
+            { name: 'read' },
+            { name: 'whale_bili_search' },
+            { name: 'qq_group_history' },
+          ],
+          executable: () => true,
+          restrict: ({ deny }) => { denied.push(...deny); return () => {}; },
+          register: (tool) => { registered.push(tool); return () => {}; },
+        },
+      },
+    });
+    const agent1 = makeAgent();
+    handlers['agent/inbox/claimed']({ agent: agent1, turn: 1 });
+    assert.ok(denied.includes('bash'));
+    assert.ok(denied.includes('read'));
+    assert.ok(!denied.includes('whale_bili_search'));
+    const open1 = registered.at(-1);
+    assert.doesNotMatch(open1.description, /shell\/bash|file\/read/);
+    assert.match(open1.description, /qq\/qq_group_history/);
+
+    // When unlocked at claim time, verifyElevated still guards whale_open.execute
+    sandboxed = false;
+    elevated = false;
+    registered.length = 0;
+    const agent2 = makeAgent();
+    handlers['agent/inbox/claimed']({ agent: agent2, turn: 2 });
+    const open2 = registered.at(-1);
+    assert.match(open2.description, /shell\/bash/);
+    const blocked = JSON.parse((await open2.execute({ paths: ['shell/bash'] }, { agent: agent2 })).text);
+    assert.equal(blocked.status, 'sandbox_denied');
+
+    elevated = true;
+    const allowed = await open2.execute({ paths: ['shell/bash'] }, { agent: agent2 });
+    assert.equal(allowed.text, 'ok');
+  } finally {
+    if (prevAll === undefined) delete process.env.WHALE_ALL_QQ;
+    else process.env.WHALE_ALL_QQ = prevAll;
+  }
+});

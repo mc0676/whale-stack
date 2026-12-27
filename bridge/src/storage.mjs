@@ -7,6 +7,7 @@ const DEFAULT_MODE = { at: true, keyword: true, random: true };
 export class GatewayStorage {
   constructor(dbPath, opts = {}) {
     this.dbPath = dbPath;
+    this.formationLedger = opts.formationLedger ?? process.env.WHALE_FORMATION_LEDGER;
     this.maxMessagesPerChat = opts.maxMessagesPerChat ?? 1000;
     this.maxMessageAgeDays = opts.maxMessageAgeDays ?? 14;
     this.annotationTtlMs = opts.annotationTtlMs ?? 300_000;
@@ -305,8 +306,8 @@ export class GatewayStorage {
   }
 
   recordJudgeLog({ ts = Date.now(), chatId, prompt, rawOutput = '', parsed = '', applied = '', error = '' } = {}) {
-    if (!chatId || !prompt) return false;
-    this.stmts.insertJudgeLog.run(ts, String(chatId), String(prompt), String(rawOutput || ''), String(parsed || ''), String(applied || ''), String(error || ''));
+    if (!chatId || (!prompt && !error)) return false;
+    this.stmts.insertJudgeLog.run(ts, String(chatId), String(prompt || ''), String(rawOutput || ''), String(parsed || ''), String(applied || ''), String(error || ''));
     return true;
   }
 
@@ -552,19 +553,47 @@ export class GatewayStorage {
     };
   }
 
+  // Protect original OneBot rows from the count cap only. Explicit removals
+  // and the configured maximum age still apply. No copy of the message body.
+  pendingEvidence() {
+    const pins = new Map();
+    if (!this.formationLedger) return pins;
+    const ledger = new DatabaseSync(this.formationLedger, { readOnly: true });
+    try {
+      ledger.exec('PRAGMA busy_timeout=250; BEGIN');
+      for (const row of ledger.prepare(`
+        SELECT s.scope, coalesce(i.next_seq,s.first_seq) AS cursor
+        FROM formation_start s LEFT JOIN formation_intake i USING(scope)
+        WHERE s.scope LIKE 'group:%'`).all()) {
+        pins.set(row.scope, { cursor: row.cursor, ids: [] });
+      }
+      for (const {scope,seq} of ledger.prepare(`
+        SELECT scope,seq FROM formation_queue
+        WHERE state IN ('waiting','held','review')`).iterate()) {
+        pins.get(scope)?.ids.push(seq);
+      }
+      return pins;
+    } finally {
+      ledger.close();
+    }
+  }
+
   prune(now = Date.now()) {
     const cutoffSec = Math.floor(now / 1000) - this.maxMessageAgeDays * 86_400;
     this.db.prepare('DELETE FROM messages WHERE ts < ?').run(cutoffSec);
     this.db.prepare('DELETE FROM turn_annotations WHERE expires_at < ?').run(now);
+    const pins = this.pendingEvidence();
     const chats = this.db.prepare('SELECT DISTINCT chat_id FROM messages').all();
     const trimStmt = this.db.prepare(`
       DELETE FROM messages
-      WHERE chat_id = ? AND seq NOT IN (
+      WHERE chat_id = ? AND seq < ? AND seq NOT IN (SELECT value FROM json_each(?)) AND seq NOT IN (
         SELECT seq FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT ?
       )
     `);
     for (const { chat_id } of chats) {
-      trimStmt.run(chat_id, chat_id, this.maxMessagesPerChat);
+      const pin = pins.get(chat_id);
+      trimStmt.run(chat_id, pin?.cursor ?? Number.MAX_SAFE_INTEGER, JSON.stringify(pin?.ids ?? []),
+        chat_id, this.maxMessagesPerChat);
     }
   }
 

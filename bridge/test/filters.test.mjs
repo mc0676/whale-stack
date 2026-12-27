@@ -135,6 +135,18 @@ test('evaluateTrigger respects @, reply verification, wakeSkip, adminMentionIds,
   );
   assert.equal(adminSubstrFalse.triggered, false);
 
+  // CQ:json share card containing admin QQ must not false-trigger admin_id_wake
+  const adminJsonCard = evaluateTrigger(
+    {
+      user_id: 10002,
+      sender: { card: '管理员' },
+      raw_message: '[CQ:json,data={"uin":10002,"meta":{"detail":"share"}}]',
+      message: [{ type: 'json', data: { data: '{"uin":10002}' } }],
+    },
+    { botQQ: '10001', triggerCfg, isAdmin: true }
+  );
+  assert.equal(adminJsonCard.triggered, false);
+
   // Random poke disabled in dive mode
   const pokeDive = evaluateTrigger(
     { user_id: 222, sender: { card: '路人' }, message: [{ type: 'text', data: { text: '吃什么' } }] },
@@ -221,4 +233,26 @@ test('cardTitle extracts detail_1 desc and resolveQuote expands private forward 
     call: async () => ({ message_id: 889, group_id: 200000001, user_id: 100000001, sender: { user_id: 100000001 }, message: [{ type: 'text', data: { text: 'leak' } }] }),
   });
   assert.equal(rejected.text, '[合并转发]');
+});
+
+test('parseCommand supports spaced and unspaced full-permission toggle commands without matching normal speech', () => {
+  const cmdCfg = {
+    prefix: '鲸',
+    verbs: ['dive', 'cruise', 'drift', 'toggle', 'reset', 'sonar', 'help', 'full', 'sandbox'],
+    aliases: {
+      全权: 'full',
+      放权: 'full',
+      收权: 'sandbox',
+      关闭全权: 'sandbox',
+      全权关: 'sandbox',
+    },
+  };
+  assert.deepEqual(parseCommand('鲸 全权', cmdCfg), { kind: 'whale', verb: 'full', rawVerb: '全权', arg: '' });
+  assert.deepEqual(parseCommand('鲸全权', cmdCfg), { kind: 'whale', verb: 'full', rawVerb: '全权', arg: '' });
+  assert.deepEqual(parseCommand('鲸 全权 关', cmdCfg), { kind: 'whale', verb: 'full', rawVerb: '全权', arg: '关' });
+  assert.deepEqual(parseCommand('鲸 收权', cmdCfg), { kind: 'whale', verb: 'sandbox', rawVerb: '收权', arg: '' });
+  assert.deepEqual(parseCommand('鲸收权', cmdCfg), { kind: 'whale', verb: 'sandbox', rawVerb: '收权', arg: '' });
+  assert.deepEqual(parseCommand('鲸 关闭全权', cmdCfg), { kind: 'whale', verb: 'sandbox', rawVerb: '关闭全权', arg: '' });
+  assert.equal(parseCommand('鲸鱼真可爱', cmdCfg), undefined);
+  assert.equal(parseCommand('鲸', cmdCfg), undefined);
 });

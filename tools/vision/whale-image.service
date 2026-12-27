@@ -1,0 +1,25 @@
+[Unit]
+Description=Whale image result delivery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=DSH_HOME=/root/.dsh
+ExecStart=/usr/bin/node /opt/whale-image/gen-image.mjs --daemon
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/.dsh/image-jobs /root/.dsh/media/onebot/gen
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=512M
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target

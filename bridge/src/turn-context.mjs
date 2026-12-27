@@ -76,7 +76,7 @@ export function sceneOf({chatId,actor,botQQ,relation,quote,reason,profile={}}) {
   const group = chatId.startsWith('group:');
   const trusted = new Set(trustedQQs());
   const peerQQ = !group && chatId.startsWith('private:') ? qq(chatId.slice(8)) : qq(actor);
-  const privKind = trusted.has(peerQQ) ? '私聊·主人' : (chatId.startsWith('private:') ? '私聊·好友' : '私聊');
+  const privKind = trusted.has(peerQQ) ? '私聊·开发者' : (chatId.startsWith('private:') ? '私聊·好友' : '私聊');
   const kind = !group ? privKind : relation.targets.includes(String(botQQ)) ? '群聊·直接提及我'
     : quote && qq(botQQ) && quote.author === String(botQQ) ? '群聊·回复我'
     : relation.reply ? '群聊·引用' : relation.targets.includes('all') ? '群聊·全体通知'
@@ -92,10 +92,10 @@ export function sceneOf({chatId,actor,botQQ,relation,quote,reason,profile={}}) {
   if (group) {
     const masterRole = profile.ownerRole || (trusted.has(qq(profile.ownerQQ)) ? '群主'
       : (profile.adminQQs || []).some(q => trusted.has(qq(q))) ? '管理员' : '');
-    if (masterRole) parts.push('主人身份 '+atom(masterRole));
+    if (masterRole) parts.push('开发者身份 '+atom(masterRole));
   }
   if (profile.note) parts.push(atom(profile.note));
-  if (qq(actor)) parts.push('发言 '+qq(actor)+(trusted.has(qq(actor))?'(主人)':''));
+  if (qq(actor)) parts.push('发言 '+qq(actor)+(trusted.has(qq(actor))?'(开发者)':''));
   if (relation.targets.length) parts.push('@ '+relation.targets.join('、'));
   if (reason==='attention' || reason==='random_poke') parts.push('可沉默');
   return parts.join(' · ');
@@ -104,7 +104,7 @@ export function sceneOf({chatId,actor,botQQ,relation,quote,reason,profile={}}) {
 export function sceneProfileOf({ chatId, profile = {} } = {}) {
   const id = String(chatId || '');
   if (id.startsWith('bili:')) {
-    if (id === 'bili:owner' || id === 'bili:chat') return 'B站档案：主人私信';
+    if (id === 'bili:owner' || id === 'bili:chat') return 'B站档案：开发者私信';
     if (id.startsWith('bili:peer:')) return `B站档案：访客私信 ${id.slice(10)}`;
     if (id === 'bili:live') return 'B站档案：直播间';
     if (id === 'bili:public' || id === 'bili:comment') return 'B站档案：评论区与公开互动';
@@ -114,7 +114,7 @@ export function sceneProfileOf({ chatId, profile = {} } = {}) {
   const trusted = new Set(trustedQQs());
   if (!group) {
     if (!id.startsWith('private:')) return '';
-    return trusted.has(qq(id.slice(8))) ? '私聊档案：主人私聊' : '私聊档案：好友私聊';
+    return trusted.has(qq(id.slice(8))) ? '私聊档案：开发者私聊' : '私聊档案：好友私聊';
   }
   const parts = [];
   if (profile.name) parts.push(atom(profile.name));
@@ -125,7 +125,7 @@ export function sceneProfileOf({ chatId, profile = {} } = {}) {
   }
   const masterRole = profile.ownerRole || (trusted.has(qq(profile.ownerQQ)) ? '群主'
     : (profile.adminQQs || []).some((q) => trusted.has(qq(q))) ? '管理员' : '');
-  if (masterRole) parts.push('主人身份 ' + atom(masterRole));
+  if (masterRole) parts.push('开发者身份 ' + atom(masterRole));
   if (profile.note) parts.push(atom(profile.note));
   return parts.length ? '本群档案：' + parts.join(' · ') : '';
 }
@@ -134,7 +134,7 @@ export function sceneDynamicOf({ chatId, actor, botQQ, relation, quote, reason }
   const id = String(chatId || '');
   const group = id.startsWith('group:');
   const trusted = new Set(trustedQQs());
-  const biliKind = id === 'bili:owner' || id === 'bili:chat' ? 'B站私信·主人'
+  const biliKind = id === 'bili:owner' || id === 'bili:chat' ? 'B站私信·开发者'
     : id.startsWith('bili:peer:') ? 'B站私信·访客'
     : id === 'bili:live' ? 'B站直播'
     : id.startsWith('bili:') ? 'B站公开' : '';
@@ -146,7 +146,7 @@ export function sceneDynamicOf({ chatId, actor, botQQ, relation, quote, reason }
     : relation?.targets?.length ? '群聊·提及他人'
     : ['random_poke', 'attention'].includes(reason) ? '群聊·旁听' : '群聊');
   const parts = [kind];
-  if (qq(actor)) parts.push((id.startsWith('bili:') ? 'UID ' : '发言 ') + qq(actor) + (!id.startsWith('bili:') && trusted.has(qq(actor)) ? '(主人)' : ''));
+  if (qq(actor)) parts.push((id.startsWith('bili:') ? 'UID ' : '发言 ') + qq(actor) + (!id.startsWith('bili:') && trusted.has(qq(actor)) ? '(开发者)' : ''));
   if (relation?.targets?.length) parts.push('@ ' + relation.targets.join('、'));
   if (reason === 'attention' || reason === 'random_poke') parts.push('可沉默');
   return parts.join(' · ');
@@ -164,7 +164,7 @@ function clip(text,cap) {
   return result+suffix;
 }
 
-export function composeTurn(data,{current,quote,today=[],botQQ,profiles={},maxBytes=3200}={}) {
+export function composeTurn(data,{current,quote,today=[],digestText='',botQQ,profiles={},maxBytes=4800}={}) {
   const metadata=data.annotations?.meta ?? {};
   const relation=metadata.relation ?? {targets:[],reply:''};
   const own=data.chatId.startsWith('group:');
@@ -173,7 +173,7 @@ export function composeTurn(data,{current,quote,today=[],botQQ,profiles={},maxBy
   const scene=sceneProfile
     ? sceneDynamicOf({chatId:data.chatId,actor:current.user_id,botQQ,relation,quote,reason:data.annotations?.triggerReason})
     : sceneOf({chatId:data.chatId,actor:current.user_id,botQQ,relation,quote,reason:data.annotations?.triggerReason,profile});
-  const cap=Number.isSafeInteger(maxBytes) && maxBytes>=256 ? maxBytes : 3200;
+  const cap=Number.isSafeInteger(maxBytes) && maxBytes>=256 ? maxBytes : 4800;
   const label=relation.reply ? '引用 '+(qq(quote?.author)||'作者未知')+' mid='+relation.reply+'：' : '';
   const original=label ? String(quote?.text || '[原文不可用]') : '';
   const required=sceneProfile
@@ -187,17 +187,22 @@ export function composeTurn(data,{current,quote,today=[],botQQ,profiles={},maxBy
   if (flags.includes('probe_bait_rewrite')) notices.push('探测消息已改写');
   if (flags.includes('admin_id_wake')) notices.push('管理员账号触发');
   const fullScene=[scene,...notices].join('\n');
-  const annotationText=bytes(fullScene)+bytes(direct)+2<=cap ? fullScene :
+  let annotationText=bytes(fullScene)+bytes(direct)+2<=cap ? fullScene :
     bytes(scene)+bytes(direct)+2<=cap ? scene : required;
   const lines=[];
   const history=own ? data.deltaMessages ?? [] : [];
   const title='[群聊背景]\n';
   let left=cap-bytes(direct)-bytes(annotationText)-bytes(title)-2;
   const labelToday='[今日回顾]';
+  const digestPrefix=String(digestText||'').trim();
+  const digestBytes=digestPrefix?bytes(digestPrefix)+1:0;
   const dayCapacity=Math.max(0,left-bytes(labelToday)-2);
-  const dayReserve=today.length ? Math.max(0,Math.min(
-    today.reduce((sum,item)=>sum+bytes(item.text)+1,bytes(labelToday)+2),
-    Math.floor(left*0.4))) : 0;
+  const wantTodayBytes=today.length?today.reduce((sum,item)=>sum+bytes(item.text)+1,bytes(labelToday)+2):0;
+  const wantDayTotal=digestBytes+wantTodayBytes;
+  const detailed=today.filter(item=>item.detail);
+  const priorityBytes=detailed.length?digestBytes+bytes(labelToday)+2+
+    detailed.reduce((sum,item)=>sum+bytes(item.text)+1,0):0;
+  const dayReserve=Math.max(0,Math.min(left,wantDayTotal,Math.max(priorityBytes,Math.floor(left*0.55))));
   left-=dayReserve;
   const seen=new Set();
   for (let i=history.length-1;i>=0;i--) {
@@ -215,13 +220,30 @@ export function composeTurn(data,{current,quote,today=[],botQQ,profiles={},maxBy
   lines.reverse();
   const background=lines.length ? title+lines.map(x=>x.line).join('\n') : '';
   const saved=[],usedDaySeqs=[];
-  left+=dayReserve-bytes(labelToday)-2;
-  for(const item of today.slice().reverse()){
-    const n=bytes(item.text)+1;
-    if(n<=left){saved.unshift(item.text);usedDaySeqs.push(item.seq);left-=n;}
+  left+=dayReserve;
+  let keptDigest='';
+  if (digestPrefix && bytes(digestPrefix)<=left) {
+    keptDigest=digestPrefix;
+    left-=bytes(digestPrefix)+1;
   }
-  const dayText=saved.length?[labelToday,...saved].join('\n'):'';
+  if (today.length && left>bytes(labelToday)+2) {
+    left-=bytes(labelToday)+2;
+    const ordered=today.slice().reverse().sort((a,b)=>Number(!!b.detail)-Number(!!a.detail));
+    for(const item of ordered){
+      const n=bytes(item.text)+1;
+      if(n<=left){usedDaySeqs.push(item.seq);left-=n;}
+    }
+    for(const item of today)if(usedDaySeqs.includes(item.seq))saved.push(item.text);
+  }
+  const todayBlock=saved.length?[labelToday,...saved].join('\n'):'';
+  const dayText=[keptDigest,todayBlock].filter(Boolean).join('\n');
   const deltaText=[dayText,background,direct].filter(Boolean).join('\n');
+  const videoHint='本轮涉及视频时，可直接用看视频工具查看当前消息或上下文中的相关视频，无需等人点名。已看过的复用结果。';
+  if (/\bBV[0-9A-Za-z]{10}\b|b23\.tv\/|bilibili\.com\/video\/|\[CQ:video[，,\]]/.test(
+    [current.raw_text,current.text_summary,deltaText].join('\n')
+  ) && bytes(annotationText)+bytes(deltaText)+bytes(videoHint)+2<=cap) {
+    annotationText+='\n'+videoHint;
+  }
   return {version:2,sceneProfile,annotationText,deltaText,background,direct,dayText,usedDaySeqs,
     dayCapacity,
     diagnostics:{omitted:history.length-lines.length,firstSeq:lines[0]?.seq??null,
@@ -268,9 +290,10 @@ export class TurnTrace {
         cacheWrite:metric(body.cacheWrite),uncached:metric(body.uncached),
         estimatedInput:metric(body.estimatedInput),maximum:metric(body.maximum),
         budgetState:['observe','unconfirmed','settled'].includes(body.budgetState)?body.budgetState:null,
-        shapes:Object.fromEntries(['system','messages','tools','toolResults','toolHistory','toolCount']
+        shapes:Object.fromEntries(['system','messages','tools','toolResults','toolHistory','toolCount',
+          'historyTrimmed','historySaved','historyRestored']
           .map(k=>[k,metric(body.shapes?.[k])])),
-        startedAt:metric(body.startedAt),finishedAt:metric(body.finishedAt),
+        startedAt:metric(body.startedAt),firstContentAt:metric(body.firstContentAt),finishedAt:metric(body.finishedAt),
         output:metric(body.output),microCny:metric(body.microCny),ts:Date.now()};
       if (found) {
         for (const [field,value] of Object.entries(req)) {

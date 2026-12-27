@@ -1,0 +1,16 @@
+    location ^~ /fish/gui/ {
+        auth_request /_auth;
+        error_page 401 = @to_login;
+        error_page 502 504 = @fish_gui_gone;
+        proxy_pass http://unix:/run/whale-gui/web:;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Cookie "";
+        proxy_set_header Authorization "";
+        proxy_set_header Host $host;
+        proxy_buffering off;
+        proxy_read_timeout 330s;
+        access_log off;
+    }
+    location @fish_gui_gone { return 410; }

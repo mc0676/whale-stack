@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import {DEFAULT_VERBS} from './filters.mjs'
 import {createHash,randomUUID,timingSafeEqual} from 'node:crypto'
-import {EMOTIONS,DRIVES,BONDS,RESIDUALS,DIM_CN,BASELINES,AFTERMATH} from './mood.mjs'
+import {EMOTIONS,DRIVES,BONDS,RESIDUALS,DIM_CN,BASELINES,AFTERMATH,circadianFatigueBaseline} from './mood.mjs'
 
 const groups={A:EMOTIONS,B:DRIVES,C:BONDS,D:RESIDUALS}
 const templates={A1:'即时 · 随回合回落',A2:'即时 · 阈值放大',B1:'驱力 · 随时间积累',B2:'驱力 · 活动与恢复',C1:'关系 · 按人维持',C2:'关系 · 缓慢回落',D1:'残余 · 长效衰减',D2:'残余 · 保持至解除'}
@@ -37,7 +38,7 @@ function validate(c,prior){
     }
   }
   check(string(c.prefix,8)&&c.prefix.trim()&&Object.keys(c.aliases).length<=64)
-  for(const [k,v] of Object.entries(c.aliases))check(/^[\p{L}\d_-]{1,24}$/u.test(k)&&!(k in Object.prototype)&&['dive','cruise','drift','toggle','reset','sonar','help'].includes(v))
+  for(const [k,v] of Object.entries(c.aliases))check(/^[\p{L}\d_-]{1,24}$/u.test(k)&&!(k in Object.prototype)&&DEFAULT_VERBS.includes(v))
   check(Buffer.byteLength(JSON.stringify(c))<96000)
 }
 export class Control {
@@ -152,6 +153,10 @@ export class Control {
       (actor?this.b.mood.getScope('bond:'+actor)[d.id]?.value??d.baseline:null):
       this.b.mood.get('global',d.id).value]))
   }
+  peerValues(actor){
+    if(!actor)return null
+    return Object.fromEntries(this.ids('A').map(id=>[id,Number(this.b.mood.get('peer:'+actor,id).value)]))
+  }
   recall(chat,sid,mid,text){
     if(!mid||!sid||!chat||!text)return
     const key=JSON.stringify([chat,sid,String(mid)])
@@ -207,7 +212,8 @@ export class Control {
     const d=this.decisions.get(chat+'/'+mid)
     const t={trace,chat,mid:String(mid),sid,at:Date.now(),version:this.version,reason:reason||d?.reason,actor,
       auto:d?.auto||['random_poke','attention'].includes(reason),status:'已准备',replies:[],changes:{},
-      values:this.values(actor),labels:Object.fromEntries(this.dims.map(d=>[d.id,d.name])),
+      introspect:'',
+      values:this.values(actor),peerValues:this.peerValues(actor),labels:Object.fromEntries(this.dims.map(d=>[d.id,d.name])),
       sections:Object.fromEntries(['sceneProfile','annotationText','direct','background','dayText'].map(k=>[k,sections[k]]))}
     const key=JSON.stringify([chat,sid,String(mid)])
     const pending=this.recalls.get(key)
@@ -228,12 +234,38 @@ export class Control {
     if(!t.ended)this.running.set(t.chat,t.trace)
     this.saveTurn(t)
   }
+  turnNotice(body,kind){
+    const t=this.recent.get(body.traceId)
+    if(!t || t.chat!==body.chatId || t.mid!==String(body.mid) || t.auto ||
+       !/^private:[1-9]\d*$/.test(t.chat) || !t.adopted || t.ended ||
+       this.running.get(t.chat)!==t.trace || t.replies.length || t.noticeEnd)return
+    const waiting=kind==='waiting'
+    if(waiting && (t.noticeWait || Date.now()-t.at<30000))return
+    const cancelled=kind==='cancelled' && t.noticeWait
+    if(!waiting && !cancelled && kind!=='failed')return
+    if(waiting)t.noticeWait=true
+    else t.noticeEnd=true
+    const send=()=>{
+      if(t.replies.length || (waiting && t.ended) || this.recent.get(t.trace)!==t)return
+      const running=this.running.get(t.chat)
+      if(running && running!==t.trace)return
+      const newer=[...this.recent.values()].some(x=>x.chat===t.chat && x.at>t.at)
+      if(newer || this.b.lastInboundByChat?.get(t.chat)?.ts>t.at)return
+      const text=waiting?'这次等得有点久，还在等结果。':cancelled?'这次处理已经停止。':'这次处理出错了，没能继续。'
+      void this.b.sendDirectReply(t.chat.split(':')[0],t.chat,text,{skipRecord:true})
+    }
+    if(waiting)send()
+    else setTimeout(send,cancelled?15000:2500).unref()
+  }
   stop(body){
     const t=this.recent.get(body.traceId)
-    if(!t||t.chat!==body.chatId||t.mid!==String(body.mid))return
+    if(!t||t.chat!==body.chatId||t.mid!==String(body.mid)||t.ended)return
+    this.turnNotice(body,body.outcome)
     if(this.running.get(t.chat)===t.trace)this.running.delete(t.chat)
     t.ended=true;t.endedAt=Date.now()
-    if(!t.replies.length&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
+    const outcome={failed:'请求失败',timeout:'等待超时',cancelled:'已取消',blocked:'已拦截',superseded:'已被后续消息接替'}
+    if(Object.hasOwn(outcome,body.outcome))t.status=outcome[body.outcome]
+    else if(!t.replies.length&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
     this.saveTurn(t)
   }
   hasActiveTurn(chat, now = Date.now()) {
@@ -250,6 +282,14 @@ export class Control {
     if(reply){
       const exact=this.b.turnTrace.find(chat,String(reply))
       if(exact&&this.recent.has(exact.traceId))return exact.traceId
+    }
+    if(!reply){
+      const now=Date.now()
+      const recentEnded=[...this.recent.values()].reverse().find(
+        (r)=>r.chat===chat&&r.ended&&r.endedAt&&now-r.endedAt<=3000&&
+          (r.status==='已回复'||r.status==='结束 · 未关联出站')
+      )
+      if(recentEnded)return recentEnded.trace
     }
     if(!reply&&String(chat).startsWith('bili:')){
       return [...this.recent.values()].reverse().find(r=>r.chat===chat&&Date.now()-r.at<300000&&!r.replies.length)?.trace||null
@@ -269,26 +309,50 @@ export class Control {
     if(mid&&!t.replies.includes(String(mid)))t.replies.push(String(mid))
     this.saveTurn(t)
   }
-  change(trace,dim,before,after,reason){
+  setIntrospect(trace,text){
     const t=this.recent.get(trace)
-    if(!t||before===after)return
-    const from=t.changes[dim]?.before??before
-    t.changes[dim]={before:from,after,delta:after-from,reason}
+    const clean=String(text||'').trim()
+    if(!t||!clean)return
+    if(t.introspect===clean||(t.introspect&&t.introspect.split('\n').includes(clean)))return
+    t.introspect=t.introspect?`${t.introspect}\n${clean.slice(0,600)}`:clean.slice(0,1000)
     this.saveTurn(t)
   }
-  tick(){
+  change(trace,dim,before,after,reason,scope='global'){
+    const t=this.recent.get(trace)
+    if(!t||before===after)return
+    const key=String(scope||'').startsWith('peer:')?'peer:'+dim:dim
+    const from=t.changes[key]?.before??before
+    t.changes[key]={before:from,after,delta:after-from,reason,scope:scope||'global'}
+    this.saveTurn(t)
+  }
+  tick(now = Date.now()){
+    const peerScopesByDim=new Map()
     for(const d of this.dims){
       if(d.template==='C1'||d.template==='D2')continue
-      const scopes=d.template==='C2'?this.b.mood.db.prepare("SELECT scope FROM mood_state WHERE dim=? AND scope LIKE 'bond:%'").all(d.id).map(x=>x.scope):['global']
+      let scopes=['global']
+      if(d.template==='C2'){
+        scopes=this.b.mood.db.prepare("SELECT scope FROM mood_state WHERE dim=? AND scope LIKE 'bond:%'").all(d.id).map(x=>x.scope)
+      }else if(d.template[0]==='A'){
+        if(!peerScopesByDim.has(d.id)){
+          peerScopesByDim.set(d.id,this.b.mood.db.prepare("SELECT DISTINCT scope FROM mood_state WHERE dim=? AND scope LIKE 'peer:%'").all(d.id).map(x=>x.scope))
+        }
+        scopes=['global',...peerScopesByDim.get(d.id)]
+      }
       for(const scope of scopes){
         const m=this.b.mood,v=Number(m.get(scope,d.id).value)
-        if(d.template==='B1')m.setValue(scope,d.id,Math.min(100,v+d.speed))
-        else if(d.speed&&v>d.baseline){
+        const effBase=d.id==='fatigue'&&scope==='global'?circadianFatigueBaseline(now,d.baseline):d.baseline
+        let next=v
+        if(d.template==='B1')next=Math.min(100,v+d.speed)
+        else if(d.speed&&v>effBase){
           const scale=d.template==='D1'||d.template==='C2'?0.01:0.05
-          m.setValue(scope,d.id,Math.max(d.baseline,v-Math.ceil(v*scale*d.speed)))
+          next=Math.max(effBase,v-Math.ceil(v*scale*d.speed))
+        }else if(d.speed&&v<effBase){
+          next=Math.min(effBase,v+Math.max(1,Math.ceil((effBase-v)*0.15*d.speed)))
         }
-        const next=m.get(scope,d.id).value
-        if(v!==next)m.stmts.insertEvent.run(Date.now(),scope,d.id,v,next,next-v,'定时变化',null,null,'decay')
+        if(Math.abs(next-v)>=0.01){
+          m.setValue(scope,d.id,next,{now})
+          m.stmts.insertEvent.run(now,scope,d.id,v,next,next-v,'定时变化',null,null,'decay')
+        }
       }
     }
   }
@@ -365,8 +429,10 @@ export class Control {
     const items=turns.filter(t=>!window||t.sid===window.sid).map(t=>{
       const raw=trace.find(chat,t.mid)
       const requests=(raw?.traceId===t.trace&&raw.requests?.length)?raw.requests:(t.requests||[])
-      const {sections,mood,judge,recallSkip,...info}=t
-      return {...info,judge:judge?{error:!!judge.error,code:judge.code}:null,requests,
+      const {sections,mood,judge,recallSkip,introspect,...info}=t
+      return {...info,hasIntrospect:Boolean(introspect),recallSkip:recallSkip||'',
+        judge:judge?{error:!!judge.error,code:judge.code||'',event:judge.event||'',applied:Array.isArray(judge.applied)?judge.applied:[]}:null,
+        requests,
         diagnostics:raw?.diagnostics||t.diagnostics,layers:raw?.layers||t.layers,
         status:!t.replies.length&&requests.some(r=>['error','failed','blocked'].includes(r.state))?'请求异常':t.status}
     })
@@ -379,7 +445,7 @@ export class Control {
     const actor=chat.startsWith('private:')?chat.slice(8):messages.findLast(r=>!r.bot)?.uid
     const series=this.b.mood.getLedger('global',500).map(({ts,dim,before,after,source})=>({ts,dim,before,after,source}))
     if(actor)for(const e of this.b.mood.getLedger('bond:'+actor,100))series.push({ts:e.ts,dim:e.dim,before:e.before,after:e.after,source:e.source})
-    return {series,windows,items,messages,version:this.version,dims:this.dims,values:this.values(actor),actor,
+    return {series,windows,items,messages,version:this.version,dims:this.dims,values:this.values(actor),peerValues:this.peerValues(actor),actor,
       rules:this.rules(chat),inherit:!this.config.rules[chat],prefix:this.config.prefix,aliases:this.config.aliases,
       mode:validGroup(chat)?this.b.storage.getGroupMode(chat):null,
       cooldown:Math.max(0,(this.b.lastRandomPokeAt.get(chat)||0)+this.rules(chat).cooldownMs-Date.now()),

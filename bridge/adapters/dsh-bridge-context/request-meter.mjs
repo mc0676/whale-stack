@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { snapshotProjection } from './history-projection.mjs';
 
 const budgetScript=fileURLToPath(new URL('../../../memory/tools/model_budget.py',import.meta.url));
 const valid=n=>Number.isSafeInteger(n) && n>=0;
@@ -47,8 +48,40 @@ export function usageOf(u) {
     uncached:u.cacheReadTokens!=null && u.cacheWriteTokens!=null?u.inputTokens:null};
 }
 
+export function watchResponse({waiting,cancel,signal,clock=globalThis}) {
+  let done=false,progress,deadline
+  function clear(){
+    done=true
+    clock.clearTimeout(progress)
+    clock.clearTimeout(deadline)
+    signal?.removeEventListener('abort',clear)
+  }
+  if(signal?.aborted)return clear
+  signal?.addEventListener('abort',clear,{once:true})
+  progress=clock.setTimeout(()=>{if(!done)waiting()},35000)
+  progress?.unref?.()
+  deadline=clock.setTimeout(()=>{
+    if(done)return
+    clear()
+    cancel()
+  },75000)
+  deadline?.unref?.()
+  return clear
+}
+
 export function observeRequests(ctx,cfg,base) {
   const sessions=new Map();
+  const projection=snapshotProjection();
+  const offProjection=ctx.on('agent/request',async ({agent,signal},next)=>{
+    const config=await next();
+    const session=agent?.session, bound=sessions.get(session?.id);
+    if (bound && Date.now()-bound.at<300000 && /^(group|private):[1-9]\d*$/.test(bound.chatId)
+        && process.env.WHALE_TOOL_HISTORY!=='off') {
+      try { projection.arm(session,signal,bound.quoted); }
+      catch { projection.clear(session?.id); }
+    }
+    return config;
+  });
   const strict=cfg.budgetMode==='enforce';
   const send=async payload=>{
     const headers={'Content-Type':'application/json'};
@@ -75,8 +108,10 @@ export function observeRequests(ctx,cfg,base) {
     const {chatId,mid,traceId}=active;
     const requestId=randomUUID();
     const {provider,model,tools,system,messages,maxTokens}=options;
+    projection.clear(sid);
     const shapes={system:bytes(system),messages:bytes(messages),tools:bytes(tools),
       toolResults:toolResultBytes(messages),toolCount:Array.isArray(tools)?tools.length:null,
+      ...projection.metrics.get(messages),
       toolHistory:options.toolHistory==null?0:bytes(options.toolHistory)};
     const size=bytes({system,messages,tools,toolHistory:options.toolHistory,provider,model})+128;
     const record={chatId,mid,traceId,requestId,stage:'request',provider,model,
@@ -107,8 +142,22 @@ export function observeRequests(ctx,cfg,base) {
     save?.({stage:'request',provider,model,system,messages,tools,maxTokens,toolHistory:options.toolHistory});
     const output=[];
     let recorded=0;
+    let firstContentAt=null
+    const qq=bound && /^(?:group|private):[1-9]\d*$/.test(chatId) && bound.cancel
+    const clear=qq ? watchResponse({
+      signal:options.signal,
+      waiting:()=>{if(sessions.get(sid)===bound && chatId.startsWith('private:'))
+        void send({chatId,mid,traceId,stage:'waiting'})},
+      cancel:()=>{if(sessions.get(sid)===bound)bound.cancel()}
+    }) : null
     try {
       for await (const chunk of next()) {
+        if(firstContentAt===null && (['text-delta','thinking-delta','reasoning-delta'].includes(chunk.type)
+          && chunk.text?.trim() || chunk.type==='tool-call-delta' && (chunk.argumentsDelta || chunk.name)
+          || chunk.type==='block-end')){
+          firstContentAt=Date.now()
+          clear?.()
+        }
         if(save && recorded<2097152 && ['text-delta','tool-call-delta','block-end','finish'].includes(chunk.type)
            && (chunk.type!=='block-end' || ['text','tool-call'].includes(chunk.block?.type))){
           try {
@@ -120,11 +169,12 @@ export function observeRequests(ctx,cfg,base) {
         if (chunk.type==='usage') usage=usageOf(chunk.usage);
         if (chunk.type==='finish') {
           finished=true;
-          state=['error','aborted','cancelled'].includes(chunk.reason)?'failed':'finished';
+          state=['error','aborted','cancelled'].includes(chunk.reason?.kind??chunk.reason)?'failed':'finished';
         }
         yield chunk;
       }
     } finally {
+      clear?.()
       const finishedAt=Date.now();
       let microCny=null;
       if (ticket && usage && finished && state==='finished') {
@@ -135,20 +185,21 @@ export function observeRequests(ctx,cfg,base) {
           else state='accounting-error';
         } catch { state='accounting-error'; }
       }
-      if(!bili)await send({...record,state,startedAt,finishedAt,...(usage??{}),microCny,
+      if(!bili)await send({...record,state,startedAt,firstContentAt,finishedAt,...(usage??{}),microCny,
         budgetState:!ticket?'observe':microCny===null?'unconfirmed':'settled'});
       save?.({stage:'result',state,usage,output,incomplete:!finished||recorded>=2097152});
     }
   }
   const off=ctx.on('llm/stream',stream);
   return {
-    bind(sid,data) {
+    bind(sid,data,cancel) {
+      projection.clear(sid);
       sessions.delete(sid);
       if (data?.traceId && data.mid && data.chatId) {
-        sessions.set(sid,{at:Date.now(),chatId:data.chatId,mid:data.mid,traceId:data.traceId});
+        sessions.set(sid,{at:Date.now(),chatId:data.chatId,mid:data.mid,traceId:data.traceId,cancel,quoted:!!data.sections?.direct});
         if (sessions.size>256) sessions.delete(sessions.keys().next().value);
       }
     },
-    dispose(){ sessions.clear(); if (typeof off==='function') off(); }
+    dispose(){ projection.dispose(); sessions.clear(); if (typeof offProjection==='function') offProjection(); if (typeof off==='function') off(); }
   };
 }

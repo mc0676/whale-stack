@@ -1,0 +1,63 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>鲸栈 · 独立浏览器</title>
+<style>
+*{box-sizing:border-box}body{background:#0b1925;color:#e5f5fc;margin:0;font:15px system-ui}
+header,footer,form{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px}
+header b{margin-right:auto;font-size:18px}time{color:#65ebd3;font:17px monospace}
+main{height:calc(100dvh - 180px);min-height:200px;background:#132737}
+button,input{font:inherit;border:none;background:#223e52;color:inherit;border-radius:9px;padding:10px}
+input{flex:1;min-width:125px}button{cursor:pointer}#leave{background:#78e4cf;color:#092133}#end{color:#ffbba8;margin-left:auto}
+small{display:block;color:#adbfca;padding:0 14px 8px}button:disabled{opacity:.45}
+@media(max-width:660px){main{height:62vw}header b{font-size:15px}}
+@media(orientation:landscape) and (max-height:540px){main{height:96dvh}}
+</style>
+<header><b>鲸栈 · 独立浏览器</b><span id="status">连接中</span><time></time></header>
+<main></main>
+<form autocomplete="off"><input type="text" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="160" placeholder="点网页输入框后，在此输入非敏感文本"><button>输入</button><button type="button" id="back">退格</button><button type="button" id="enter">回车</button></form>
+<footer><button id="return">交还给助手</button><button id="leave">仅断开</button><button id="full">全屏</button><button id="end">关闭浏览器</button></footer>
+<small>交还后助手仅能读取已适配站点允许的内容。仅断开或网络中断不会授权。浏览器自启动起最多运行 30 分钟，请勿登录个人账号。</small>
+<script type="module">
+import RFB from './core/rfb.js'
+const $=s=>document.querySelector(s),main=$('main'),state=$('#status'),input=$('input')
+let token=location.hash.slice(1),id=sessionStorage.guiID
+if(token||!id) id=sessionStorage.guiID=Array.from(crypto.getRandomValues(new Uint8Array(24)),n=>n.toString(16).padStart(2,'0')).join('')
+history.replaceState(null,'',location.pathname)
+let rfb,ws,until=0,retries=0,ended=false
+function controls(ok){for(const el of document.querySelectorAll('button,input'))el.disabled=!ok}
+function finish(msg){ended=true;controls(false);input.value='';main.replaceChildren();state.textContent=msg;sessionStorage.removeItem('guiID');$('time').textContent=''}
+function connect(){
+ controls(false)
+ ws=new WebSocket('wss://'+location.host+'/fish/gui/live',['binary'])
+ const conn=ws
+ conn.onopen=()=>conn.send(JSON.stringify({ticket:token,id}))
+ conn.addEventListener('close',e=>{
+  if(ended||conn!==ws)return
+  if(e.code===4001){finish(({end:'浏览器关闭中',return:'已交还给助手',leave:'已断开控制'})[e.reason]);return}
+  controls(false);main.replaceChildren();input.value=''
+  if(e.code===4003||retries++>=4||until&&until<Date.now()){finish('链接过期或已被使用');return}
+  state.textContent='正在重新连接';setTimeout(connect,1600)
+ })
+ conn.onmessage=e=>{
+  const data=JSON.parse(e.data)
+  token='';until=Date.now()+1000*data.seconds
+  rfb=new RFB(main,conn,{shared:false})
+  rfb.scaleViewport=true;rfb.resizeSession=false
+  rfb.addEventListener('connect',()=>{retries=0;state.textContent='你正在操作';controls(true)})
+  const ready=setInterval(()=>{if(conn.readyState!==1){clearInterval(ready);return}
+   if(conn.binaryType==='arraybuffer'){clearInterval(ready);conn.send('ready')}},40)
+ }
+}
+function close(action){
+ if(action==='end'&&!confirm('关闭浏览器？已保存的网站资料将保留。'))return
+ controls(false);ws.send(action);state.textContent='正在确认'
+}
+$('#return').onclick=()=>close('return')
+$('#leave').onclick=()=>close('leave');$('#end').onclick=()=>close('end')
+$('#full').onclick=()=>main.requestFullscreen?.()
+$('form').onsubmit=e=>{e.preventDefault();for(const ch of input.value){const n=ch.codePointAt(0);if(n>=32)rfb.sendKey(n<256?n:0x01000000+n)}input.value='';rfb.focus()}
+$('#back').onclick=()=>rfb.sendKey(0xff08,'Backspace')
+$('#enter').onclick=()=>rfb.sendKey(0xff0d,'Enter')
+setInterval(()=>{if(until&&!ended){const n=Math.max(0,Math.ceil((until-Date.now())/1000));$('time').textContent=Math.floor(n/60)+':'+String(n%60).padStart(2,'0');if(!n){finish('控制已到期');ws.close()}}},500)
+connect()
+</script></html>

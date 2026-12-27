@@ -195,7 +195,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
                     FROM memories WHERE lower(coalesce(source,'')) LIKE 'bili:%'
                     AND privacy=1 AND is_active=1 AND retired=0
                     AND CAST(strftime('%s', created_at) AS INTEGER) BETWEEN ? AND ?
-                    ORDER BY id DESC LIMIT 20""",(start,stamp[0])).fetchall()
+                    ORDER BY id DESC""",(start,stamp[0]))
                 for bid,btxt,bts in bili_rows:
                     if not btxt or phrase.casefold() not in btxt.casefold():
                         continue
@@ -203,6 +203,8 @@ def action(db, context, args, budget, allowed, rehearsal=None):
                     if size(encode({'rows':page+[brief],'next':cursor}))>budget:
                         break
                     page.append(brief)
+                    if len(page)>=20:
+                        break
         else:
             for item in db.execute("""SELECT r.seq,r.message_id,r.user_id,r.ts,r.raw_text,m.id
                 FROM whale_scoped s JOIN memories m ON s.legacy=m.id JOIN g.messages r
@@ -240,15 +242,18 @@ def action(db, context, args, budget, allowed, rehearsal=None):
             if offset>0:
                 sql+=" AND id<?"
                 params.append(offset)
-            sql+=" ORDER BY id DESC LIMIT 60"
+            # Apply user filters before the result cap, including Unicode casefold.
+            sql+=" ORDER BY id DESC"
             matched=[]
-            for mid,dt,cnt,cxt in db.execute(sql,params).fetchall():
+            for mid,dt,cnt,cxt in db.execute(sql,params):
                 hay=(cnt or '')+' '+(cxt or '')
                 if topic and topic.casefold() not in hay.casefold():
                     continue
                 if actor and actor not in hay:
                     continue
                 matched.append((mid,dt,cnt))
+                if len(matched)>=60:
+                    break
             entries=[]
             answer=''
             last_id=None
@@ -310,7 +315,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
             FROM memories
             WHERE privacy IN (0,1) AND is_active=1 AND retired=0
               AND kind IN ('fact','preference','rule','note')
-            ORDER BY id DESC LIMIT 40""").fetchall():
+            ORDER BY id DESC"""):
             hay=(cnt or '')+' '+(cxt or '')
             if phrase and phrase.casefold() not in hay.casefold():
                 continue
@@ -323,6 +328,8 @@ def action(db, context, args, budget, allowed, rehearsal=None):
             if size(encode(out+[entry]))>budget:
                 break
             out.append(entry)
+            if len(out)>=40:
+                break
         return encode(out) if out else ''
     if not re.fullmatch(r'group:[1-9][0-9]*', scope):
         return ''
@@ -362,13 +369,13 @@ def action(db, context, args, budget, allowed, rehearsal=None):
     return encode(out) if out else ''
 
 
-def invoke(db, session, expected, args, allowed, now=None, rehearsal=None):
+def invoke(db, session, expected, args, allowed, now=None, rehearsal=None, *, diagnostic=False):
     src = db if rehearsal is None else rehearsal
     db.execute('BEGIN IMMEDIATE')
     try:
         ctx = anchor(src,session,now if now is not None else int(time.time()*1000))
         if not ctx or ctx[1]!=expected:
-            return ''
+            return {'status':'anchor_missing'} if diagnostic else ''
         scope,mid,_,_ = ctx
         db.execute("""CREATE TABLE IF NOT EXISTS whale_tool_usage(
             scope TEXT, mid TEXT, used INTEGER, calls INTEGER, ts INTEGER,
@@ -377,13 +384,15 @@ def invoke(db, session, expected, args, allowed, now=None, rehearsal=None):
                                 (scope,mid)).fetchone() or (0,0)
         remaining = min(PAGE_BYTES,TURN_BYTES-used)
         if remaining<=0 or calls>=MAX_CALLS:
-            return ''
+            return {'status':'limit_reached'} if diagnostic else ''
         result = action(db,ctx,args,remaining,allowed,rehearsal)
         if size(result)>remaining:
             raise ValueError('over budget')
         db.execute('INSERT OR REPLACE INTO whale_tool_usage VALUES(?,?,?,?,?)',
                    (scope,mid,used+size(result),calls+1,int(time.time())))
         db.commit()
+        if diagnostic:
+            return {'status':'ok','text':result} if result else {'status':'empty'}
         return result
     finally:
         if db.in_transaction:
@@ -395,6 +404,16 @@ def run():
     path=Path(os.environ.get('WHALE_MEMORY_DB') or Path(__file__).with_name('memory.db'))
     db = sqlite3.connect(path.resolve().as_uri()+'?mode=rw',uri=True,timeout=2)
     db.execute('ATTACH DATABASE ? AS g',(Path(req['gateway']).resolve().as_uri()+'?mode=ro',))
+    if req.get('v')==2 and req['op']=='anchor':
+        now=int(time.time()*1000)
+        if not 0 <= now-req['started'] <= 300000:
+            return json.dumps({'status':'anchor_missing'})
+        # A native message ID permits resolving a just-inserted turn. Without
+        # one, keep the original timestamp boundary so a later turn cannot bind.
+        ctx=anchor(db,req['session'],now if req.get('expected') else req['started'])
+        if not ctx or (req.get('expected') and req['expected']!=ctx[1]):
+            return json.dumps({'status':'anchor_missing'})
+        return json.dumps({'status':'ok','mid':ctx[1]})
     if req['op']=='anchor':
         ctx = anchor(db,req['session'],req['started'])
         return ctx[1] if ctx else ''
@@ -406,6 +425,8 @@ def run():
             return bool(trusted_qqs())
         return not db.execute("""SELECT 1 FROM g.messages WHERE chat_id=? AND message_id=?
             AND (is_bot IS NOT 0 OR (is_admin IS NOT 0 AND (is_admin IS NOT 1 OR CAST(user_id AS TEXT) IS NOT ? OR user_id IS NULL)))""",(scope,mid,pilot_owner(scope))).fetchone()
+    if req.get('v')==2:
+        return json.dumps(invoke(db,req['session'],req['mid'],req['args'],allowed,diagnostic=True),ensure_ascii=False)
     return invoke(db,req['session'],req['mid'],req['args'],allowed)
 
 

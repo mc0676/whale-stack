@@ -28,7 +28,7 @@
     interimRecall: false
     newMessagePolicy: steer
     autoSteerPolicy: all
-    textImageThreshold: 390
+    textImageThreshold: 0
     gifFramesEnabled: true
     textImageTheme: dark
     textImageBackground: ""

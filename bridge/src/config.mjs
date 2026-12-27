@@ -35,8 +35,8 @@ export const DEFAULT_CONFIG = {
     maxMessagesPerChat: 1000,
     maxMessageAgeDays: 14,
     contextDefaultLimit: 15,
-    contextMaxBytes: 3200,
-    todayMaxBytes: 640,
+    contextMaxBytes: 4800,
+    todayMaxBytes: 2000,
     participationContext: false,
     sharedEvents: [],
     contextBootstrapLimit: 12,
@@ -72,9 +72,9 @@ export const DEFAULT_CONFIG = {
       wakeSkipNickPatterns: [],
       adminMentionIds: [],
       attention: {
-        enabled: false, shadow: true, replaceRandom: false,
+        enabled: false, shadow: true, replaceRandom: false, moodObserve: true,
         anchorQQs: [], topics: [],
-        idleMs: 90000, maxWindowMs: 300000, cooldownMs: 180000, anchorWindowMs: 180000, hourlyLimit: 2,
+        idleMs: 90000, maxWindowMs: 300000, cooldownMs: 180000, anchorWindowMs: 180000, anchorMinOthers: 3, hourlyLimit: 2,
       },
       randomPoke: {
         enabled: true,
@@ -86,7 +86,7 @@ export const DEFAULT_CONFIG = {
       prefix: '!',
       // verbs 是「语义 action」的默认触发词；aliases 把任意触发词映射到 action。
       // 改这里即可自定义命令词，无需改 bridge.mjs 的 switch。
-      verbs: ['dive', 'cruise', 'drift', 'toggle', 'reset', 'sonar', 'help'],
+      verbs: ['dive', 'cruise', 'drift', 'toggle', 'reset', 'sonar', 'help', 'full', 'sandbox'],
       aliases: {
         下线: 'dive',
         静默: 'dive',
@@ -99,6 +99,18 @@ export const DEFAULT_CONFIG = {
         状态: 'sonar',
         帮助: 'help',
         用法: 'help',
+        全权: 'full',
+        放权: 'full',
+        解锁: 'full',
+        完全权限: 'full',
+        收权: 'sandbox',
+        沙箱: 'sandbox',
+        锁回: 'sandbox',
+        限权: 'sandbox',
+        关权: 'sandbox',
+        关闭全权: 'sandbox',
+        全权关闭: 'sandbox',
+        全权关: 'sandbox',
       },
       allowPrivateGlobal: true,
       nonAdminReply: '咕？没听懂这句。',
@@ -110,6 +122,11 @@ export const DEFAULT_CONFIG = {
         toggleOn: '已开启随机插话。',
         toggleOff: '已关闭随机插话。',
         reset: '已重置会话。',
+        full: '已为当前对话开启完全权限（新对话或「{prefix} 收权」自动恢复默认沙箱）。',
+        sandbox: '已关闭完全权限，恢复默认工作区沙箱。',
+        permLabel: '权限',
+        permFull: '完全权限（仅本轮对话）',
+        permSandbox: '默认沙箱',
         helpTitle: '{prefix} 命令 {scope}',
         helpScopeGlobal: '【全局所有群】',
         helpScopeGroup: '【本群】',
@@ -125,6 +142,8 @@ export const DEFAULT_CONFIG = {
           '插话 —— 随机插话，点一次开点一次关',
           '重置 —— 清掉这个会话的上下文',
           '状态 —— 报上下游状态、平台、运行时长',
+          '全权 —— 当前对话开启完全权限（新对话自动恢复）',
+          '收权 —— 关闭完全权限，恢复默认沙箱',
         ],
         helpGlobalHint: '\n💡 提示：在私聊发口令直接控制所有群',
       },
@@ -169,6 +188,10 @@ export const DEFAULT_CONFIG = {
       llmPath: dshPath('llm.mjs'),
       judgeMaxHistory: 15,
       inboxPath: dshPath('memory', 'inbox.jsonl'),
+      groupThrottle: true,
+      couplingFloorRatio: 0.5,
+      reasonMaxAgeMs: 2 * 3600_000,
+      residualThresholds: { afterglow: 8, knot: 8, burnout: 12 },
     },
   },
 };
@@ -231,6 +254,9 @@ export function normalizeConfig(raw = {}, rootDir = process.cwd(), opts = {}) {
   cfg.behavior.mood={...cfg.behavior.mood,llmPath:runtime.llmPath,inboxPath:runtime.inboxPath};
   cfg.storage.dbPath = path.resolve(rootDir, cfg.storage.dbPath);
   cfg.logging.dir = path.resolve(rootDir, cfg.logging.dir);
+  if (Array.isArray(b.commands?.verbs) && b.commands.verbs.includes('reset')) {
+    b.commands.verbs = [...new Set([...b.commands.verbs, 'full', 'sandbox'])];
+  }
   if (b.commands?.sonar?.tokenUsageDir) {
     b.commands.sonar.tokenUsageDir = b.commands.sonar.tokenUsageDir.replace(/^~(?=$|[/\\])/, process.env.HOME || process.env.USERPROFILE || homedir());
   }

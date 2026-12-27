@@ -10,19 +10,31 @@ export function registerMemory(ctx, home, gateway, transport, bridge={}) {
       const backend=usePilot ? process.env.WHALE_MEMORY_TOOL : ''
       if (!backend) {
         console.error('[whale-memory] WHALE_MEMORY_TOOL missing for session:', data.session)
-        return resolve('')
+        return resolve({status:'unavailable'})
       }
       const child = execFile('python3', ['-B', backend],
-        { timeout: 3500, maxBuffer: 64 * 1024, signal }, (err, text) => resolve(err ? '' : text))
+        { timeout: 3500, maxBuffer: 64 * 1024, signal }, (err, text) => {
+          if (err) return resolve({status:err.killed?'timeout':'backend_error'})
+          try { resolve(JSON.parse(text)) } catch { resolve({status:'backend_error'}) }
+        })
       child.stdin.on('error', () => {})
-      child.stdin.end(JSON.stringify({ ...data, gateway }))
+      child.stdin.end(JSON.stringify({ ...data, gateway, v:2 }))
     })
+  }
+  async function anchorFor(entry,signal) {
+    entry.pending ??= request({op:'anchor',session:entry.session,started:entry.started,expected:entry.expected},signal)
+    const value=await entry.pending
+    if (typeof value==='string') return value
+    if (value?.status==='ok' && value.mid) return value.mid
+    entry.failure=value?.status || 'anchor_missing'
+    entry.pending=null
+    return ''
   }
   const str = { type: 'string' }
   const background = !!process.env.WHALE_BACKGROUND_LEDGER
   const dispose = ctx.tools.register({
     name: 'whale_memory',
-    description: '当前会话记忆（支持群/私聊/B站）。查人物/事件/旧话题用此工具，拉近期原话优先用 whale_recent_chat。today今天，history历史，person人物，event事件，profile人物印象分页，timeline按phrase或qq追溯事件[时间,主题,来源mid]。remember记原话，quote取原文，均传mid。翻页offset用next。'
+    description: '仅查授权会话记忆。empty 表示本次未命中，其他错误不代表没有记忆。查人物/事件/旧话题用此工具，拉近期原话优先用 whale_recent_chat。today今天，history历史，person人物，event事件，profile人物印象分页，timeline按phrase或qq追溯事件[时间,主题,来源mid]。remember记原话，quote取原文，均传mid。翻页offset用next。'
       + 'scroll向前查本群消息，可筛qq或phrase。'
       + (background ? 'background按phrase单个主题查本群旧话题，无署名。' : ''),
     parameters: { type:'object', required:['action'], additionalProperties:false, properties:{
@@ -35,12 +47,19 @@ export function registerMemory(ctx, home, gateway, transport, bridge={}) {
     },
     async execute(args, exec) {
       const entry = bound.get(exec?.agent)
-      if (!entry || exec.signal?.aborted || entry.session !== exec.agent.session?.id) return {text:''}
-      entry.pending ??= request({op:'anchor',session:entry.session,started:entry.started},exec.signal)
-      const mid = await entry.pending
-      if (!mid || bound.get(exec.agent)!==entry || exec.signal?.aborted) return {text:''}
-      const text = await request({op:'run',session:entry.session,mid,args},exec.signal)
-      return {text:bound.get(exec.agent)===entry ? text : ''}
+      const status = code => ({text:JSON.stringify({status:code})})
+      if (!entry || exec.signal?.aborted || entry.session !== exec.agent.session?.id) return status('forbidden')
+      if (['scroll','background'].includes(args?.action) && !entry.session.startsWith('onebot-group-'))
+        return status('group_required')
+      try {
+        const mid=await anchorFor(entry,exec.signal)
+        if (bound.get(exec.agent)!==entry || exec.signal?.aborted) return status('cancelled')
+        if (!mid) return status(entry.failure || 'anchor_missing')
+        const value=await request({op:'run',session:entry.session,mid,args},exec.signal)
+        if (bound.get(exec.agent)!==entry || exec.signal?.aborted) return status('cancelled')
+        if (typeof value==='string') return value ? {text:value} : status('empty')
+        return value?.status==='ok' && value.text ? {text:value.text} : status(value?.status || 'backend_error')
+      } catch { return status('backend_error') }
     }
   })
   ctx.on('dispose', () => { if (typeof dispose==='function') dispose() })
@@ -55,8 +74,7 @@ export function registerMemory(ctx, home, gateway, transport, bridge={}) {
     async execute(_,exec) {
       const entry=bound.get(exec?.agent)
       if (!entry || exec.signal?.aborted || entry.session!==exec.agent.session?.id) return {ok:false}
-      entry.pending ??= request({op:'anchor',session:entry.session,started:entry.started},exec.signal)
-      const mid=await entry.pending
+      const mid=await anchorFor(entry,exec.signal)
       const group=/^onebot-group-([1-9]\d*)-/.exec(entry.session)
       if (!mid || !group || entry!==bound.get(exec.agent) || exec.signal?.aborted) return {ok:false}
       try {
@@ -70,12 +88,12 @@ export function registerMemory(ctx, home, gateway, transport, bridge={}) {
     }
   })
   ctx.on('dispose',()=>{ if (typeof leave==='function') leave() })
-  return agent => {
+  return (agent,expected) => {
     const session = agent?.session?.id || ''
     const trusted = new Set((process.env.WHALE_TRUSTED_QQS || '').split(',').map(s => s.trim()).filter(Boolean))
     const priv = session.match(/^onebot-private-([1-9]\d*)-/)
     if (/^onebot-group-[1-9]\d*-.+$/.test(session) || (priv && trusted.has(priv[1])) || (/^bili-whale-(?:chat|night)(?:-|$)/.test(session) && trusted.size)) {
-      bound.set(agent,{session,started:Date.now()})
+      bound.set(agent,{session,started:Date.now(),expected:session.startsWith('onebot-') ? expected : undefined})
     } else if (agent) {
       bound.delete(agent)
     }

@@ -86,5 +86,14 @@ test('GatewayStorage records messages, deduplicates, tracks delta cursor, and ex
   assert.deepEqual(ctx4.annotations.flags, []);
   assert.deepEqual(ctx4.deltaMessages.map((x) => x.text), ['A2', 'A3']);
 
+  // 8. recordJudgeLog persists skip entries even when prompt is empty or placeholder
+  assert.equal(st.recordJudgeLog({ chatId: 'group:100', prompt: '', error: 'skip:group_low_signal', parsed: '[]', applied: '[]' }), true);
+  assert.equal(st.recordJudgeLog({ chatId: 'group:100', prompt: '[skipped:group_low_signal]', error: 'skip:group_low_signal', parsed: '[]', applied: '[]' }), true);
+  assert.equal(st.recordJudgeLog({ chatId: 'group:100', prompt: '', error: '' }), false);
+  const logs = st.getJudgeLogs('group:100', 5);
+  assert.equal(logs.length, 2);
+  assert.equal(logs[0].error, 'skip:group_low_signal');
+  assert.equal(logs[1].error, 'skip:group_low_signal');
+
   st.close();
 });

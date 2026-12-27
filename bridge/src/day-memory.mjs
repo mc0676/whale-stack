@@ -57,7 +57,7 @@ export class DayMemory {
         ? store.db.prepare(`SELECT user_id,seq,message_id,ts,raw_text FROM messages
             WHERE chat_id=? AND chat_type='group' AND (is_admin=0 OR (is_admin=1 AND CAST(user_id AS TEXT)=?)) AND is_bot=0
             AND seq<? AND ts BETWEEN ? AND ? AND message_id IS NOT NULL
-            ORDER BY (user_id=?) DESC,seq DESC LIMIT 80`).all(scope,pilotOwner(scope),current.seq,start,current.ts,current.user_id)
+            ORDER BY (user_id=?) DESC,seq DESC LIMIT ?`).all(scope,pilotOwner(scope),current.seq,start,current.ts,current.user_id,candidatesOnly?-1:80)
         : store.db.prepare(`SELECT user_id,seq,message_id,ts,raw_text FROM messages
             WHERE chat_id=? AND chat_type='private' AND CAST(user_id AS TEXT)=? AND is_bot=0
             AND seq<? AND ts BETWEEN ? AND ? AND message_id IS NOT NULL

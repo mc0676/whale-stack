@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>洄 · 相机与语音</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#09181e;color:#edf7f5;font:16px/1.55 system-ui,sans-serif}main{max-width:620px;margin:auto;padding:22px 18px}
+header,section,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}strong{font-size:21px}small,#status{color:#96cfc6;font-size:14px}
+figure{margin:20px 0 12px;position:relative;background:#102930;border-radius:20px;overflow:hidden;display:grid;place-items:center;min-height:200px}
+video,canvas{width:100%;display:block}canvas{touch-action:none;cursor:crosshair}
+button,input{font:inherit;border-radius:14px;padding:12px 14px;border:1px solid #35545d;color:inherit;background:#17323a}
+button{cursor:pointer;font-weight:600}button:disabled{opacity:.5;cursor:default}.primary{background:#79e6cd;color:#072721;flex:1;border:0}
+#stop{color:#ffbcb0;background:none;padding:7px 12px}input{width:100%;margin:7px 0 14px;background:#10272f}
+p{font-size:14px;color:#b2c7cb}label{font-size:14px}#intro{padding:40px 18px;text-align:center}#intro svg{display:block;margin:0 auto 10px}
+[hidden]{display:none!important}.row{margin:14px 0}#confirm{margin-top:22px}footer{border-top:1px solid #29434b;margin-top:24px;padding-top:8px}
+#hold{width:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#hold.live{background:#ffb6a6;color:#321815}#answer{white-space:pre-wrap;overflow-wrap:anywhere;color:#edf7f5;font-size:17px}
+#auto{width:auto;accent-color:#79e6cd}#timing{display:block;margin-top:8px}
+#micPanel{background:#102930;border-radius:16px;padding:14px;margin:12px 0}
+#inputDevice{display:block;width:100%;font:inherit;background:#09181e;color:inherit;border:1px solid #35545d;border-radius:10px;padding:9px;margin:6px 0}
+#micLevel{width:100%;height:12px;accent-color:#79e6cd;flex:1}#levelText{font-variant-numeric:tabular-nums;min-width:84px;text-align:right}
+#submitTurn{width:100%;margin-top:9px}
+#noiseMode{width:auto;accent-color:#79e6cd}
+#noiseOptions,#reviewTurn{background:#102930;border-radius:14px;padding:12px;margin:10px 0}
+#candidate{overflow-wrap:anywhere;font-size:17px;color:#edf7f5}
+</style>
+<main>
+<header><strong>洄 · 问答</strong><small id="clock"></small><button id="stop" disabled>结束共享</button></header>
+<figure>
+<div id="intro"><svg width="54" height="54" viewBox="0 0 48 48" fill="none" stroke="#79e6cd" stroke-width="2"><path d="M8 13h7l4-5h10l4 5h7q4 0 4 4v19q0 4-4 4H8q-4 0-4-4V17q0-4 4-4Z"/><circle cx="24" cy="26" r="9"/></svg><span id="hint">可以只说话，也可以先拍照</span></div>
+<video hidden playsinline autoplay muted></video><canvas hidden></canvas>
+</figure>
+<div id="status" role="status">正在检查私聊授权…</div>
+<div id="noiseOptions" hidden>
+<label><input id="noiseMode" type="checkbox"> 嘈杂环境 · 每句先确认</label>
+<div><small>勾选后，朗读时暂停上传麦克风原声，按「打断」恢复。未勾选时短句或重复内容也可能需要确认。</small></div>
+</div>
+<div id="reviewTurn" hidden>
+<small>转写待确认 · 尚未调用问答模型</small>
+<p id="candidate" aria-live="polite"></p>
+<section><button id="discardTurn">忽略，继续听</button><button id="confirmTurn" class="primary">发送这句</button></section>
+</div>
+<div id="micPanel" hidden>
+<label for="inputDevice">当前麦克风</label>
+<select id="inputDevice" aria-label="选择麦克风"></select>
+<section><meter id="micLevel" min="-75" max="0" low="-55" high="-6" optimum="-20" value="-75"></meter><small id="levelText">— dBFS</small></section>
+<small id="micHint">安静时音量应回落。请避免选择立体声混音或虚拟回放设备。</small>
+<button id="submitTurn" type="button" disabled>说完了，立即转写</button>
+</div>
+<section id="audioCheck" hidden><small id="soundState" role="status"></small><button type="button" id="testSound" style="flex-shrink:0">测试声音</button></section>
+<section class="row"><button class="primary" disabled id="open">打开相机</button><button id="flip" hidden>切换镜头</button><button id="snap" hidden class="primary">拍一张</button></section>
+<div hidden id="confirm">
+<div id="photoTools" hidden>
+<section><button id="again">重拍</button><button id="discard">移除照片</button></section>
+<p>在照片上拖动可遮挡多处。遮挡直接写入照片，要修改请重拍。</p>
+</div>
+<div id="single">
+<button id="hold" type="button" disabled>按住说话 · 最长 15 秒</button>
+<p id="voiceInfo">松手后短音频送到鲸栈服务器转文字，可编辑后确认。每次连接最多转写 3 次。</p>
+<label for="question">想问洄什么？</label>
+<input id="question" maxlength="160" autocomplete="off" placeholder="描述一下你看到的画面">
+</div>
+<div id="callConsent" hidden>
+<p>启动后麦克风音频会发到鲸栈服务器断句转写，默认自动提交在线模型，最多 6 轮。开启嘈杂环境模式后每句需要确认。仅本网页收到答案，不发 QQ。建议戴耳机。</p>
+<p>如已拍照，启动即同意将预览中的照片附给首次识别成功的问题。切到后台或断开连接即结束。</p>
+</div>
+<label><input id="auto" type="checkbox"> 收到回复后用设备中文声音朗读</label>
+<section><button class="primary" id="send">确认并发送问题</button><button class="primary" id="startCall" hidden>同意并开始连续通话</button></section>
+</div>
+<section id="callControls" hidden><small id="heard" style="overflow-wrap:anywhere"></small><button id="interrupt" style="flex-shrink:0">打断</button></section>
+<div id="result" hidden><small>洄的回复</small><p id="answer" aria-live="polite"></p>
+<section><button id="play">朗读回复</button><button id="quiet" disabled>停止朗读</button></section>
+<small id="timing"></small></div>
+<footer><p id="singleNote">预览只在本机。确认后，照片和问题会交给在线模型，答案发往发起连接的主人 QQ 私聊并在此显示。请先遮住敏感信息，不要转发链接。</p>
+<p>每个链接限一张。结束后停止摄像头，已提交给识图服务或已发出的内容无法撤回。</p></footer>
+</main>
+<script src="voice.js"></script>
+<script src="call.js"></script>
+<script src="camera.js"></script>
+</html>

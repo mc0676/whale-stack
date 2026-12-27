@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS memories (
   is_active INTEGER DEFAULT 1,
   superseded_by INTEGER,
   hits_retrieved INTEGER DEFAULT 0,
+  hits_injected INTEGER DEFAULT 0,
   hits_used INTEGER DEFAULT 0,
   weight REAL DEFAULT 1.0
 );
@@ -80,6 +81,10 @@ def init():
     # 概念锚：给抽象问法预留一些稳定入口，避免只靠“幻”一个大实体乱漂。
     for name in ['记性', '工作', '口味', '规矩', '习惯', '状态', '评价', '喜好', '身份', '边界', '媒体']:
         c.execute("INSERT OR IGNORE INTO entities(name,kind,created_at) VALUES(?,?,datetime('now'))", (name, 'concept'))
+    try:
+        c.execute('ALTER TABLE memories ADD COLUMN hits_injected INTEGER DEFAULT 0')
+    except Exception:
+        pass
     c.commit()
     print('库建好了:', DB)
 
@@ -1325,10 +1330,32 @@ def main(argv):
         scope = argv[argv.index('--scope') + 1] if '--scope' in argv else 'group'
         out = query_person(q, scope=scope)
         print(json.dumps(out, ensure_ascii=False))
+    elif cmd in ('mark-injected', 'mark-used'):
+        raw_ids = argv[2] if len(argv) > 2 else ''
+        ids = []
+        for part in raw_ids.split(','):
+            part = part.strip()
+            if part.isdigit() and int(part) > 0:
+                ids.append(int(part))
+            if len(ids) >= 20:
+                break
+        if not ids:
+            print(json.dumps({'updated': 0}))
+            return
+        col = 'hits_injected' if cmd == 'mark-injected' else 'hits_used'
+        c = conn()
+        try:
+            c.execute(f'ALTER TABLE memories ADD COLUMN {col} INTEGER DEFAULT 0')
+        except Exception:
+            pass
+        ph = ','.join('?' for _ in ids)
+        cur = c.execute(f'UPDATE memories SET {col} = coalesce({col}, 0) + 1 WHERE id IN ({ph})', ids)
+        c.commit()
+        print(json.dumps({'updated': cur.rowcount}))
     elif cmd == 'eval':
         run_eval()
     else:
-        print('用法: init|import|stats|recall <query> [--topk N]|person <名字或QQ号>|flush|expire|promote|reorganize|eval')
+        print('用法: init|import|stats|recall <query> [--topk N]|person <名字或QQ号>|flush|expire|promote|reorganize|mark-injected <ids>|mark-used <ids>|eval')
 
 if __name__ == '__main__':
     main(sys.argv)

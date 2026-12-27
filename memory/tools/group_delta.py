@@ -134,9 +134,15 @@ def call(ledger, messages, batch, round_id, key, output_limit=300, *, legacy=Fal
             if not old[0]:
                 raise ValueError('unsettled request')
             return json.loads(old[0])
-        limits=[('turn',round_id,ROUND),('day',day,LEGACY_DAILY if legacy else DAILY)]
-        if not legacy:
-            limits.append(('1',1,TOTAL))
+        limits=[('turn',round_id,ROUND)]
+        if not legacy and os.getenv('WHALE_FORMATION_CALENDAR')=='1':
+            if not os.getenv('WHALE_BUDGET_DB') or not os.getenv('WHALE_BUDGET_POLICY'):
+                raise ValueError('missing formation budget')
+        else:
+            # Compatibility with legacy import and installations without a calendar policy.
+            limits.append(('day',day,LEGACY_DAILY if legacy else DAILY))
+            if not legacy:
+                limits.append(('1',1,TOTAL))
         for field, value, limit in limits:
             spent = ledger.execute(f'SELECT coalesce(sum(charge),0) FROM spend WHERE {field}=?',(value,)).fetchone()[0]
             if spent + reserve > limit:

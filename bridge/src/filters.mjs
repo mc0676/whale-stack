@@ -1,4 +1,4 @@
-export const DEFAULT_VERBS = ['dive', 'cruise', 'drift', 'toggle', 'reset', 'sonar', 'help'];
+export const DEFAULT_VERBS = ['dive', 'cruise', 'drift', 'toggle', 'reset', 'sonar', 'help', 'full', 'sandbox'];
 
 export function sanitizeNick(nickname) {
   const raw = String(nickname ?? '');
@@ -83,6 +83,7 @@ export function summarizeSegments(msg, { maxLen = 180, richMedia = false } = {})
         parts.push('[表情]');
         break;
       case 'at':
+        if (/https?:\/\/\S+$/i.test(parts.at(-1) ?? '')) parts.push(' ');
         parts.push(String(s.data?.qq) === 'all' ? '@全体成员' : `@${s.data?.qq ?? ''}`);
         break;
       case 'reply':
@@ -171,6 +172,23 @@ export function parseCommand(text, cmdCfg = {}, botQQ = '') {
         // longer phrases like "! 早上好" fall through as normal wake-word speech.
         if (/^\S{2}$/.test(rest)) {
           return { kind: 'whale', verb: '__unknown__', rawVerb: rest, arg: rest };
+        }
+      } else if (afterPrefix) {
+        const allKeys = [...verbs, ...Object.keys(aliases)].sort((a, b) => b.length - a.length);
+        const hit = allKeys.find((v) => {
+          if (!afterPrefix.toLowerCase().startsWith(v.toLowerCase())) return false;
+          const rem = afterPrefix.slice(v.length);
+          return /^(?:$|[\s:：,，　]+)/.test(rem);
+        });
+        if (hit !== undefined) {
+          const canonical = aliases[hit] ?? aliases[hit.toLowerCase()] ?? hit;
+          const rem = afterPrefix.slice(hit.length);
+          return {
+            kind: 'whale',
+            verb: canonical,
+            rawVerb: hit,
+            arg: rem.replace(/^[\s:：,，　]+/, '').trim(),
+          };
         }
       }
     }
@@ -279,7 +297,8 @@ export function evaluateTrigger(msg, ctx) {
       for (const id of triggerCfg.adminMentionIds ?? []) {
         if (!id) continue;
         const re = new RegExp(`(?:^|\\D)${escapeRegExp(id)}(?:\\D|$)`);
-        if (re.test(text) || re.test(raw)) {
+        const rawNoJson = raw.replace(/\[CQ:json,[^\]]*\]/g, '');
+        if (re.test(text) || re.test(rawNoJson)) {
           return { triggered: true, explicitMention: false, reason: 'admin_id_wake', flags: ['admin_id_wake'] };
         }
       }

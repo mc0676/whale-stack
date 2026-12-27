@@ -32,9 +32,12 @@ const run = promisify(execFile)
 const lastRecall = new Map() // sessionKey -> { text, recallText, ts }
 const recentRecallIds = new Map() // sessionKey -> Map<id, ts>
 const recallBySession = new Map() // sessionKey -> string (for systemPrompt.context)
+const pendingUsedBySession = new Map() // sessionKey -> { turn, queryTokens, hits, ts }
 
-function cleanRecallQuery(raw) {
+export function cleanRecallQuery(raw) {
   return String(raw || '')
+    .replace(/<内省>[\s\S]*?<\/内省>/g, ' ')
+    .replace(/\[卡片[:：]([^\]]*)\]/g, (_, body) => ' ' + String(body || '').replace(/https?:\/\/\S+/g, ' ') + ' ')
     .replace(/\[引用[^\]]*\]/g, ' ')
     .replace(/\[(?:图片|表情包|动画表情|语音[^\]]*|视频|文件|卡片)\]/g, ' ')
     .replace(/https?:\/\/\S+/g, ' ')
@@ -42,7 +45,7 @@ function cleanRecallQuery(raw) {
     .trim()
 }
 
-function extractRecallTokens(q) {
+export function extractRecallTokens(q) {
   const toks = new Set()
   for (const m of String(q || '').toLowerCase().matchAll(/[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}/gu)) {
     const w = m[0]
@@ -58,6 +61,90 @@ function extractRecallTokens(q) {
     }
   }
   return toks
+}
+
+function unwrapMsgText(msg) {
+  const raw = (msg?.content || [])
+    .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text)
+    .join('\n')
+    .trim()
+  if (!raw) return { text: '', nick: '' }
+  const match = raw.match(/<user_message([^>]*)>([\s\S]*?)<\/user_message>/)
+  if (match) {
+    const nick = match[1].match(/\bnickname="([^"]+)"/)?.[1] || ''
+    return { text: match[2].replace(/@\d+/g, '').trim(), nick: nick.trim() }
+  }
+  return { text: raw.replace(/<内省>[\s\S]*?<\/内省>/g, '').replace(/@\d+/g, '').trim(), nick: '' }
+}
+
+/** 构建召回 query：短句、纯图片/表情包或卡片消息自动向前借用最多 2 条对话主题词（总长 <= 100）。 */
+export function buildRecallQuery(messages) {
+  if (!Array.isArray(messages)) return { raw: '', cleaned: '' }
+  let curIdx = -1
+  let cur = { text: '', nick: '' }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || m.role !== 'user') continue
+    const sk = m.source?.kind
+    if (sk === 'runtime-context' || sk === 'plugin:dsh-bridge-context') continue
+    const u = unwrapMsgText(m)
+    if (u.text) {
+      curIdx = i
+      cur = u
+      break
+    }
+  }
+  if (curIdx < 0) return { raw: '', cleaned: '' }
+  let cleaned = cleanRecallQuery(cur.text)
+  if (cleaned.length < 8) {
+    const extra = []
+    if (cur.nick) extra.push(cleanRecallQuery(cur.nick))
+    let scanned = 0
+    for (let i = curIdx - 1; i >= 0 && scanned < 2; i--) {
+      const m = messages[i]
+      if (!m || !['user', 'assistant'].includes(m.role)) continue
+      const sk = m.source?.kind
+      if (sk === 'runtime-context' || sk === 'plugin:dsh-bridge-context') continue
+      const u = unwrapMsgText(m)
+      const c = cleanRecallQuery(u.text)
+      if (!c) continue
+      extra.push(c)
+      scanned++
+    }
+    const merged = [cleaned, ...extra].filter(Boolean).join(' ').trim()
+    cleaned = merged.slice(0, 100).trim()
+  }
+  return { raw: cur.text, cleaned }
+}
+
+/** 严格判断哪些注入记忆在回复/内省中被实际使用（排除复述用户原话）。 */
+export function detectUsedMemoryIds(hits, replyText, queryTokens = new Set()) {
+  if (!Array.isArray(hits) || !hits.length || !replyText) return []
+  const replyTokens = extractRecallTokens(String(replyText))
+  if (!replyTokens.size) return []
+  const used = []
+  for (const h of hits) {
+    if (!h || h.id == null) continue
+    const memTokens = extractRecallTokens((h.content || '') + ' ' + (h.context || ''))
+    let matches = 0
+    let strong = false
+    for (const tok of memTokens) {
+      if (queryTokens?.has?.(tok)) continue
+      if (replyTokens.has(tok)) {
+        matches++
+        if (tok.length >= 4) strong = true
+      }
+    }
+    if (matches >= 2 || strong) used.push(h.id)
+  }
+  return used
+}
+
+function markMemoryIds(cmd, ids) {
+  const valid = [...new Set((ids || []).filter(x => Number.isInteger(Number(x)) && Number(x) > 0).map(String))].slice(0, 20)
+  if (!valid.length) return
+  run('python3', [RECALL_SCRIPT, cmd, valid.join(',')], { timeout: 3000 }).catch(() => {})
 }
 
 function filterRelevantHits(hits, query, sessionKey, now) {
@@ -221,12 +308,13 @@ export function apply(ctx, rawConfig = {}) {
       if (lastTurnBySession.size > 200) lastTurnBySession.delete(lastTurnBySession.keys().next().value)
     }
     const list = Array.isArray(decision.messages) ? decision.messages : []
-    const query = lastUserText(list)
+    const built = buildRecallQuery(list)
+    const query = built.raw || lastUserText(list)
     const senderMessage=list.findLast(m=>m?.source?.kind==='plugin:dsh-onebot'&&m.role==='user')
     const mid=senderMessage?.content?.find(b=>b?.type==='text'&&b.text?.includes('<user_message'))?.text?.match(/<user_message\b[^>]*\bmid="(-?\d+)"/)?.[1]
-    bindMemory(agent)
+    bindMemory(agent,mid)
 
-    const cleanedQuery = cleanRecallQuery(query)
+    const cleanedQuery = built.cleaned || cleanRecallQuery(query)
     const chatForSkip = chatIdOfKey(key)
     if (!cleanedQuery || cleanedQuery.length < RECALL_MIN_QUERY) {
       if (key) recallBySession.delete(key)
@@ -254,6 +342,13 @@ export function apply(ctx, rawConfig = {}) {
     const recallText = formatRecall(hits)
     recallBySession.set(key, recallText)
     lastRecall.set(key, { text: query, recallText, ts: now })
+    if (hits.length > 0) {
+      markMemoryIds('mark-injected', hits.map(h => h.id))
+      pendingUsedBySession.set(key, { turn, queryTokens: extractRecallTokens(cleanedQuery), hits, ts: now })
+      if (pendingUsedBySession.size > 200) pendingUsedBySession.delete(pendingUsedBySession.keys().next().value)
+    } else {
+      pendingUsedBySession.delete(key)
+    }
 
     // 上报召回文本或跳过原因到桥（注入检视器展示；fire-and-forget）
     if (chat) {
@@ -270,4 +365,24 @@ export function apply(ctx, rawConfig = {}) {
 
     return decision
   }), 'whale.memory.hook')
+
+  if (typeof ctx.on === 'function') {
+    ctx.effect(() => ctx.on('agent/turn-stopping', ({ agent, turn }) => {
+      const key = String((agent && agent.session && agent.session.id) || (agent && agent.id) || '')
+      const pend = pendingUsedBySession.get(key)
+      if (!pend || pend.turn !== turn) return
+      pendingUsedBySession.delete(key)
+      try {
+        const last = agent?.session?.deriveMessages?.()?.at?.(-1)
+        if (last?.role === 'assistant' && Array.isArray(last.content)) {
+          const replyText = last.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+          const matched = detectUsedMemoryIds(pend.hits, replyText, pend.queryTokens)
+          if (matched.length) {
+            markMemoryIds('mark-used', matched)
+            ctx.logger?.info?.('[whale-memory] 命中复用 ' + matched.map(id => '#' + id).join(','))
+          }
+        }
+      } catch { /* ignore */ }
+    }), 'whale.memory.used')
+  }
 }

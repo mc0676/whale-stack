@@ -275,8 +275,8 @@ test('SceneFacts and sceneOf expose group roster, owner role, and private peer t
     assert.match(grp, /鲸鱼测试群/);
     assert.match(grp, /群主 100001/);
     assert.match(grp, /管理 100000001\/100002/);
-    assert.match(grp, /主人身份 管理员/);
-    assert.match(grp, /发言 100000001\(主人\)/);
+    assert.match(grp, /开发者身份 管理员/);
+    assert.match(grp, /发言 100000001\(开发者\)/);
 
     const privOwner = sceneOf({
       chatId: 'private:100000001',
@@ -284,7 +284,7 @@ test('SceneFacts and sceneOf expose group roster, owner role, and private peer t
       botQQ: '100000002',
       relation: { targets: [], reply: '' },
     });
-    assert.match(privOwner, /^私聊·主人/);
+    assert.match(privOwner, /^私聊·开发者/);
 
     const privFriend = sceneOf({
       chatId: 'private:999888777',
@@ -458,6 +458,26 @@ test('group sender title persists through storage and formats [头衔]昵称(QQ)
   }
 });
 
+test('Control accepts permission aliases in drafts without applying them', () => {
+  const storage = new GatewayStorage(':memory:');
+  try {
+    const control = new Control({
+      storage, runtimePaths: {}, mood: {},
+      cfg: { storage: { dbPath: ':memory:' }, behavior: { commands: { prefix: '鲸' } } },
+    });
+    control.readCard = () => '测试配置';
+    const { version: base, original, config } = control.edit('config', {});
+    const draft = (aliases) => control.edit('draft', {
+      base, original, config: { ...config, aliases },
+    });
+    assert.ok(draft({ 全权: 'full', 收权: 'sandbox', 全权关: 'sandbox' }).id);
+    assert.throws(() => draft({ 全权: 'unknown' }));
+    assert.deepEqual(control.config.aliases, {});
+  } finally {
+    storage.close();
+  }
+});
+
 test('Control persists turn injection bodies across restarts and marks reloaded turns ended', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-ctrl-persist-'));
   const dbPath = path.join(dir, 'gw.db');
@@ -567,10 +587,10 @@ test('Bilibili unified channel supports session mapping, scenes, and fetchRecent
   assert.equal(parseChatIdFromSessionId('bili-whale-public-s1'), 'bili:public');
   assert.equal(parseChatIdFromSessionId('bili-whale-night'), 'bili:live');
 
-  assert.equal(sceneProfileOf({ chatId: 'bili:owner' }), 'B站档案：主人私信');
+  assert.equal(sceneProfileOf({ chatId: 'bili:owner' }), 'B站档案：开发者私信');
   assert.equal(sceneProfileOf({ chatId: 'bili:peer:12345' }), 'B站档案：访客私信 12345');
   assert.equal(sceneProfileOf({ chatId: 'bili:live' }), 'B站档案：直播间');
-  assert.match(sceneDynamicOf({ chatId: 'bili:owner', actor: '90000001' }), /^B站私信·主人 · UID 90000001/);
+  assert.match(sceneDynamicOf({ chatId: 'bili:owner', actor: '90000001' }), /^B站私信·开发者 · UID 90000001/);
 
   const storage = new GatewayStorage(':memory:');
   try {

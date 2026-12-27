@@ -1,0 +1,23 @@
+[Unit]
+Description=Whale private viewport relay
+After=network.target
+[Service]
+Type=simple
+DynamicUser=yes
+Group=www
+RuntimeDirectory=whale-view
+RuntimeDirectoryMode=0711
+ExecStart=/usr/bin/python3 -I /opt/whale-browser/viewer.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+MemoryMax=180M
+TasksMax=16
+UMask=0077
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

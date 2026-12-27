@@ -5,6 +5,22 @@ const day=ts=>Math.floor((ts+14400)/86400)
 const number=x=>/^[1-9]\d*$/.test(String(x))
 const bytes=s=>Buffer.byteLength(s,'utf8')
 
+// Only native segment targets qualify. Names and literal @ strings are untrusted.
+export function groupDayLine(row,bot,owners){
+  const targets=JSON.parse(row.targets||'[]').map(String).filter(id=>number(id)||id==='all')
+  const author=number(row.author)?String(row.author):''
+  const important=id=>id===String(bot)||owners.has(id)
+  const detail=!!row.direct||owners.has(String(row.user_id))||targets.some(important)||!!(author&&important(author))
+  const context=[...targets.map(id=>'@'+id),...(row.reply?['引用'+(author||'作者未知')]:[])].join(' ')
+  return {detail,context}
+}
+
+export function briefDayText(text){
+  const raw=String(text||'').replace(/\s+/g,' ').trim()
+  const chars=Array.from(raw)
+  return chars.length<=18?raw:chars.slice(0,18).join('')+'…[略]'
+}
+
 // Only shorten verified raw rows, never a summary, a direct quote or a QQ id.
 // Keep natural compact line format: [HH:MM 昵称(QQ)] 原话.
 export function fitDayRow(fields,limit){
@@ -25,7 +41,24 @@ export function fitDayRow(fields,limit){
   }
   return bytes(prefix.trim())>=24 ? head+prefix+suffix : null
 }
-const terms=s=>new Set(String(s).toLowerCase().match(/[a-z0-9]{3,}|[\u4e00-\u9fff]{2,4}/gu)??[])
+const CMD_PREFIX_RE = /^\/(?:new|clear|reset|help|compact|status|[a-z][a-z0-9_-]{1,20})(?:\s|$)/i
+const WHALE_CMD_RE = /^鲸\s*(?:潜水|下潜|巡游|上浮|漂流|洄游|换气|声呐|状态|命令|全权|放权|解锁|完全权限|收权|沙箱|锁回|限权|关权|关闭全权|全权关闭|全权关|dive|cruise|drift|toggle|reset|sonar|help|full|sandbox)(?:\s|$)/i
+
+export function isCommandText(s) {
+  const t = String(s || '').trim()
+  return Boolean(t && (CMD_PREFIX_RE.test(t) || WHALE_CMD_RE.test(t)))
+}
+
+export function extractTerms(s) {
+  const str = String(s || '').toLowerCase()
+  const out = new Set(str.match(/[a-z0-9]{2,}/g) ?? [])
+  for (const run of str.match(/[\u4e00-\u9fff]+/gu) ?? []) {
+    if (run.length <= 4 && run.length >= 2) out.add(run)
+    for (let i = 0; i <= run.length - 2; i++) out.add(run.slice(i, i + 2))
+  }
+  return out
+}
+const terms = extractTerms
 
 export class ConversationDay {
   constructor(store,{memory,grants=[]}={}){
@@ -35,6 +68,9 @@ export class ConversationDay {
     this.pending=new Map()
     this.db.exec(`CREATE TABLE IF NOT EXISTS whale_participation(
       bot TEXT,chat TEXT,seq INTEGER,stamp INTEGER,reply TEXT,direct INTEGER,sent INTEGER,
+      PRIMARY KEY(bot,chat,seq));
+      CREATE TABLE IF NOT EXISTS whale_day_targets(
+      bot TEXT,chat TEXT,seq INTEGER,stamp INTEGER,targets TEXT NOT NULL,
       PRIMARY KEY(bot,chat,seq));
       CREATE TABLE IF NOT EXISTS whale_seen(
       bot TEXT,chat TEXT,session TEXT,seq INTEGER,stamp INTEGER,
@@ -46,12 +82,24 @@ export class ConversationDay {
     const parent=relation.reply?this.db.prepare('SELECT sent FROM whale_participation p JOIN messages m ON p.seq=m.seq WHERE p.bot=? AND p.chat=? AND m.message_id=?').get(String(bot),row.chat_id,String(relation.reply)):null
     this.db.prepare('INSERT OR IGNORE INTO whale_participation VALUES(?,?,?,?,?,?,?)')
       .run(String(bot),row.chat_id,row.seq,row.ts,String(relation.reply||''),Number(!!(direct||parent?.sent)),Number(sent))
+    if(row.chat_type==='group' && relation.targets?.length){
+      const ids=[...new Set(relation.targets.map(String).filter(id=>number(id)||id==='all'))]
+      if(ids.length)this.db.prepare('INSERT OR IGNORE INTO whale_day_targets VALUES(?,?,?,?,?)')
+        .run(String(bot),row.chat_id,row.seq,row.ts,JSON.stringify(ids))
+    }
     if(this.lastDay!==day(row.ts)){
       const start=day(row.ts)*86400-14400
       this.db.prepare('DELETE FROM whale_seen WHERE stamp<?').run(start)
+      this.db.prepare('DELETE FROM whale_day_targets WHERE stamp<?').run(start)
       this.db.prepare('DELETE FROM whale_participation WHERE stamp<?').run(start)
       this.lastDay=day(row.ts)
     }
+  }
+  markSeen(bot,chat,sid,seq,stamp){
+    const n=Number(seq)
+    if(!number(bot)||!chat||!sid||!Number.isSafeInteger(n))return
+    this.db.prepare('INSERT OR IGNORE INTO whale_seen VALUES(?,?,?,?,?)')
+      .run(String(bot),String(chat),String(sid),n,Number(stamp)||Math.floor(Date.now()/1000))
   }
   summaries(current,bot,sid,fresh){
     if(current.chat_type!=='group')return []
@@ -124,70 +172,88 @@ export class ConversationDay {
         m.is_admin,m.is_bot,p.sent,p.direct,p.reply,v.seq AS seen
         FROM whale_participation p JOIN messages m ON p.seq=m.seq AND p.chat=m.chat_id
         LEFT JOIN whale_seen v ON v.bot=p.bot AND v.chat=? AND v.session=? AND v.seq=p.seq
-        WHERE p.bot=? AND (p.chat IN (${ph}) OR m.chat_type='group') AND m.seq<? AND m.ts BETWEEN ? AND ?
-        ORDER BY m.seq DESC LIMIT 200`).all(chat,sid,String(bot),...privChats,current.seq,start,current.ts)
+        WHERE p.bot=? AND (p.chat IN (${ph}) OR (m.chat_type='group' AND (p.sent=1 OR p.direct=1))) AND m.seq<? AND m.ts BETWEEN ? AND ?
+        ORDER BY m.seq DESC`).all(chat,sid,String(bot),...privChats,current.seq,start,current.ts)
     }else{
       data=this.db.prepare(`SELECT m.seq,m.chat_id,m.chat_type,m.user_id,m.nick,m.title,m.message_id,m.ts,m.raw_text,m.text_summary,
-        m.is_admin,m.is_bot,p.sent,p.direct,p.reply,v.seq AS seen
+        m.is_admin,m.is_bot,p.sent,p.direct,p.reply,v.seq AS seen,t.targets,
+        (SELECT a.user_id FROM messages a WHERE p.reply<>'' AND a.chat_id=p.chat AND a.message_id=p.reply AND a.seq<p.seq ORDER BY a.seq DESC LIMIT 1) AS author
         FROM whale_participation p JOIN messages m ON p.seq=m.seq AND p.chat=m.chat_id
+        LEFT JOIN whale_day_targets t ON t.bot=p.bot AND t.chat=p.chat AND t.seq=p.seq
         LEFT JOIN whale_seen v ON v.bot=p.bot AND v.chat=p.chat AND v.session=? AND v.seq=p.seq
         WHERE p.bot=? AND p.chat=? AND m.seq<? AND m.ts BETWEEN ? AND ?
-        ORDER BY m.seq DESC LIMIT 160`).all(sid,String(bot),chat,current.seq,start,current.ts)
+        ORDER BY m.seq DESC`).all(sid,String(bot),chat,current.seq,start,current.ts)
     }
     const accepted=new Set(approved.map(x=>x.seq))
     const latest=delta.length?delta[0].seq:current.seq
     const candidates=this.summaries(current,bot,sid,fresh)
     const query=terms(current.raw_text)
-    let follow=null
+    const mentionsGroup=/群里|群聊|刚才群|那边群|群友|刚刚在群/.test(String(current.raw_text||''))
+    const groupMeta=new Map()
     for(const r of data){
       const cross=r.chat_id!==chat
       if(r.is_bot && (!r.sent||(String(r.user_id)!==String(bot)&&r.chat_type!=='bili')))continue
       if(!r.is_bot && !group && !cross && !isBili && String(r.user_id)!==String(current.user_id))continue
-      const responded=follow && (follow.reply?follow.reply===String(r.message_id):
-        follow.ts>=r.ts && follow.ts-r.ts<=90 && this.db.prepare(
-          'SELECT 1 FROM turn_injections WHERE chat_id=? AND mid=? LIMIT 1').get(r.chat_id,String(r.message_id)))
-      if(r.sent)follow=r
-      else if(responded)follow=null
-      if(String(r.message_id)===String(reply)||!r.raw_text||(!fresh&&r.seen))continue
-      if(group && !r.sent && (!accepted.has(r.seq)||(r.is_admin!==0 && !(r.is_admin===1 && String(r.user_id)===pilotOwner(chat)))||(!responded&&!r.direct)))continue
+      const meta=group?groupDayLine(r,bot,ownerSet):null
+      if(group)groupMeta.set(r.seq,meta)
+      if(!fresh && !group && !cross && (r.sent||r.is_bot))continue
+      if(String(r.message_id)===String(reply)||!r.raw_text||isCommandText(r.raw_text)||(!fresh&&r.seen))continue
+      if(group && !r.sent && (!accepted.has(r.seq)||(r.is_admin!==0 && !(r.is_admin===1 && String(r.user_id)===pilotOwner(chat)))))continue
       if(cross && r.chat_type==='group' && !r.sent && !r.direct)continue
       if(cross && r.chat_type==='group' && !r.sent && r.is_admin!==0 && !ownerSet.has(String(r.user_id)) && String(r.user_id)!==pilotOwner(r.chat_id))continue
-      const overlap=[...terms(r.raw_text)].some(t=>query.has(t))
+      const rNick=String(r.nick||'').trim()
+      const nickHit=Boolean(rNick && rNick.length<=4 && !/^\d+$/.test(rNick) && String(current.raw_text||'').includes(rNick))
+      const overlapCount=[...terms(r.raw_text)].filter(t=>query.has(t)).length+(nickHit?1:0)
+      const overlap=overlapCount>0
+      if(cross && r.chat_type==='group' && !fresh && !(overlapCount>=2||(overlapCount>=1&&(mentionsGroup||nickHit))))continue
       const crossPriv=cross && (r.chat_id==='bili:owner'||r.chat_id.startsWith('private:'))
       const recent=crossPriv ? current.ts-r.ts<=7200 : ((delta.length?r.seq>=latest:true) && current.ts-r.ts<=300)
-      if(!fresh&&!recent&&!overlap)continue
+      const ownerDialog=isOwnerPriv && r.chat_type!=='group'
+      if(!fresh&&!recent&&!overlap&&!ownerDialog&&!group)continue
       const hhmm=new Date((r.ts+28800)*1000).toISOString().slice(11,16)
       const baseSpeaker=formatSpeaker({title:r.title,nick:r.nick,qq:r.chat_type==='bili'?'':r.user_id,isBot:Boolean(r.sent)})
       const chTag=cross ? (r.chat_id==='bili:owner'?'[B站私信] ':r.chat_id.startsWith('private:')?'[QQ私聊] ':r.chat_id.startsWith('group:')?'[群] ':'') : ''
-      const speaker=chTag+baseSpeaker
-      const fields=[hhmm,speaker,r.raw_text]
-      candidates.push({seq:r.seq,fields,rank:4*Number(overlap)+2*Number(recent)+Number(r.sent===1)+Number(crossPriv)})
+      const speaker=chTag+baseSpeaker+(meta?.context?' '+meta.context:'')
+      const detail=ownerDialog||!!meta?.detail
+      const brief=group&&!detail
+      const fields=[hhmm,speaker,brief?briefDayText(r.raw_text):r.raw_text]
+      // A long reply must not evict the owner's words. Restore chronological order after fitting.
+      const rank=detail?(r.sent?19:20):brief?Number(overlap)+Number(recent):4*Number(overlap)+2*Number(recent)+Number(r.sent===1)+Number(crossPriv)
+      candidates.push({seq:r.seq,fields,detail,brief,crossGroup:cross&&r.chat_type==='group',rank})
     }
-    let left=Math.max(0,Math.min(1600,Number(maxBytes)||0))
+    let left=Math.max(0,Math.min(2800,Number(maxBytes)||0))
     const cap=left
     const today=[]
     const selected=new Set()
+    const crossGroupMax=fresh?3:2
+    let crossGroupCount=0
     for(const r of candidates.sort((a,b)=>b.rank-a.rank||b.seq-a.seq)){
       if(selected.has(r.seq)||r.refs?.some(n=>selected.has(n)))continue
-      // Reserve room for a second candidate when one long row would take it all.
-      const allowance=today.length===0 && candidates.length>1 && cap>=384 && r.fields &&
-        bytes(String(r.fields[2]??''))+64>left ? Math.floor(cap*0.65) : left
-      const text=r.fields ? fitDayRow(r.fields,allowance-1) : r.text
+      if(r.crossGroup && crossGroupCount>=crossGroupMax)continue
+      const full=r.fields?`[${r.fields[0]} ${r.fields[1]}] ${r.fields[2]}`:r.text
+      const allowance=r.detail?left:Math.min(left,260)
+      const text=r.fields && bytes(full)+1>allowance
+        ? (r.brief?null:fitDayRow(r.fields,allowance-1)) : full
       if(!text)continue
       const n=bytes(text)+1
       if(n>left)continue
-      today.push({seq:r.seq,text,refs:r.refs,excerpt:!!r.fields && text!==`[${r.fields[0]} ${r.fields[1]}] ${String(r.fields[2]??'').replace(/\s+/g,' ').trim()}`})
+      today.push({seq:r.seq,text,refs:r.refs,detail:r.detail,brief:r.brief,excerpt:text!==full})
       selected.add(r.seq)
+      if(r.crossGroup)crossGroupCount++
       for(const n of r.refs??[])selected.add(n)
       left-=n
     }
     // Keep recent non-today group messages as live [群聊背景]; private chats still suppress normal delta.
     const todaySeqs=new Set(today.map(t=>t.seq))
-    const keptDelta=group ? delta.filter(r=>!todaySeqs.has(r.seq) && (!r.ts || current.ts-r.ts<=600)).slice(-15) : []
+    const keptDelta=group ? delta.filter(r=>!selected.has(r.seq) && (!r.ts || current.ts-r.ts<=600)).slice(-15).map(r=>{
+      const meta=groupMeta.get(r.seq)
+      if(!meta)return r
+      return {...r,text:(meta.context?meta.context+' ':'')+(meta.detail?r.text:briefDayText(r.text))}
+    }) : []
     const keptSeqs=new Set(keptDelta.map(r=>r.seq))
     return {today:today.sort((a,b)=>a.seq-b.seq),delta:keptDelta,skipped:delta.filter(r=>!todaySeqs.has(r.seq) && !keptSeqs.has(r.seq)).length,
       stats:{cap,used:cap-left,candidates:candidates.length,selected:today.length,
-        excerpts:today.filter(r=>r.excerpt).length}}
+        detailCandidates:candidates.filter(r=>r.detail).length,excerpts:today.filter(r=>r.excerpt).length}}
   }
   stage(trace,bot,current,sid,seqs,today=[]){
     if(!trace||!sid||!number(bot))return

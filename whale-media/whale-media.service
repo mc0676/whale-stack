@@ -1,0 +1,29 @@
+[Unit]
+Description=Whale camera and voice sessions
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/whale-media
+EnvironmentFile=/etc/whale-media/service.env
+ExecStart=/opt/whale-media/venv/bin/python -IB /opt/whale-media/server.py
+DynamicUser=yes
+RuntimeDirectory=whale-media
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=880M
+CPUQuota=175%
+TasksMax=48
+LimitCORE=0
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

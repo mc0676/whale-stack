@@ -1,0 +1,33 @@
+[Unit]
+Description=Whale isolated interactive browser
+After=network.target
+[Service]
+Type=simple
+DynamicUser=yes
+RuntimeDirectory=whale-gui
+RuntimeDirectoryMode=0711
+StateDirectory=whale-gui
+StateDirectoryMode=0700
+WorkingDirectory=/opt/whale-gui
+LoadCredential=target:/run/whale-gui-url
+ExecStart=/usr/bin/python3 -I /opt/whale-gui/desktop.py
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+PrivateDevices=yes
+InaccessiblePaths=-/etc/whale-mail -/www -/var/log -/opt/whale-browser -/run/whale-view -/run/dbus
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+MemoryMax=900M
+TasksMax=240
+CPUQuota=130%
+RuntimeMaxSec=1800
+TimeoutStopSec=16
+KillMode=mixed
+UMask=0077
+Restart=no

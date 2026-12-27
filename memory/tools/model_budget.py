@@ -27,6 +27,22 @@ def connect():
     return db
 
 
+def formation_limits(day, ir, out_rate):
+    """A dedicated calendar budget for the live worker, using the existing usage ledger."""
+    import datetime
+    start = datetime.date(1970, 1, 1)
+    month = ((start + datetime.timedelta(days=day)).replace(day=1) - start).days
+    limits = []
+    for name, minimum, ceiling in [('day', day, 300_000), ('month', month, 6_000_000)]:
+        cost = int(os.environ['WHALE_FORMATION_' + name.upper() + '_MICRO_CNY'])
+        if not 0 < cost <= ceiling:
+            raise ValueError('invalid formation budget')
+        # Token ceilings implied by the monetary limit at the configured rates.
+        rule = dict(input=cost//ir, output=cost//out_rate, total=cost//min(ir,out_rate), micro_cny=cost)
+        limits.append((name, rule, "origin='formation' AND day>=?", (minimum,)))
+    return limits
+
+
 def reserve(model,origin,size,maximum,turn=None,*,tool_bytes=0):
     if not os.environ.get('WHALE_BUDGET_DB'):
         return None
@@ -50,7 +66,16 @@ def reserve(model,origin,size,maximum,turn=None,*,tool_bytes=0):
                 ('day','day=?',(day,)),('all','1',())]
         # The legacy spend ledger includes earlier charges. Mirror its daily
         # ceiling here without draining the live formation budget.
-        if origin=='legacy':
+        if origin=='formation' and os.getenv('WHALE_FORMATION_CALENDAR')=='1':
+            # Only the formation partition changes. Keep per-request and turn guards.
+            for name in ('request','turn'):
+                policy[name]['micro_cny']=min(natural(policy[name]['micro_cny']),6000)
+            policy['turn']['requests']=min(natural(policy['turn'].get('requests',1)),1)
+            limits=limits[:2]
+            for name, rule, where, params in formation_limits(day,ir,orr):
+                policy[name]=rule
+                limits.append((name,where,params))
+        elif origin=='legacy':
             from group_delta import LEGACY_DAILY
             policy['day']={field:LEGACY_DAILY for field in FIELDS}
             limits=limits[:2]+[('day',"day=? AND origin='legacy'",(day,))]

@@ -1,0 +1,56 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>共享浏览器 · 鲸栈</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1440px;background:#081522;color:#edf8fc;font:15px system-ui;padding:16px}
+header,footer,form{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+header b{font-size:20px;margin-right:auto}time{font:18px monospace;color:#77e7d1}
+main{background:#132637;border:1px solid #34546b;min-height:32vh;display:grid;place-items:center;border-radius:12px;overflow:hidden}
+img{width:100%;display:block;touch-action:pan-y;user-select:none}button,input{font:inherit;border-radius:9px;background:#213c50;color:inherit;border:0;padding:12px 16px}
+button{cursor:pointer}button:disabled{opacity:.48;cursor:default}#take{background:#6de1c4;color:#09232a;font-weight:700}#end{color:#ffb2ae;margin-left:auto}
+input{flex:1;min-width:130px}p{color:#abc2d4;line-height:1.6}form[hidden]{display:none}
+</style>
+<header><b>鲸栈 · 共享浏览器</b><span id="state">正在连接</span><time></time></header>
+<main><img id="view" alt="等待网页画面" draggable="false"></main>
+<footer><button id="take" disabled>接管操作</button><button id="resume" disabled>交还给助手</button><button id="end" disabled>结束会话</button></footer>
+<form hidden autocomplete="off"><input id="entry" maxlength="128" placeholder="点击网页输入框后，在这里输入" autocomplete="off"><button>输入</button><button type="button" data-k="Backspace">退格</button><button type="button" data-k="Enter">回车</button><button type="button" data-v="-430">上滚</button><button type="button" data-v="430">下滚</button></form>
+<p>接管期间助手暂停操作。请勿在共享页面输入密码或支付信息。交还后助手可以看到页面内容。结束会话将关闭远程浏览器。</p>
+<script>
+const $=s=>document.querySelector(s), view=$('#view'),state=$('#state'),form=$('form'),entry=$('#entry')
+let ticket=location.hash.slice(1), owner=sessionStorage.fishOwner
+if(ticket||!owner) owner=sessionStorage.fishOwner=Array.from(crypto.getRandomValues(new Uint8Array(24)),n=>n.toString(16).padStart(2,'0')).join('')
+history.replaceState(null,'',location.pathname)
+let socket,until=0,control=false,attempts=0,done=false
+function send(action,data={}){if(socket.readyState===1)socket.send(JSON.stringify({action,...data}))}
+function reset(){control=false;form.hidden=true;entry.value='';document.querySelectorAll('footer button').forEach(b=>b.disabled=true);view.removeAttribute('src')}
+function connect(){
+ socket=new WebSocket('wss://'+location.host+'/fish/live')
+ socket.onopen=()=>socket.send(JSON.stringify({ticket,owner}))
+ socket.onmessage=e=>{
+ const m=JSON.parse(e.data)
+ if(m.seconds){ticket='';until=Date.now()+1000*m.seconds;attempts=0;state.textContent='仅观看 · 助手已暂停';document.querySelectorAll('footer button').forEach(b=>b.disabled=false)}
+ if(m.control){control=true;form.hidden=false;$('#take').disabled=true;state.textContent='由你操作'}
+ if(m.image)view.src='data:image/jpeg;base64,'+m.image
+ }
+ socket.onclose=e=>{
+ reset()
+ if(['ended','returned','expired'].includes(e.reason)||attempts++>5){
+ done=true;sessionStorage.removeItem('fishOwner')
+ state.textContent=({ended:'会话已结束',returned:'已交还给助手',expired:'链接已使用或已过期'})[e.reason]||'连接中断'
+ }else{state.textContent='重新连接中';setTimeout(connect,1500)}
+ }
+}
+$('#take').onclick=()=>send('take')
+$('#resume').onclick=()=>send('resume')
+$('#end').onclick=()=>{if(confirm('关闭当前浏览器会话？'))send('end')}
+function point(e){const r=view.getBoundingClientRect();return{x:Math.floor((e.clientX-r.left)*view.naturalWidth/r.width),y:Math.floor((e.clientY-r.top)*view.naturalHeight/r.height)}}
+view.onclick=e=>{if(control){entry.blur();send('click',point(e))}}
+view.onwheel=e=>{if(control){e.preventDefault();send('scroll',{...point(e),delta:e.deltaY})}}
+form.onsubmit=e=>{e.preventDefault();if(control&&entry.value){send('text',{text:entry.value});entry.value=''}}
+form.onclick=e=>{let d=e.target.dataset;if(d.k)send('key',{key:d.k});if(d.v)send('scroll',{delta:+d.v,x:view.naturalWidth/2,y:view.naturalHeight/2})}
+document.onkeydown=e=>{if(!control||e.target===entry||e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return
+if(['Enter','Backspace','Escape','Tab','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();send('key',{key:e.key})}
+else if(e.key.length===1)send('text',{text:e.key})}
+setInterval(()=>{if(until&&!done){let left=Math.max(0,Math.ceil((until-Date.now())/1000));$('time').textContent=Math.floor(left/60)+':'+String(left%60).padStart(2,'0')}},500)
+connect()
+</script></html>

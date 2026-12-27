@@ -21,8 +21,8 @@
     "maxMessageAgeDays": 14,
     "contextDefaultLimit": 15,
     "contextBootstrapLimit": 12,
-    "contextMaxBytes": 3200,
-    "todayMaxBytes": 640,
+    "contextMaxBytes": 4800,
+    "todayMaxBytes": 2000,
     "participationContext": false,
     "sharedEvents": [],
     "annotationTtlMs": 300000
@@ -89,7 +89,9 @@
         "鲸栈游",
         "换气",
         "声呐",
-        "命令"
+        "命令",
+        "full",
+        "sandbox"
       ],
       "aliases": {
         "下潜": "潜水",
@@ -102,7 +104,19 @@
         "状态": "声呐",
         "status": "声呐",
         "sonar": "声呐",
-        "help": "命令"
+        "help": "命令",
+        "全权": "full",
+        "放权": "full",
+        "解锁": "full",
+        "完全权限": "full",
+        "收权": "sandbox",
+        "沙箱": "sandbox",
+        "锁回": "sandbox",
+        "限权": "sandbox",
+        "关权": "sandbox",
+        "关闭全权": "sandbox",
+        "全权关闭": "sandbox",
+        "全权关": "sandbox"
       },
       "allowPrivateGlobal": true,
       "nonAdminReply": "咕？没听懂这句。",
@@ -114,6 +128,11 @@
         "toggleOn": "已开启随机插话。",
         "toggleOff": "已关闭随机插话。",
         "reset": "已重置会话。",
+        "full": "已为当前对话开启完全权限（新对话或「{prefix} 收权」自动恢复默认沙箱）。",
+        "sandbox": "已关闭完全权限，恢复默认工作区沙箱。",
+        "permLabel": "权限",
+        "permFull": "完全权限（仅本轮对话）",
+        "permSandbox": "默认沙箱",
         "helpTitle": "{prefix} 命令 {scope}",
         "helpScopeGlobal": "【全局所有群】",
         "helpScopeGroup": "【本群】",
@@ -128,7 +147,9 @@
           "漂流 —— 只关关键词这一路",
           "鲸栈游 —— 随机插话，点一次开点一次关",
           "换气 —— 清掉这个会话的上下文",
-          "声呐 —— 报上下游状态、平台、运行时长"
+          "声呐 —— 报上下游状态、平台、运行时长",
+          "全权 —— 当前对话开启完全权限（新对话自动恢复）",
+          "收权 —— 关闭完全权限，恢复默认沙箱"
         ],
         "helpGlobalHint": "\n💡 提示：在私聊发口令直接控制所有群"
       },

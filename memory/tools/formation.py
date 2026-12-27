@@ -362,12 +362,14 @@ def tick(src,db,scope,key,now,auto=False):
     if not key:
         return 'missing_key'
     try:
-        result=batches.advance(db,src,scope,now,'formation-'+str(now//3600),key,short='topics',production=True)
+        turn=('formation-cycle-'+str(now//600) if os.getenv('WHALE_FORMATION_CALENDAR')=='1'
+              else 'formation-'+str(now//3600))
+        result=batches.advance(db,src,scope,now,turn,key,short='topics',production=True)
     except (ValueError,KeyError,TypeError,PermissionError,RuntimeError,OSError) as error:
         held=db.execute("SELECT batch FROM formation_queue WHERE scope=? AND state='held' LIMIT 1",(scope,)).fetchone()
         if not held:
             return 'source_blocked'
-        if str(error)=='budget':
+        if str(error) in ('budget','budget requests'):
             with versions.writer(db):
                 db.execute("UPDATE formation_queue SET state='waiting',batch=NULL WHERE batch=? AND state='held'",(held[0],))
                 db.execute('DELETE FROM formation_claim WHERE batch=?',(held[0],))
@@ -425,12 +427,13 @@ if __name__=='__main__':
                       if l.startswith('DEEPSEEK_API_KEY=')),None)
             if not key:
                 raise RuntimeError('No DeepSeek credential configured')
-            # One bounded call per timer activation. Rotate after each minute.
+            # Bind every group in this activation to one turn, including across a clock boundary.
+            cycle_at=int(time.time())
             groups=sorted(scopes())
-            offset=int(time.time()//60)%max(1,len(groups))
+            offset=(cycle_at//600)%max(1,len(groups))
             for scope in groups[offset:]+groups[:offset]:
                 try:
-                    outcome=tick(src,db,scope,key,int(time.time()),os.getenv('WHALE_FORMATION_MODE')=='auto')
+                    outcome=tick(src,db,scope,key,cycle_at,os.getenv('WHALE_FORMATION_MODE')=='auto')
                 except Exception as exc:
                     print('formation error',type(exc).__name__)
                     break

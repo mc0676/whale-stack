@@ -20,9 +20,41 @@ index 412c10b525a49011859a568d2e336acd5103aed3..0e2337cc74a7ab73bdf7ce440a6ec246
          // T7 (PR port 入站连发合并)：开关开启才构造调度器（deliver 复用既有
          // handleInboundOnce；injectDeliver 与既有 handleInbound 的注入分支同一
          // 形态——注入回合 ALS 包裹后直通本会话串行链，不排队不合并）。
-@@ -496,6 +503,14 @@ export class ChatBridge {
+@@ -496,6 +503,47 @@ export class ChatBridge {
          return scope;
      }
++    // Optional local whale-gateway advice. The host alone owns the live session.
++    async rotateGroupIfDue(inbound) {
++        const chatId = inbound?.chatId;
++        if (inbound?.kind !== 'group' || !/^group:[1-9]\d*$/.test(chatId)) return;
++        const pending = this.groupRotationChecks ??= new Map();
++        if (pending.has(chatId)) return pending.get(chatId);
++        const busy = () => {
++            const chat = this.chats.get(chatId);
++            return !!(chat?.busy || chat?.pendingTurnRoles?.length || chat?.agent?.status === 'running');
++        };
++        const task = (async () => {
++            try {
++                if (busy()) return;
++                const sid = await this.sessionIdFromMapping(chatId);
++                if (!sid || typeof sid !== 'string' || busy()) return;
++                const port = Number(process.env.WHALE_GROUP_WINDOW_PORT || 3010);
++                if (!Number.isInteger(port) || port < 1 || port > 65535) return;
++                const response = await fetch('http://127.0.0.1:' + port + '/internal/group-window', {
++                    headers: { 'x-whale-group': chatId, 'x-whale-session': sid },
++                    redirect: 'error', signal: AbortSignal.timeout(500)
++                });
++                if (!response.ok || (await response.json()).rotate !== true) return;
++                if (await this.sessionIdFromMapping(chatId) !== sid || busy()) return;
++                await this.registry.resetChat(chatId);
++                console.info('[whale] group window rotated at input limit');
++            } catch {
++                console.warn('[whale] group window check unavailable, continuing');
++            }
++        })();
++        pending.set(chatId, task);
++        try { await task; } finally { pending.delete(chatId); }
++    }
      async processInbound(inbound) {
 +        // 先看这个聊天歇了多久：超阈值就先把会话换成新的，再把这条交给新会话。
 +        // 换失败只记 warn，这条仍走旧会话，不丢消息。
@@ -32,6 +64,7 @@ index 412c10b525a49011859a568d2e336acd5103aed3..0e2337cc74a7ab73bdf7ce440a6ec246
 +                return;
 +            await this.registry.resetChat(chatId);
 +        });
++        await this.rotateGroupIfDue(inbound);
          await this.inbound.processInbound(inbound);
      }
      /** Feed one user message into a chat's agent (create on demand). Records

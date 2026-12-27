@@ -36,11 +36,23 @@ def _extract_bili_dm_text(raw):
     """Extract clean message text from scheduled 【B 站主人私信】 wrapper."""
     if not raw or '【B 站其他用户私信】' in raw:
         return ''
-    if '【B 站主人私信】' in raw:
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    cleaned = re.sub(r'<system-reminder>[\s\S]*?</system-reminder>', '', raw).strip()
+    if not cleaned:
+        return ''
+    if ('<system-reminder>' in cleaned
+            or 'The following workspace instructions may be relevant' in cleaned
+            or 'The following information describes your current session' in cleaned
+            or '# 洄的作业本' in cleaned):
+        return ''
+    if any(tag in cleaned for tag in ('【今晚不看】', '【有人找你】', '【直播间有人叫你】')):
+        return ''
+    if '【B 站主人私信】' in cleaned:
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
         kept = []
         for ln in lines:
-            if ln.startswith(('［身份］', '［说话］', '【B 站主人私信】', '发件人 mid ')) or ln == '[长消息已截断]':
+            if ln.startswith(('［身份］', '［说话］', '【B 站主人私信】', '发件人 mid ',
+                              '要回复时，使用执行工具运行', '正文作为单个参数安全传入',
+                              '观看视频时', '回复只走原有')) or ln == '[长消息已截断]':
                 continue
             if ln.startswith('"') and ln.endswith('"'):
                 try:
@@ -49,7 +61,7 @@ def _extract_bili_dm_text(raw):
                     pass
             kept.append(str(ln).strip())
         return '\n'.join(kept).strip()
-    return raw.strip()
+    return cleaned
 
 
 def _iter_dm_sessions(dsh_home):
@@ -86,6 +98,9 @@ def _iter_dm_sessions(dsh_home):
             else:
                 txt = str(content or '')
             if ev_type == 'user/message':
+                src_kind = ((data.get('source') or {}).get('kind') or '') if isinstance(data.get('source'), dict) else ''
+                if src_kind in ('runtime-context', 'system', 'plugin:dsh-bridge-context'):
+                    continue
                 clean = _extract_bili_dm_text(txt)
                 prefix = '[B站私信] '
             else:

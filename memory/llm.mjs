@@ -132,7 +132,7 @@ async function main() {
       const text = await res.text();
       if (!res.ok) {
         lastErr = `http ${res.status}: ${text.slice(0, 300)}`;
-        if (attempt < maxRetry) { await new Promise((r) => setTimeout(r, 1000 * (attempt + 1))); continue; }
+        if (attempt < maxRetry) { await new Promise((r) => setTimeout(r, 800 * (attempt + 1))); continue; }
         break;
       }
 
@@ -153,8 +153,11 @@ async function main() {
       console.log(JSON.stringify(out));
       process.exit(0);
     } catch (e) {
-      lastErr = e.name === 'AbortError' ? `timeout ${req.timeout ?? 120}s` : (e.message || String(e));
-      if (attempt < maxRetry) { await new Promise((r) => setTimeout(r, 1000 * (attempt + 1))); continue; }
+      const cause = e.cause?.code || e.cause?.message || '';
+      lastErr = e.name === 'AbortError'
+        ? `timeout ${req.timeout ?? 120}s`
+        : `${e.message || String(e)}${cause ? ` (${cause})` : ''}`;
+      if (attempt < maxRetry) { await new Promise((r) => setTimeout(r, 500 * (attempt + 1))); continue; }
       break;
     }
   }

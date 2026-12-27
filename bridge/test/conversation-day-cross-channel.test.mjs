@@ -122,6 +122,9 @@ test('ConversationDay shares today between owner QQ private and bili:owner while
       ownerQQs: ['100000001'],
     });
     const grpAllText = grpView.today.map((x) => x.text).join('\n');
+    assert.equal(grpView.today.find(r=>r.seq===3)?.detail,true);
+    assert.match(grpAllText, /@100000002/);
+    assert.ok(grpView.stats.used<=1200);
     assert.match(grpAllText, /今天群里在聊模型/);
     assert.doesNotMatch(grpAllText, /B站刚给你发了晚安/);
     assert.doesNotMatch(grpAllText, /我QQ发的消息能看见吗/);
@@ -195,6 +198,173 @@ test('Control persists request telemetry and recallSkip across reload, and adapt
     assert.equal(extracted.index, 1);
     assert.equal(extracted.mid, '');
     assert.match(extracted.text, /你看见了呀/);
+  } finally {
+    storage.close();
+  }
+});
+
+test('ConversationDay suppresses non-fresh private bot self-echo, markSeen works, and cross-group is capped/strict', () => {
+  const prevAll = process.env.WHALE_ALL_QQ;
+  const prevTrusted = process.env.WHALE_TRUSTED_QQS;
+  process.env.WHALE_ALL_QQ = '1';
+  process.env.WHALE_TRUSTED_QQS = '100000001';
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-echo-tight-'));
+  const memFile = path.join(dir, 'memory.db');
+  const storage = new GatewayStorage(':memory:');
+  const memDb = new DatabaseSync(memFile);
+
+  try {
+    memDb.exec(`
+      CREATE TABLE memories (id INTEGER PRIMARY KEY, content TEXT NOT NULL, kind TEXT DEFAULT 'ephemeral', importance TEXT DEFAULT 'normal', created_at TEXT, source TEXT, privacy INTEGER DEFAULT 0, retired INTEGER DEFAULT 0, is_active INTEGER DEFAULT 1);
+      CREATE TABLE whale_scoped (legacy INTEGER PRIMARY KEY, scope TEXT, seq INTEGER, UNIQUE(scope, seq));
+    `);
+    memDb.close();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const insMsg = storage.db.prepare(
+      `INSERT INTO messages(chat_type, chat_id, user_id, nick, is_admin, is_bot, triggered, message_id, ts, text_summary, raw_text)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    // seq 1: bot reply in owner private (recent)
+    insMsg.run('private', 'private:100000001', '100000002', 'Bot', 0, 1, 0, 'b1', nowSec - 30, '尾巴拿去炖汤了', '尾巴拿去炖汤了');
+    // seq 2: single incidental term overlap in group ("尾巴")
+    insMsg.run('group', 'group:200000001', '100000001', '测试主人', 1, 0, 1, 'g1', nowSec - 200, '对对对 尾巴 确实这样', '对对对 尾巴 确实这样');
+    // seq 3: explicit 2-term overlap in group ("尾巴" + "火锅")
+    insMsg.run('group', 'group:200000001', '100000001', '测试主人', 1, 0, 1, 'g2', nowSec - 180, '昨晚 尾巴 和 火锅 吃得真香', '昨晚 尾巴 和 火锅 吃得真香');
+    // seq 4: another 2-term overlap ("尾巴" + "火锅")
+    insMsg.run('group', 'group:200000001', '100000001', '测试主人', 1, 0, 1, 'g3', nowSec - 150, '下次 尾巴 加 火锅 还要再煮', '下次 尾巴 加 火锅 还要再煮');
+    // seq 5: third 2-term overlap ("尾巴" + "火锅") to verify cap=2 on !fresh
+    insMsg.run('group', 'group:200000001', '100000001', '测试主人', 1, 0, 1, 'g4', nowSec - 120, '今天 尾巴 配 火锅 真离谱', '今天 尾巴 配 火锅 真离谱');
+    // seq 6: current owner private turn (not mentioning group explicitly)
+    insMsg.run('private', 'private:100000001', '100000001', '测试主人', 1, 0, 1, 'p2', nowSec, '什么 尾巴 配 火锅 我没见过', '什么 尾巴 配 火锅 我没见过');
+    // seq 7: current owner private turn WITH explicit group mention ("群里")
+    insMsg.run('private', 'private:100000001', '100000001', '测试主人', 1, 0, 1, 'p3', nowSec + 1, '群里 是不是还在聊 尾巴', '群里 是不是还在聊 尾巴');
+
+    const dayMem = new DayMemory(memFile);
+    const conv = new ConversationDay(storage, { memory: dayMem });
+    conv.note('100000002', storage.db.prepare('SELECT * FROM messages WHERE seq=1').get(), {}, true);
+    conv.note('100000002', storage.db.prepare('SELECT * FROM messages WHERE seq=2').get(), { targets: ['100000002'] });
+    conv.note('100000002', storage.db.prepare('SELECT * FROM messages WHERE seq=3').get(), { targets: ['100000002'] });
+    conv.note('100000002', storage.db.prepare('SELECT * FROM messages WHERE seq=4').get(), { targets: ['100000002'] });
+    conv.note('100000002', storage.db.prepare('SELECT * FROM messages WHERE seq=5').get(), { targets: ['100000002'] });
+
+    const prep = conv.prepare({
+      current: storage.db.prepare('SELECT * FROM messages WHERE seq=6').get(),
+      bot: '100000002',
+      sid: 'onebot-private-100000001-cont',
+      fresh: false,
+      reply: '',
+      approved: [],
+      now: nowSec * 1000,
+      maxBytes: 1200,
+      delta: [],
+      ownerQQs: ['100000001'],
+    });
+    const text = prep.today.map((x) => x.text).join('\n');
+    // Bot reply in same continuing private session must NOT self-echo
+    assert.doesNotMatch(text, /尾巴拿去炖汤了/);
+    // Single-word overlap in group must NOT bleed into !fresh private chat
+    assert.doesNotMatch(text, /对对对 尾巴 确实这样/);
+    // >=2 term overlaps allowed up to crossGroupMax=2
+    const groupLines = prep.today.filter((x) => x.text.includes('[群]'));
+    assert.equal(groupLines.length, 2);
+
+    // Explicit group mention allows 1-term group overlap and markSeen blocks re-injection
+    const prepGroupMention = conv.prepare({
+      current: storage.db.prepare('SELECT * FROM messages WHERE seq=7').get(),
+      bot: '100000002',
+      sid: 'onebot-private-100000001-cont',
+      fresh: false,
+      reply: '',
+      approved: [],
+      now: (nowSec + 1) * 1000,
+      maxBytes: 1200,
+      delta: [],
+      ownerQQs: ['100000001'],
+    });
+    assert.ok(prepGroupMention.today.some((x) => x.text.includes('[群]')));
+
+    // markSeen marks seq=2 so it won't repeat even when fresh=false
+    conv.markSeen('100000002', 'private:100000001', 'onebot-private-100000001-cont', 2, nowSec);
+    conv.markSeen('100000002', 'private:100000001', 'onebot-private-100000001-cont', 3, nowSec);
+    conv.markSeen('100000002', 'private:100000001', 'onebot-private-100000001-cont', 4, nowSec);
+    conv.markSeen('100000002', 'private:100000001', 'onebot-private-100000001-cont', 5, nowSec);
+    const afterSeen = conv.prepare({
+      current: storage.db.prepare('SELECT * FROM messages WHERE seq=7').get(),
+      bot: '100000002',
+      sid: 'onebot-private-100000001-cont',
+      fresh: false,
+      reply: '',
+      approved: [],
+      now: (nowSec + 2) * 1000,
+      maxBytes: 1200,
+      delta: [],
+      ownerQQs: ['100000001'],
+    });
+    assert.equal(afterSeen.today.length, 0);
+
+    dayMem.close();
+  } finally {
+    storage.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    process.env.WHALE_ALL_QQ = prevAll;
+    process.env.WHALE_TRUSTED_QQS = prevTrusted;
+  }
+});
+
+test('Control tracks introspect, separates peer vs global changes, and exposes peerValues in snapshot', () => {
+  const storage = new GatewayStorage(':memory:');
+  try {
+    const storeMap = { global: { tsundere: 15, happy: 30 }, 'peer:100000001': { tsundere: 25, happy: 35 } };
+    const dims = [
+      { id: 'tsundere', name: '傲娇', description: '', template: 'A1', baseline: 15, threshold: 90, speed: 1, show: true, enabled: true },
+      { id: 'happy', name: '开心', description: '', template: 'A1', baseline: 30, threshold: 90, speed: 1, show: true, enabled: true },
+      { id: 'intimacy', name: '亲密', description: '', template: 'C1', baseline: 0, threshold: 90, speed: 0, show: false, enabled: true },
+    ];
+    const fakeBridge = {
+      storage,
+      runtimePaths: { personaPath: path.join(os.tmpdir(), 'nonexistent-persona-card.md') },
+      cfg: { storage: { dbPath: ':memory:' }, behavior: { scenes: {}, commands: {}, poke: {}, trigger: {} } },
+      mood: {
+        defs: Object.fromEntries(dims.map((d) => [d.id, d])),
+        get: (scope, id) => ({ value: storeMap[scope]?.[id] ?? 0 }),
+        getLedger: () => [],
+        getScope: () => ({}),
+      },
+      sceneFacts: { groups: new Map() },
+      turnTrace: { find: () => null, list: () => [] },
+      lastRandomPokeAt: new Map(),
+    };
+    const c = new Control(fakeBridge);
+    c.dims = dims;
+    c.b.mood.defs = Object.fromEntries(dims.map((d) => [d.id, d]));
+
+    c.start('private:100000001', 'm1', 'private:100000001/m1', {
+      sceneProfile: '私聊档案：主人私聊',
+      annotationText: '私聊 · 发言 100000001(主人)',
+      direct: '',
+      background: '',
+      dayText: '',
+    }, 'sid-priv-1', 'private', '100000001');
+
+    c.setIntrospect('private:100000001/m1', '嘴硬顶回去');
+    c.setIntrospect('private:100000001/m1', '嘴硬顶回去'); // duplicate ignored
+    c.change('private:100000001/m1', 'tsundere', 15, 22, '判定:别扭', 'global');
+    c.change('private:100000001/m1', 'tsundere', 25, 33, '对对方:别扭', 'peer:100000001');
+
+    const turn = c.recent.get('private:100000001/m1');
+    assert.equal(turn.introspect, '嘴硬顶回去');
+    assert.equal(turn.changes.tsundere.delta, 7);
+    assert.equal(turn.changes['peer:tsundere'].delta, 8);
+    assert.equal(turn.peerValues.tsundere, 25);
+
+    turn.judge = { event: '嘴硬别扭', applied: ['tsundere'] };
+    const snap = c.snapshot('private:100000001');
+    assert.equal(snap.peerValues.tsundere, 25);
+    assert.equal(snap.items[0].hasIntrospect, true);
+    assert.equal(snap.items[0].judge.event, '嘴硬别扭');
+    assert.deepEqual(snap.items[0].judge.applied, ['tsundere']);
   } finally {
     storage.close();
   }

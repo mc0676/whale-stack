@@ -9,7 +9,7 @@ import { dmChannel, dmEntries } from '../plugin/dm-channel.js'
 import { privateWindows } from '../plugin/private-windows.js'
 import { biliChannel } from '../../../bridge/adapters/dsh-bridge-context/request-meter.mjs'
 
-test('private windows survive restart, isolate peers and rotate on inbound idle or archive',t=>{
+test('private windows rotate after idle or archive and keep peers isolated',t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'whale-windows-'))
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
   const archived=new Set()
@@ -21,6 +21,8 @@ test('private windows survive restart, isolate peers and rotate on inbound idle 
   assert.equal(biliChannel(first),'bili-chat')
   assert.equal(biliChannel(peer),'bili-peer')
   assert.equal(biliChannel('bili-whale-night'),'bili-public')
+  assert.throws(()=>windows.message({owner:false,uid:null}),/invalid private correspondent/)
+  assert.throws(()=>windows.message({owner:'false',uid:null}),/invalid private correspondent/)
   assert.notEqual(windows.message({owner:false,uid:2}),peer)
   now+=12*3600000-1
   assert.equal(open().daily(),first)
@@ -35,6 +37,32 @@ test('private windows survive restart, isolate peers and rotate on inbound idle 
   assert.notEqual(third,second)
   assert.equal(open().message({owner:true}),third)
   assert.equal(biliChannel(third),'bili-chat')
+})
+
+test('owner activity uses both directions, not timer ticks; input cap rotates once',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'whale-owner-'))
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
+  const hour=3600000
+  let now=100*hour
+  const open=()=>privateWindows({root,owner:'bili-whale-chat',now:()=>now})
+  const first=open().message({owner:true})
+  now+=16*hour
+  const load=async()=>({rows:[{at:now-5*hour,bot:1}],input:47999})
+  const reply=await open().prepare({owner:true},load)
+  assert.equal(reply.sid,first)
+  now+=11*hour
+  assert.equal(open().daily(),first)
+  now+=hour
+  const second=open().daily()
+  assert.notEqual(second,first)
+  assert.equal(open().message({owner:true}),second)
+  const next=await open().prepare(null,async()=>({input:48000}))
+  assert.notEqual(next.sid,second)
+  open().accepted(next.sid)
+  assert.equal((await open().prepare(null,async()=>null)).sid,next.sid)
+  const peer=await open().prepare({owner:false,uid:1},()=>assert.fail('peer requested owner data'))
+  assert.equal(peer.history,'')
+  assert.notEqual(peer.sid,next.sid)
 })
 
 test('dm-await empty exit is distinct from command errors and ambiguous output',()=>{
@@ -189,4 +217,10 @@ test('negative prompt receipts never count as delivery or advance a night receip
     } finally {task.stop()}
   }
   runtime.close()
+})
+
+test('scheduler no longer injects personaLine or voice tags', () => {
+  const src = fs.readFileSync(new URL('../plugin/scheduler.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(src, /personaLine/)
+  assert.doesNotMatch(src, /［身份］|［说话］/)
 })
