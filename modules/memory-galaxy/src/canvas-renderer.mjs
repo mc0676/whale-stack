@@ -1,4 +1,4 @@
-import { computeEdgeWidth, getKindMeta } from './constants.mjs';
+import { computeDegreeBrightness, computeEdgeWidth, getKindMeta } from './constants.mjs';
 import { buildClusterAggregates, queryVisibleIndices } from './spatial.mjs';
 
 const MIN_SCALE = 0.12;
@@ -44,7 +44,6 @@ function drawBackdrop(ctx, width, height) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
-  // 细微星域同心参照环（纯装饰静态几何，不制造虚假数据）
   ctx.save();
   ctx.strokeStyle = 'rgba(130, 184, 255, 0.045)';
   ctx.lineWidth = 1;
@@ -59,11 +58,21 @@ function drawBackdrop(ctx, width, height) {
   ctx.restore();
 }
 
-function pickTopLandmarks(graph, indices, limit) {
+function getMetricBrightness(node, idx, scene) {
+  const metric = scene.displayMetric === 'degree' ? 'degree' : 'hitsUsed';
+  if (metric === 'degree') {
+    const deg = scene.filtered.visibleDegree ? (scene.filtered.visibleDegree[idx] || 0) : (scene.graph.degree[idx] || 0);
+    const maxDeg = scene.filtered.maxVisibleDegree ?? scene.graph.maxDegree ?? 0;
+    return computeDegreeBrightness(deg, maxDeg);
+  }
+  return node.brightness;
+}
+
+function pickTopLandmarks(graph, indices, limit, scene) {
   if (indices.length <= limit) return indices;
   const scored = indices.slice().sort((a, b) => {
-    const ba = graph.nodes[a].brightness.value;
-    const bb = graph.nodes[b].brightness.value;
+    const ba = getMetricBrightness(graph.nodes[a], a, scene).value;
+    const bb = getMetricBrightness(graph.nodes[b], b, scene).value;
     if (bb !== ba) return bb - ba;
     return (graph.degree[b] || 0) - (graph.degree[a] || 0);
   });
@@ -73,9 +82,8 @@ function pickTopLandmarks(graph, indices, limit) {
 /**
  * Canvas 2D 按需绘制渲染器：
  * - 零常驻动画循环，所有变更通过 requestRender() 合并到单帧。
- * - 支持聚合视图 / 分层视图 / 明细视图自动或手动切换。
- * - 严格区分 hitsUsed === 0（小暗实心星）与 hitsUsed === null（空心环），
- *   以及 strength === null（虚线）。
+ * - 支持 hitsUsed（真实使用次数）与 degree（连接数量）双模式切换。
+ * - 针对 3–120 节点小图提升半径、透明度、匿名成员标识与默认标签可读性。
  * - 绝不计算或伪造帧率（FPS）。
  */
 export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
@@ -143,8 +151,8 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     }
     const bw = Math.max(1, bounds.width);
     const bh = Math.max(1, bounds.height);
-    const scaleX = (width * 0.88) / bw;
-    const scaleY = (height * 0.88) / bh;
+    const scaleX = (width * 0.86) / bw;
+    const scaleY = (height * 0.84) / bh;
     const scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.min(scaleX, scaleY)));
     const cx = (bounds.minX + bounds.maxX) * 0.5;
     const cy = (bounds.minY + bounds.maxY) * 0.5;
@@ -152,6 +160,39 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     transform.tx = width * 0.5 - cx * scale;
     transform.ty = height * 0.5 - cy * scale;
     requestRender();
+  }
+
+  /**
+   * 舒适框选指定节点下标集合（用于“聚焦一跳关系”）。
+   */
+  function fitIndices(indices, layout) {
+    if (!indices || indices.length === 0 || !layout) return;
+    if (indices.length === 1) {
+      focusWorldPoint(layout.xs[indices[0]], layout.ys[indices[0]], 1.4);
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < indices.length; i += 1) {
+      const idx = indices[i];
+      const px = layout.xs[idx];
+      const py = layout.ys[idx];
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    const pad = Math.max(68, Math.max(maxX - minX, maxY - minY) * 0.22);
+    fitBounds({
+      minX: minX - pad,
+      maxX: maxX + pad,
+      minY: minY - pad,
+      maxY: maxY + pad,
+      width: Math.max(120, maxX - minX + pad * 2),
+      height: Math.max(120, maxY - minY + pad * 2),
+    });
   }
 
   function panBy(dx, dy) {
@@ -203,11 +244,11 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
       || (y1 < -60 && y2 < -60)
       || (y1 > height + 60 && y2 > height + 60)
     ) {
-      return false;
+      return null;
     }
 
-    const lineWidth = computeEdgeWidth(edge.strength) * (opts.highlighted ? 1.15 : 0.82);
-    ctx.lineWidth = Math.max(0.55, Math.min(5.2, lineWidth));
+    const lineWidth = computeEdgeWidth(edge.strength) * (opts.highlighted ? 1.25 : (opts.isSmallGraph ? 1.05 : 0.82));
+    ctx.lineWidth = Math.max(opts.isSmallGraph ? 1 : 0.55, Math.min(5.2, lineWidth));
     if (edge.strength === null) {
       ctx.setLineDash([4, 4]);
     } else {
@@ -218,19 +259,18 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
     ctx.stroke();
-    return true;
+    return { mx: (x1 + x2) * 0.5, my: (y1 + y2) * 0.5 };
   }
 
-  function drawNode(node, sx, sy, radius, alpha, isSelected, isNeighbor, isHovered) {
+  function drawNode(node, brightness, sx, sy, radius, alpha, isSelected, isNeighbor, isHovered, isSmallGraph) {
     const meta = getKindMeta(node.kind);
-    const knownBrightness = node.brightness.known;
+    const knownBrightness = brightness.known;
 
     ctx.save();
     ctx.globalAlpha = alpha;
 
-    // 高亮光晕（选中/邻居/高亮度星点）
-    if (isSelected || isHovered || (knownBrightness && node.brightness.value >= 0.68 && alpha > 0.45)) {
-      const glowRadius = radius * (isSelected ? 4.2 : isHovered ? 3.2 : 2.6);
+    if (isSelected || isHovered || (knownBrightness && (brightness.value >= 0.68 || isSmallGraph) && alpha > 0.45)) {
+      const glowRadius = radius * (isSelected ? 4 : isHovered ? 3 : isSmallGraph ? 2.15 : 2.6);
       const glowGrad = ctx.createRadialGradient(sx, sy, radius * 0.2, sx, sy, glowRadius);
       glowGrad.addColorStop(0, isSelected ? 'rgba(102, 222, 206, 0.58)' : meta.glow);
       glowGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
@@ -246,24 +286,35 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
       ctx.arc(sx, sy, radius, 0, Math.PI * 2);
       ctx.fill();
       if (isNeighbor && !isSelected) {
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 1.4;
         ctx.stroke();
       }
     } else {
-      // hitsUsed 未知：暗色空心圆环，与 hitsUsed === 0 的小暗实心星严格区分
+      // 指标值未知：暗色空心圆环，与合法零值（小暗实心星）明确区分
       ctx.fillStyle = '#0b1420';
       ctx.strokeStyle = isSelected ? '#ffffff' : meta.color;
-      ctx.lineWidth = Math.max(1.2, radius * 0.34);
+      ctx.lineWidth = Math.max(1.4, radius * 0.34);
       ctx.beginPath();
       ctx.arc(sx, sy, radius, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
     }
 
+    // 匿名无日期成员用细虚线外环标识，便于小图中快速识别人物枢纽
+    if (node.isDatelessMember && !isSelected) {
+      ctx.setLineDash([3, 2.5]);
+      ctx.strokeStyle = isNeighbor ? '#66dece' : 'rgba(102, 222, 206, 0.58)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(sx, sy, radius + 3, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
     if (isSelected) {
       ctx.strokeStyle = '#66dece';
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.8;
       ctx.beginPath();
       ctx.arc(sx, sy, radius + 5.5, 0, Math.PI * 2);
       ctx.stroke();
@@ -283,24 +334,26 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     ctx.restore();
   }
 
-  function drawLabels(items) {
+  function drawLabels(items, allowAll = false) {
     if (items.length === 0) return;
     ctx.save();
     ctx.font = '12px system-ui, "Microsoft YaHei", sans-serif';
     ctx.textBaseline = 'middle';
     const placed = [];
+    const cap = allowAll ? items.length : MAX_DETAIL_LABELS;
 
-    for (let i = 0; i < items.length && placed.length < MAX_DETAIL_LABELS; i += 1) {
+    for (let i = 0; i < items.length && placed.length < cap; i += 1) {
       const item = items[i];
-      const text = item.text;
-      const boxW = Math.min(180, text.length * 10 + 14);
+      const rawText = item.text;
+      const displayText = rawText.length > 16 ? `${rawText.slice(0, 15)}…` : rawText;
+      const boxW = Math.min(180, displayText.length * 10.5 + 10);
       const boxH = 18;
       const lx = item.x + item.r + 6;
       const ly = item.y;
       if (lx + boxW < 0 || lx > width || ly + boxH < 0 || ly - boxH > height) continue;
 
       let overlaps = false;
-      if (!item.priority) {
+      if (!item.priority && !allowAll) {
         for (let j = 0; j < placed.length; j += 1) {
           const p = placed[j];
           if (
@@ -317,11 +370,10 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
       if (overlaps) continue;
       placed.push({ x: lx, y: ly, w: boxW, h: boxH });
 
-      const displayText = text.length > 18 ? `${text.slice(0, 17)}…` : text;
-      ctx.fillStyle = item.priority ? 'rgba(9, 15, 23, 0.88)' : 'rgba(9, 15, 23, 0.68)';
-      ctx.fillRect(lx - 3, ly - 9, Math.min(boxW, displayText.length * 11 + 8), 18);
-      ctx.fillStyle = item.priority ? '#f2fbff' : 'rgba(220, 234, 248, 0.86)';
-      ctx.fillText(displayText, lx + 1, ly);
+      ctx.fillStyle = item.priority ? 'rgba(9, 15, 23, 0.92)' : 'rgba(9, 15, 23, 0.72)';
+      ctx.fillRect(lx - 3, ly - 9, boxW, 18);
+      ctx.fillStyle = item.priority ? '#f2fbff' : 'rgba(224, 236, 248, 0.92)';
+      ctx.fillText(displayText, lx + 2, ly);
     }
     ctx.restore();
   }
@@ -359,6 +411,8 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     const { xs, ys } = layout;
     const visibleMask = filtered.visibleMask;
     const totalVisible = filtered.visibleIndices.length;
+    const isSmallGraph = totalVisible <= 120;
+    const isTinyGraph = totalVisible <= 12;
 
     if (totalVisible === 0) {
       ctx.fillStyle = 'rgba(145, 166, 187, 0.85)';
@@ -388,7 +442,7 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     const hoveredIndex = hoveredId != null ? (graph.nodeIndexById.get(hoveredId) ?? -1) : -1;
     const hasFocus = Boolean(focus);
 
-    // 星域淡标（仅缩小或中景可见，用于辅助看懂匿名域分布）
+    // 星域淡标
     if (layout.sectors.length > 0 && transform.scale < 1.9) {
       ctx.save();
       ctx.font = '12px system-ui, "Microsoft YaHei", sans-serif';
@@ -407,7 +461,7 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
         ctx.arc(sc.x, sc.y, Math.max(16, sr), 0, Math.PI * 2);
         ctx.stroke();
         if (sr > 28) {
-          ctx.fillStyle = 'rgba(155, 180, 205, 0.48)';
+          ctx.fillStyle = 'rgba(155, 180, 205, 0.5)';
           ctx.fillText(sec.label, sc.x, sc.y - sr - 10);
         }
       }
@@ -418,7 +472,7 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     let clusterCount = 0;
     const labelItems = [];
 
-    // 1. 绘制背景边（聚簇模式仅画焦点边，分层模式画强度靠前上限 MAX_LAYERED_EDGES 条）
+    // 1. 绘制背景边
     if (mode !== 'cluster') {
       const edgeIndices = filtered.visibleEdgeIndices;
       const limit = mode === 'layered' ? Math.min(edgeIndices.length, MAX_LAYERED_EDGES) : edgeIndices.length;
@@ -428,25 +482,42 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
         const eIdx = edgeIndices[i];
         if (hasFocus && focus.edgeIndexSet.has(eIdx)) continue;
         const edge = graph.edges[eIdx];
-        const alpha = hasFocus ? 0.05 : (0.12 + (edge.strength ?? 0.25) * 0.26);
+        const alpha = hasFocus
+          ? 0.06
+          : isSmallGraph
+            ? (edge.strength === null ? 0.28 : 0.22 + edge.strength * 0.32)
+            : (0.12 + (edge.strength ?? 0.25) * 0.26);
         const color = `rgba(130, 184, 255, ${alpha.toFixed(3)})`;
-        if (drawEdge(edge, xs, ys, { color, highlighted: false })) {
+        if (drawEdge(edge, xs, ys, { color, highlighted: false, isSmallGraph })) {
           drawnEdges += 1;
         }
       }
       ctx.restore();
     }
 
-    // 2. 选中聚焦的直接关联边（100% 完整高亮绘制）
+    // 2. 选中聚焦的一跳关联边（小关系数时标注边类型）
     if (hasFocus) {
+      const drawEdgeText = focus.edgeIndexSet.size <= 14;
       ctx.save();
+      ctx.font = '10.5px system-ui, "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       for (const eIdx of focus.edgeIndexSet) {
         const edge = graph.edges[eIdx];
         const color = edge.strength === null
-          ? 'rgba(102, 222, 206, 0.56)'
-          : `rgba(102, 222, 206, ${(0.42 + edge.strength * 0.52).toFixed(3)})`;
-        if (drawEdge(edge, xs, ys, { color, highlighted: true })) {
+          ? 'rgba(102, 222, 206, 0.78)'
+          : `rgba(102, 222, 206, ${(0.48 + edge.strength * 0.48).toFixed(3)})`;
+        const mid = drawEdge(edge, xs, ys, { color, highlighted: true, isSmallGraph: true });
+        if (mid) {
           drawnEdges += 1;
+          if (drawEdgeText && edge.kind) {
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(9, 15, 23, 0.85)';
+            const w = edge.kind.length * 10.5 + 8;
+            ctx.fillRect(mid.mx - w * 0.5, mid.my - 8, w, 16);
+            ctx.fillStyle = '#9ff5ea';
+            ctx.fillText(edge.kind, mid.mx, mid.my);
+          }
         }
       }
       ctx.restore();
@@ -492,54 +563,68 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
         ctx.restore();
       }
 
-      // 聚合视图保留顶部高亮度地标星与聚焦节点/邻居
-      const landmarks = pickTopLandmarks(graph, inViewport, MAX_LANDMARKS_IN_CLUSTER);
+      const landmarks = pickTopLandmarks(graph, inViewport, MAX_LANDMARKS_IN_CLUSTER, scene);
       for (let i = 0; i < landmarks.length; i += 1) {
         const idx = landmarks[i];
         if (idx === selectedIndex || (hasFocus && focus.neighborIndexSet.has(idx))) continue;
         const node = graph.nodes[idx];
+        const b = getMetricBrightness(node, idx, scene);
         const sx = xs[idx] * transform.scale + transform.tx;
         const sy = ys[idx] * transform.scale + transform.ty;
-        const r = 2 + node.brightness.value * 3.8;
-        drawNode(node, sx, sy, r, hasFocus ? 0.25 : 0.92, false, false, idx === hoveredIndex);
+        const r = 2 + b.value * 3.8;
+        drawNode(node, b, sx, sy, r, hasFocus ? 0.25 : 0.92, false, false, idx === hoveredIndex, false);
       }
     } else {
       for (let i = 0; i < inViewport.length; i += 1) {
         const idx = inViewport[i];
         if (idx === selectedIndex || (hasFocus && focus.neighborIndexSet.has(idx))) continue;
         const node = graph.nodes[idx];
+        const b = getMetricBrightness(node, idx, scene);
         const sx = xs[idx] * transform.scale + transform.tx;
         const sy = ys[idx] * transform.scale + transform.ty;
-        const radius = node.brightness.known
-          ? (1.7 + node.brightness.value * 4.6) * Math.min(1.45, Math.max(0.78, Math.sqrt(transform.scale)))
-          : 3.1 * Math.min(1.3, Math.max(0.8, Math.sqrt(transform.scale)));
+        const zoomFactor = Math.min(1.45, Math.max(0.82, Math.sqrt(transform.scale)));
+        const radius = isSmallGraph
+          ? (node.isDatelessMember ? 6.4 : 4.2 + b.value * 4.4) * Math.min(1.3, Math.max(0.88, zoomFactor))
+          : b.known
+            ? (1.7 + b.value * 4.6) * zoomFactor
+            : 3.1 * Math.min(1.3, Math.max(0.8, Math.sqrt(transform.scale)));
         const alpha = hasFocus
-          ? 0.14
-          : node.brightness.known
-            ? (0.28 + node.brightness.value * 0.72)
-            : 0.56;
-        drawNode(node, sx, sy, radius, alpha, false, false, idx === hoveredIndex);
+          ? (isSmallGraph ? 0.22 : 0.14)
+          : isSmallGraph
+            ? (b.known ? (0.78 + b.value * 0.22) : 0.72)
+            : b.known
+              ? (0.28 + b.value * 0.72)
+              : 0.56;
+        drawNode(node, b, sx, sy, radius, alpha, false, false, idx === hoveredIndex, isSmallGraph);
 
-        if (!hasFocus && mode === 'detail' && transform.scale >= 0.92 && node.brightness.value >= 0.56) {
+        const shouldLabel = !hasFocus && mode === 'detail' && (
+          isTinyGraph
+          || (totalVisible <= 90 && transform.scale >= 0.45)
+          || (transform.scale >= 0.92 && b.value >= 0.56)
+        );
+        if (shouldLabel) {
           labelItems.push({
             x: sx,
             y: sy,
             r: radius,
             text: node.label ?? node.id,
-            priority: idx === hoveredIndex,
+            priority: idx === hoveredIndex || node.isDatelessMember,
           });
         }
       }
     }
 
-    // 4. 始终在最顶层绘制聚焦邻居与选中节点
+    // 4. 始终在最顶层绘制聚焦一跳邻居与选中节点
     if (hasFocus) {
       for (const nIdx of focus.neighborIndexSet) {
         const node = graph.nodes[nIdx];
+        const b = getMetricBrightness(node, nIdx, scene);
         const sx = xs[nIdx] * transform.scale + transform.tx;
         const sy = ys[nIdx] * transform.scale + transform.ty;
-        const radius = Math.max(3.6, (2.2 + node.brightness.value * 4.6) * Math.min(1.4, Math.max(0.85, Math.sqrt(transform.scale))));
-        drawNode(node, sx, sy, radius, 0.98, false, true, nIdx === hoveredIndex);
+        const radius = isSmallGraph
+          ? (node.isDatelessMember ? 7.2 : 5.2 + b.value * 3.8)
+          : Math.max(3.6, (2.2 + b.value * 4.6) * Math.min(1.4, Math.max(0.85, Math.sqrt(transform.scale))));
+        drawNode(node, b, sx, sy, radius, 0.98, false, true, nIdx === hoveredIndex, isSmallGraph);
         labelItems.push({
           x: sx,
           y: sy,
@@ -550,10 +635,11 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
       }
 
       const sel = focus.node;
+      const selB = getMetricBrightness(sel, sel.index, scene);
       const sx = xs[sel.index] * transform.scale + transform.tx;
       const sy = ys[sel.index] * transform.scale + transform.ty;
-      const radius = Math.max(5.5, 3.6 + sel.brightness.value * 5.2);
-      drawNode(sel, sx, sy, radius, 1, true, false, false);
+      const radius = Math.max(6.2, (isSmallGraph ? 6.5 : 3.6) + selB.value * (isSmallGraph ? 3.5 : 5.2));
+      drawNode(sel, selB, sx, sy, radius, 1, true, false, false, isSmallGraph);
       labelItems.unshift({
         x: sx,
         y: sy,
@@ -574,7 +660,7 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
       });
     }
 
-    drawLabels(labelItems);
+    drawLabels(labelItems, isTinyGraph && !hasFocus);
     ctx.restore();
 
     if (typeof onStats === 'function') {
@@ -606,6 +692,7 @@ export function createGalaxyCanvasRenderer(canvas, { onStats } = {}) {
     setSize,
     setScene,
     fitBounds,
+    fitIndices,
     panBy,
     zoomAt,
     focusWorldPoint,

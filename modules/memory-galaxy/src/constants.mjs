@@ -110,12 +110,33 @@ export function parseDateKeyStart(key) {
   return parseDateKeyParts(key);
 }
 
+export const DISPLAY_METRICS = Object.freeze(['hitsUsed', 'degree']);
+
 /**
- * 将 YYYY-MM-DD 转为 UTC+8 当日 23:59:59.999 的 Unix 毫秒。
+ * 将 YYYY-MM-DD 转为 UTC+8 当日 23:59:59.999 的 Unix 毫秒（闭区间兼容）。
  */
 export function parseDateKeyEnd(key) {
   const start = parseDateKeyParts(key);
   return start == null ? null : start + DAY_MS - 1;
+}
+
+/**
+ * 将 YYYY-MM-DD 转为 UTC+8 次日 00:00:00.000 的 Unix 毫秒（左闭右开上界）。
+ */
+export function parseDateKeyEndExclusive(key) {
+  const start = parseDateKeyParts(key);
+  return start == null ? null : start + DAY_MS;
+}
+
+/**
+ * 按北京时间（UTC+8）格式化左闭右开区间 [startMs, endExclusiveMs)。
+ */
+export function formatDateRangeHalfOpen(startMs, endExclusiveMs) {
+  if (!isValidTimestamp(startMs) || !isValidTimestamp(endExclusiveMs)) return UNKNOWN_TEXT;
+  const s = toDateKey(startMs);
+  const e = toDateKey(endExclusiveMs);
+  if (!s || !e) return UNKNOWN_TEXT;
+  return `[${s}, ${e})`;
 }
 
 /**
@@ -133,6 +154,21 @@ export function computeBrightness(hitsUsed, maxHitsUsed) {
     : 0;
   const norm = denom > 0 ? Math.min(1, Math.max(0, logScore / denom)) : 0;
   const value = 0.22 + 0.78 * norm;
+  return { value, norm, logScore, known: true };
+}
+
+/**
+ * 连接数量对数映射亮度（仅表示有效关联边数，不代表亲密度）。
+ * 0 连接仍清晰可见（value: 0.28）。
+ */
+export function computeDegreeBrightness(degree, maxDegree) {
+  const d = isNonNegativeFinite(degree) ? degree : 0;
+  const logScore = Math.log1p(d);
+  const denom = isNonNegativeFinite(maxDegree) && maxDegree > 0
+    ? Math.log1p(maxDegree)
+    : 0;
+  const norm = denom > 0 ? Math.min(1, Math.max(0, logScore / denom)) : 0;
+  const value = 0.28 + 0.72 * norm;
   return { value, norm, logScore, known: true };
 }
 
