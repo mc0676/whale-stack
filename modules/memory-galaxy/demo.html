@@ -67,6 +67,8 @@
     <span>使用纯抽象合成编号与统计，不访问生产服务器、真实记忆或外部网络。</span>
     <div class="demo-controls">
       <select id="preset" aria-label="演示数据集">
+        <option value="groupZero" selected>生产形态小图（36 记录 + 10 匿名成员，hitsUsed 全零）</option>
+        <option value="three">极小三节点（1 匿名成员 + 2 全零记录）</option>
         <option value="medium">中等星图（120 节点 / 260 边）</option>
         <option value="large">大图压测（5000 节点 / 10000 边）</option>
         <option value="edge">异常与脚本注入边界样本</option>
@@ -83,7 +85,12 @@
 
   <script type="module">
     import { mount } from './index.mjs';
-    import { generateAbstractDataset, generateEdgeCaseDataset } from './src/synthetic.mjs';
+    import {
+      generateAbstractDataset,
+      generateEdgeCaseDataset,
+      generateGroupZeroHitsDataset,
+      generateThreeNodeDataset,
+    } from './src/synthetic.mjs';
 
     const app = document.getElementById('app');
     const presetSel = document.getElementById('preset');
@@ -94,6 +101,8 @@
     let instance = null;
 
     function buildPreset(key) {
+      if (key === 'groupZero') return generateGroupZeroHitsDataset();
+      if (key === 'three') return generateThreeNodeDataset();
       if (key === 'large') return generateAbstractDataset({ nodeCount: 5000, edgeCount: 10000 });
       if (key === 'edge') return generateEdgeCaseDataset();
       if (key === 'empty') return { version: 1, asOf: null, nodes: [], edges: [] };

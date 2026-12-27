@@ -565,6 +565,136 @@ export const SCOPED_CSS = `
 .wmg-root .wmg-hidden {
   display: none !important;
 }
+.wmg-root .wmg-metric-toggle {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  background: #14202f;
+  border: 1px solid var(--wmg-line-strong);
+  border-radius: 7px;
+}
+.wmg-root .wmg-metric-toggle button {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border: 0;
+  background: transparent;
+  color: var(--wmg-sub);
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.wmg-root .wmg-metric-toggle button[aria-pressed="true"] {
+  background: var(--wmg-accent-bg);
+  color: var(--wmg-accent);
+  font-weight: 600;
+}
+.wmg-root .wmg-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wmg-root .wmg-toggle-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  background: #14202f;
+  border: 1px solid var(--wmg-line-strong);
+  color: var(--wmg-sub);
+  white-space: nowrap;
+}
+.wmg-root .wmg-toggle-btn[aria-pressed="true"] {
+  background: var(--wmg-accent-bg);
+  border-color: var(--wmg-accent);
+  color: var(--wmg-accent);
+  font-weight: 600;
+}
+.wmg-root .wmg-info-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #b7cde2;
+  background: rgba(130, 184, 255, 0.1);
+  border: 1px solid rgba(130, 184, 255, 0.28);
+  border-radius: 6px;
+  padding: 5px 8px;
+  margin: 6px 0;
+}
+.wmg-root .wmg-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+.wmg-root .wmg-detail-actions button {
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.wmg-root .wmg-hop-summary {
+  font-size: 11.5px;
+  color: var(--wmg-sub);
+  background: #0d1622;
+  border: 1px solid var(--wmg-line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin: 6px 0;
+  line-height: 1.5;
+}
+.wmg-root .wmg-stage-box {
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #101b29;
+  border: 1px solid var(--wmg-line);
+  font-size: 11.5px;
+  color: #cbd9e8;
+}
+.wmg-root .wmg-stage-box summary {
+  cursor: pointer;
+  color: #9ec0e6;
+  font-weight: 600;
+}
+.wmg-root .wmg-stage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.wmg-root .wmg-stage-card {
+  background: #0b141f;
+  border: 1px solid var(--wmg-line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.wmg-root .wmg-stage-delta {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: var(--wmg-accent);
+}
+.wmg-root .wmg-stage-unavailable {
+  font-size: 11px;
+  color: var(--wmg-sub);
+}
+.wmg-root .wmg-mobile-selbar {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: #132531;
+  border-top: 1px solid rgba(102, 222, 206, 0.35);
+  color: var(--wmg-text);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.wmg-root .wmg-mobile-selbar-title {
+  flex: 1;
+  min-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--wmg-accent);
+}
 .wmg-root[data-layout="tablet"] .wmg-body {
   grid-template-columns: 248px minmax(0, 1fr);
 }
@@ -573,6 +703,14 @@ export const SCOPED_CSS = `
   border-left: 0;
   border-top: 1px solid var(--wmg-line);
   max-height: 220px;
+}
+.wmg-root[data-layout="mobile"] .wmg-header {
+  padding: 6px 8px;
+  gap: 6px;
+}
+.wmg-root[data-layout="mobile"] .wmg-header-actions {
+  margin-left: 0;
+  width: 100%;
 }
 .wmg-root[data-layout="mobile"] .wmg-mobile-tabs {
   display: flex;
@@ -585,6 +723,24 @@ export const SCOPED_CSS = `
 .wmg-root[data-layout="mobile"] .wmg-detail {
   height: 100%;
   border: 0;
+  max-width: 100%;
+}
+.wmg-root[data-layout="mobile"] button,
+.wmg-root[data-layout="mobile"] select,
+.wmg-root[data-layout="mobile"] input {
+  min-height: 34px;
+}
+.wmg-root[data-layout="mobile"] .wmg-stage-grid {
+  grid-template-columns: 1fr;
+}
+.wmg-root[data-layout="mobile"] .wmg-mobile-selbar:not(.wmg-hidden) {
+  display: flex;
+}
+.wmg-root[data-layout="mobile"] .wmg-timeline {
+  padding: 6px 8px 8px;
+}
+.wmg-root[data-layout="mobile"] .wmg-canvas-wrap {
+  min-height: 220px;
 }
 .wmg-root[data-layout="mobile"][data-mobile-pane="map"] .wmg-sidebar,
 .wmg-root[data-layout="mobile"][data-mobile-pane="map"] .wmg-detail {

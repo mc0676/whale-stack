@@ -1,137 +1,122 @@
 # 只读记忆星图（`modules/memory-galaxy/`）交接文档
 
-本模块位于独立开发分支 `feature/memory-galaxy`（基线 `6467993`），严格遵守 `collab/README.md` 与 `collab/memory.md`：原生 ESM、零外部依赖、零网络请求/CDN/遥测、零持久化、纯只读、样式作用域限定在 `.wmg-root` 内、全部外部文本通过 `textContent` 渲染。
+当前分支：`feature/r2-galaxy-timeline`（基线 `a477a92`）。本模块严格遵循 `collab/round2/README.md` 与 `collab/round2/galaxy.md`：原生 ESM、零外部依赖、零网络请求/CDN/遥测、零持久化、不修改全局对象、纯只读、样式作用域限定在 `.wmg-root` 内、全部外部文本通过 `textContent` 渲染。
+
+## 第二轮核心改动摘要
+
+1. **生产形态小图可读性（3–89 条记录 / `hitsUsed` 全零）**
+   - `src/layout.mjs`：极小图（`n <= 6`，含 3 节点）采用均衡星座环分布，间距充足；单域小图（`7 <= n <= 120`）将匿名无日期成员排布在内环，普通记录按关联枢纽与类型分布于外环，执行 24 轮轻量松弛。
+   - `src/canvas-renderer.mjs`：小图提升星点半径（`4.2px–9.2px`）与基线透明度（`>= 0.78`），全零图清晰可见；未知值继续保持空心暗环；匿名无日期成员叠加细虚线外环；小图默认缩放下直接启用防重叠标签，选中一跳边数量 `<= 14` 时显示边类型标签。
+2. **双指标切换（严禁将连接数量称为亲密度）**
+   - 顶栏支持 `按真实使用次数`（`hitsUsed`）与 `按连接数量`（`degree`，仅表示当前可见有效关联边数，不代表亲密度）切换。
+   - 当快照中已知 `hitsUsed` 全为 `0` 时，显示提示横幅引导切换按连接数量查看结构，且全部记录保持可见。
+3. **人物查找与一跳关系探索**
+   - 左栏新增 `仅看人物` 开关、排序下拉（默认 / 连接数量 / 真实使用次数 / 入库时间）、`快速定位人物` 下拉（仅列当前快照已有标签与编号，不复制无依据个人信息）。
+   - 详情区新增一跳关系摘要、`聚焦一跳关系` 按钮（调用 `renderer.fitIndices` 舒适框选）、`返回上一节点` 内存历史按钮（筛选、`update`、`destroy` 时清空）。
+4. **入库时间轴回放、匿名成员动态显隐与阶段对比**
+   - 时间统一为 Unix 毫秒、区间左闭右开 `[start, end)`、展示北京时间（UTC+8）。
+   - 常驻提示：`按现有记录回看（按当前版本入库时间）；不含历史版本，不模拟已删除记忆、历史关系强度或历史使用热度。节点亮度与使用次数来自当前统计。`
+   - 启用时间轴或日期筛选时，匿名无日期成员仅按“已出现的有日期邻居”动态决定是否展示；实时计算新增记录、首次现身成员、新增有效边。
+   - 仅当当前可见有日期记录 `>= 6` 条、跨 `>= 2` 个北京自然日且拆分后两端均非空时开放“阶段对比（前期 vs 近期）”；否则明确说明不可用原因，绝不编造对比值。
+   - 跨快照 `update()` 时，匿名无日期成员编号绝不合并或保留选中态（`reconcileSelectionAfterUpdate`）。
+5. **390px 移动端与触控增强**
+   - 触控指针（`pointerType === 'touch'`）命中半径提升至 `22 / scale`；新增移动端画布底部选中快捷浮条（`查看详情` / `聚焦一跳` / `清除`）；标签页支持左右方向键切换。
+   - 保持 `qa/dashboard-smoke.cjs` 所需全部选择器与精确文本不变（`.wmg-root`、`星图` / `节点列表` / `节点详情`、`input[aria-label="搜索记忆节点"]`、`重置`、`button[aria-label="放大星图"]`、`canvas`）。
 
 ## 目录结构
 
 | 文件 | 职责 |
 |---|---|
-| `index.mjs` | 对外入口，导出 `mount(container, snapshot)` 与常用只读常量/纯函数 |
-| `src/constants.mjs` | 版本、类型配色、UTC+8 时间格式化与日边界解析、`log1p` 亮度与边宽映射 |
-| `src/data.mjs` | `normalizeSnapshot`：快照校验、重复 ID 去重、断边/自环过滤、诊断统计、邻接索引 |
-| `src/layout.mjs` | 确定性 FNV-1a 星域布局 + `Float32Array` 网格密度斥力/弹簧松弛（$O(N + E)$） |
-| `src/spatial.mjs` | 均匀网格空间索引、视口裁剪、局部命中测试、屏幕网格聚簇聚合 |
-| `src/state.mjs` | 搜索/类型/来源域/UTC+8 日期/时间轴筛选、直接邻居聚焦、键盘导航边界 |
-| `src/canvas-renderer.mjs` | Canvas 2D 按需绘制（`requestAnimationFrame` 合并）、聚合/分层/明细视图切换 |
-| `src/styles.mjs` | 限定于 `.wmg-root` 的深色主题与桌面/平板/移动端响应式样式 |
-| `src/ui.mjs` | 完整 UI 组装、虚拟滚动列表、Pointer 拖拽/滚轮/捏合、时间轴、只读详情与清理 |
-| `src/synthetic.mjs` | 抽象编号合成数据与异常/脚本注入边界样本（仅用于测试、基准与手动预览） |
-| `bench/layout-bench.mjs` | 5,000 节点 / 10,000 边真实离线布局基准（不报告伪造 FPS） |
-| `test/*.test.mjs` | Node 24 内置 `node:test` 离线测试套件（含轻量无依赖 DOM/Canvas 模拟器） |
-| `demo.html` / `preview.mjs` | 手动预览页与仅监听 `127.0.0.1` 的本地静态预览服务（显式标注演示数据） |
+| `index.mjs` | 对外入口，导出 `mount(container, snapshot, options)` 及纯函数 |
+| `src/constants.mjs` | 版本、配色、北京时间左闭右开辅助、真实使用/连接度 `log1p` 亮度映射 |
+| `src/data.mjs` | `normalizeSnapshot`：校验、去重、断边/自环过滤、匿名成员识别与全零统计 |
+| `src/layout.mjs` | 确定性星域布局 + 极小图/单域小图/大图三档策略 |
+| `src/spatial.mjs` | 均匀网格空间索引、视口裁剪、局部命中检测、聚簇聚合 |
+| `src/state.mjs` | 筛选、匿名成员动态显隐、左闭右开时间轴分桶、阶段对比、跨快照隔离 |
+| `src/canvas-renderer.mjs` | Canvas 2D 按需绘制、双指标渲染、一跳框选 `fitIndices` |
+| `src/styles.mjs` | 限定于 `.wmg-root` 的深色主题与 `1440px` / `390px` 响应式样式 |
+| `src/ui.mjs` | 主 UI 组装、人物查找、指标切换、时间轴、阶段对比、移动端快捷浮条、清理 |
+| `src/synthetic.mjs` | 抽象合成数据（新增 `generateGroupZeroHitsDataset` 与 `generateThreeNodeDataset`） |
+| `demo.html` / `preview.mjs` | 手动预览页与仅监听 `127.0.0.1` 的预览服务（显式标注演示数据） |
+| `bench/layout-bench.mjs` | 5,000 节点 / 10,000 边离线计算基准 |
+| `bench/browser-smoke.mjs` | 零依赖真实无头 Edge/Chrome 冒烟（Node 24 内置 CDP） |
+| `test/*.test.mjs` | 首轮 4 个测试文件（15 项）+ 二轮 `round2-timeline-readability.test.mjs`（6 项） |
 
-## 启动命令
+## 启动与验证命令
 
 ```powershell
-# 运行全部离线单元测试（Node 24）
+# 运行全部离线单元测试（首轮 15 项 + 二轮 6 项）
 node --test modules/memory-galaxy/test/*.test.mjs
 
-# 运行 5000 节点 / 10000 边布局性能基准
+# 复跑 5000 节点 / 10000 边离线布局基准
 node modules/memory-galaxy/bench/layout-bench.mjs
 
-# 启动仅绑定本机回环地址的手动预览页（显式标注演示数据）
+# 运行真实无头 Edge/Chrome 冒烟（自动探测本机浏览器，仅回环服务）
+node modules/memory-galaxy/bench/browser-smoke.mjs
+
+# 启动仅绑定本机回环地址的手动预览页
 node modules/memory-galaxy/preview.mjs
 # 浏览器打开 http://127.0.0.1:4177/demo.html
 ```
 
-## 输入快照契约与字段单位
+## 接入方式与主线代码片段
 
-入口：`mount(container, snapshot)` -> 返回 `{ update(nextSnapshot), destroy() }`。组件不发起任何请求，不读取 `localStorage`/`indexedDB`/`cookie`，缺项显示 `未知`，绝不回退演示数据。
-
-```json
-{
-  "version": 1,
-  "asOf": 1798365600000,
-  "nodes": [
-    {
-      "id": "M-0001",
-      "kind": "knowledge",
-      "label": "抽象节点 #0001",
-      "scope": "scope-01",
-      "createdAt": 1798000000000,
-      "lastUsedAt": 1798300000000,
-      "hitsRetrieved": 24,
-      "hitsInjected": 10,
-      "hitsUsed": 4,
-      "summary": "纯文本摘要",
-      "sourceLabel": "source-01"
-    }
-  ],
-  "edges": [
-    { "from": "M-0001", "to": "M-0002", "kind": "related", "strength": 0.72 }
-  ]
-}
-```
-
-| 字段 | 类型与单位 | 缺失/非法处理 |
-|---|---|---|
-| `version` | 数字 `1` | 缺失或非 `1` 时显示红色诊断横幅，不崩溃 |
-| `asOf` | Unix 毫秒（非负有限数），按 UTC+8 显示 | 显示 `未知` |
-| `node.id` | 非空字符串 | 跳过并计入 `diagnostics.invalidNodeIds`；重复 ID 保留首条并计入 `duplicateNodeIds` |
-| `node.kind` | `person` / `event` / `place` / `preference` / `knowledge` | 归为 `unknown`（显示 `未知`） |
-| `node.scope` | 已授权的匿名域标签字符串 | 归为 `__unknown__`（显示 `未知`） |
-| `node.createdAt` / `lastUsedAt` | Unix 毫秒（`0` 为合法时间戳） | 显示 `未知` |
-| `node.hitsRetrieved` / `hitsInjected` / `hitsUsed` | 非负有限数（`0` 为合法零值） | 显示 `未知`；`hitsUsed === null` 渲染为空心暗环，`0` 渲染为小暗实心星 |
-| `node.label` / `summary` / `sourceLabel` | 字符串 | 空串或非字符串显示 `未知`；非空原文仅通过 `textContent` 输出 |
-| `edge.from` / `to` | 已存在的节点 `id` | 任一端点缺失或自环均过滤并计入诊断，绝不推断新边 |
-| `edge.strength` | `0` 至 `1` 数值 | 越界截断至 `[0, 1]` 并计入诊断；缺失/非有限存 `null` 并以细虚线绘制 |
-| `edge.kind` | 字符串 | 显示 `未知` |
-
-## 交互与语义约定
-
-- **亮度与时间轴**：节点亮度按 `log1p(hitsUsed) / log1p(maxHitsUsed)` 映射到 `[0.22, 1.0]`。时间轴按 `createdAt` 展示新增分桶，并常驻标注：`时间轴按创建时间展示新增；缺少历史快照，节点亮度与使用次数均来自当前统计。`
-- **筛选后详情清空**：搜索、类型、来源域、创建日期范围、时间轴滑块、重置筛选或“含时间未知节点”开关变更时，均清空当前选中状态与详情面板。
-- **键盘导航**：列表容器支持 `ArrowDown`、`ArrowUp`、`Home`、`End`、`PageDown`、`PageUp`、`Enter`、`Space`、`Escape`；画布支持方向键平移、`+`/`-` 缩放、`0` 适配视图、`Escape` 取消聚焦。
-- **重复挂载与销毁**：同一容器再次调用 `mount()` 会先自动销毁前一个实例；`destroy()` 幂等清理全部事件监听器、`ResizeObserver`、时间轴定时器、`requestAnimationFrame` 与 DOM 节点。
-
-## 实测测试与 5,000 / 10,000 基准结果
-
-### 1. 离线单元测试
-
-命令：`node --test modules/memory-galaxy/test/*.test.mjs`
-
-- 结果：**15 / 15 通过，0 失败，耗时 316.44 ms**。
-- 覆盖范围：版本校验、断边/自环/重复 ID 过滤与诊断、合法零值与未知值区分、非法 ID 跳过、亮度与边宽单调性、搜索/类型/来源域/UTC+8 日期范围筛选、时间轴分桶与截断、直接邻居聚焦与筛选后详情清空、列表键盘索引边界、布局确定性、5000 节点 / 10000 边有效性/命中测试/聚簇数量守恒、CSS 作用域校验、空数据无演示兜底、脚本/样式文本安全渲染、只读无网络请求、桌面/移动布局切换、重复挂载与彻底销毁清理。
-
-### 2. 5,000 节点 / 10,000 边离线布局基准
-
-命令：`node modules/memory-galaxy/bench/layout-bench.mjs`（1 次预热 + 5 次实测）
-
-- 环境：`Node v24.16.0 | win32 10.0.19045 (x64) | AMD Ryzen 5 5500 (12 cores) | RAM 63.8 GB`
-- 规模：5,000 节点、10,000 有效边、8 星域、6 轮松弛、网格 `46x46`（`cellSize=83.2`）、缩放聚簇数 `150`
-- 合成数据生成：`14.76 ms`
-- 归一化 (`normalize`)：中位 `13.74 ms`（min `7.79 ms`, max `14.58 ms`）
-- 布局计算 (`layout`)：中位 `6.34 ms`（min `5.51 ms`, max `39.89 ms`）
-- 空间索引 (`spatial`)：中位 `0.28 ms`（min `0.20 ms`, max `0.93 ms`）
-- 全量筛选 (`filter`)：中位 `1.20 ms`（min `0.63 ms`, max `1.96 ms`）
-- 聚簇聚合 (`cluster`)：中位 `2.26 ms`（min `1.95 ms`, max `3.53 ms`）
-- 内存占用：RSS `120.2 MB` | Heap `51.2 MB`
-- 说明：以上均为 Node 离线纯计算耗时，**不包含浏览器真实 Canvas/GPU 绘制，未测量且不报告任何帧率（FPS）**。
-
-## 未覆盖项与已知限制
-
-- 未在真实桌面/移动浏览器中执行端到端视觉截图与手工鼠标/触屏捏合验收（仅通过离线 DOM/Canvas 模拟器验证逻辑与生命周期）。
-- 缺乏真实服务器脱敏快照样本，未验证主线后端字段映射（例如 `memory/tools/starmap-export.py` 输出格式仍为旧版 `{nodes:[{x,y,z,bright,w}], links:[...]}`，与本次 `version: 1` 契约不同）。
-- 若未来需要历史亮度回放，须由主线提供按时间点的历史使用统计快照；当前组件已明确标注亮度来自当前统计。
-- 详情区直接邻居按钮为防超长 DOM 堆积，单次最多展开 120 条关联并折叠提示其余数量。
-
-## 主线接入示例与待接入事项
+本模块与主线 `bridge/src/operator-client.mjs` 及 `bridge/src/operator-panels.mjs` 的既有契约完全兼容（`version: 1`、无需新增后端路由）：
 
 ```js
-import { mount } from './modules/memory-galaxy/index.mjs';
+// 既有主线引用方式保持兼容：
+import { mount } from '../../modules/memory-galaxy/src/ui.mjs';
+// 或使用统一入口：
+// import { mount } from '../../modules/memory-galaxy/index.mjs';
 
-const container = document.getElementById('memoryGalaxyRoot');
-// 由主线后端鉴权后拉取，仅传入当前主体已授权的匿名域数据
-const galaxy = mount(container, authorizedSnapshotV1);
+const instance = mount(container, snapshotV1);
+// 可选注入时钟：mount(container, snapshotV1, { now: () => fixedMs });
 
-// 刷新快照时调用
-galaxy.update(nextAuthorizedSnapshotV1);
+// 更新快照（匿名成员编号会自动隔离，不会沿用旧快照选中态）
+instance.update(nextSnapshotV1);
 
-// 切换页签或关闭对话框时销毁
-galaxy.destroy();
+// 卸载清理全部事件监听、定时器、rAF 与 ResizeObserver
+instance.destroy();
 ```
 
-需要主线维护者后续完成：
-1. 在后端新增鉴权后的 `version: 1` 只读快照导出接口（匿名 `scope` 标签、补充 `hitsRetrieved` / `hitsInjected` / `hitsUsed` / `sourceLabel` / `createdAt` / `lastUsedAt` 及边 `kind` / `strength`），并与隐私边界对齐（禁止下发未授权域或原始聊天敏感标识）。
-2. 在 `bridge/src/studio.html` 中新增挂载容器与页签入口，接入 `mount` / `update` / `destroy`，并在静态资源路由下放行 `modules/memory-galaxy/` 的原生 ESM 文件。
-3. 在浏览器中实测 `demo.html` 与真实脱敏样本的视觉密度、触控捏合及大图绘制体验。
+**主线集成提醒**：
+- 本轮未修改 `bridge/`。如果主线部署使用预打包产物 `bridge/src/operator-panels.bundle.js`，合并后需由主线重新构建该 bundle。
+- 保持 `operator-panels.mjs` 传入的 `total` 与 `count` 字段即可在顶栏自动显示 `（快照 count/total）`。
+
+## 实测验证结果
+
+### 1. 离线单元测试（Node 24）
+- 命令：`node --test modules/memory-galaxy/test/*.test.mjs`
+- 结果：**21 / 21 通过，0 失败，耗时 456.80 ms**（含首轮全部 15 项测试 + 第二轮 6 项新增测试）。
+
+### 2. 5,000 节点 / 10,000 边离线布局基准
+- 命令：`node modules/memory-galaxy/bench/layout-bench.mjs`（1 次预热 + 5 次实测）
+- 环境：`Node v24.16.0 | win32 10.0.19045 (x64) | AMD Ryzen 5 5500 (12 cores) | RAM 63.8 GB`
+- 规模：5,000 节点、10,000 有效边、8 星域、6 轮松弛、网格 `46x46`（`cellSize=82.3`）、缩放聚簇数 `157`
+- 归一化 (`normalize`)：中位 `13.60 ms`（min `12.09 ms`, max `29.32 ms`）
+- 布局计算 (`layout`)：中位 `7.46 ms`（min `5.99 ms`, max `30.15 ms`）
+- 空间索引 (`spatial`)：中位 `0.32 ms`（min `0.24 ms`, max `1.20 ms`）
+- 全量筛选 (`filter`)：中位 `1.85 ms`（min `0.84 ms`, max `2.53 ms`）
+- 聚簇聚合 (`cluster`)：中位 `2.22 ms`（min `2.11 ms`, max `4.76 ms`）
+- 内存占用：RSS `146.6 MB` | Heap `52.2 MB`
+
+### 3. 真实无头浏览器冒烟（Edge）
+- 命令：`node modules/memory-galaxy/bench/browser-smoke.mjs`
+- 结果：
+  - `1440x860`：`layout=desktop, overflow=0, canvas=814x491`（非空绘制像素校验通过）
+  - `390x860`：`layout=mobile, overflow=0, canvas=364x231`（非空绘制像素校验通过）
+  - 交互验证通过：切换 `按连接数量`（含“非亲密度”图例）、人物快速定位选中 `p1` 并显示匿名成员提示、时间轴播放与暂停、全部预设（`three` / `edge` / `empty` / `large` / `groupZero`）零横向溢出、`destroy()` 后 `.wmg-root` 清零、**0 页面异常 / 0 console.error**。
+
+## 未测边界与已知限制
+
+- **未验证真实物理触屏手势**：仅通过代码层放大触控命中半径（`22 / scale`）与无头桌面/窄屏视口验证，未在真机 iOS/Android 上实测双指捏合与惯性滚动。
+- **未测量且不报告帧率（FPS）**：以上基准与无头冒烟仅反映 Node 计算耗时与浏览器无报错绘制，不代表高刷或低端移动设备实测帧率。
+- **未运行 `qa/dashboard-smoke.cjs`**：当前工作区未安装 `playwright-core`，改为运行零依赖自研 CDP 冒烟 `bench/browser-smoke.mjs`；主线合并前可由维护者复跑 `qa/dashboard-smoke.cjs`。
+- **无真实群记忆样本**：未访问生产服务器与真实数据，仅使用抽象合成预设模拟 `3–89` 条记录、`hitsUsed` 全零、`strength: null` 形态。
+- **无历史版本快照**：时间轴仅基于现有记录入库时间回看，不包含已删除记忆、历史关系强度或历史使用热度变化。
+
+## 回退办法
+
+本轮全部改动集中在 `modules/memory-galaxy/` 且未修改主线其他目录：
+- 整轮回退：在分支中 `git revert <本轮提交号>`，即可回到基线 `a477a92` 的首轮实现。
+- 主线若已重新打包 `bridge/src/operator-panels.bundle.js`，回退源码后同步重新构建该 bundle 即可。

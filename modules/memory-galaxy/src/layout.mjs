@@ -65,9 +65,58 @@ export function computeGalaxyLayout(graph) {
 
   const orderedScopeKeys = Array.from(scopeGroups.keys()).sort((a, b) => a.localeCompare(b));
   const sectorCount = orderedScopeKeys.length;
-  const worldScale = Math.max(260, Math.sqrt(n) * 32);
+  const isSmallGraph = n <= 120;
+  const worldScale = isSmallGraph ? Math.max(240, Math.sqrt(n) * 48) : Math.max(260, Math.sqrt(n) * 32);
   const sectorRingRadius = sectorCount === 1 ? 0 : worldScale * 0.54;
   const sectors = [];
+
+  if (n <= 6) {
+    // 极小图（含 3 节点场景）：均衡星座环分布，节点间距充裕便于一眼阅读
+    const ringRadius = n === 1 ? 0 : Math.max(115, n * 34);
+    const ordered = Array.from({ length: n }, (_, i) => i).sort((a, b) => {
+      const na = graph.nodes[a];
+      const nb = graph.nodes[b];
+      const degDiff = (graph.degree[b] || 0) - (graph.degree[a] || 0);
+      if (degDiff !== 0) return degDiff;
+      return na.id.localeCompare(nb.id);
+    });
+    for (let k = 0; k < n; k += 1) {
+      const idx = ordered[k];
+      const ang = (k / n) * Math.PI * 2 - Math.PI / 2;
+      xs[idx] = Math.cos(ang) * ringRadius;
+      ys[idx] = Math.sin(ang) * ringRadius;
+    }
+    if (sectorCount === 1) {
+      sectors.push({
+        scopeKey: orderedScopeKeys[0],
+        label: orderedScopeKeys[0] === '__unknown__' ? '未知域' : orderedScopeKeys[0],
+        x: 0,
+        y: 0,
+        radius: ringRadius + 48,
+        count: n,
+      });
+    }
+    const pad = 76;
+    const minX = -ringRadius - pad;
+    const maxX = ringRadius + pad;
+    const minY = -ringRadius - pad;
+    const maxY = ringRadius + pad;
+    return {
+      xs,
+      ys,
+      bounds: {
+        minX,
+        maxX,
+        minY,
+        maxY,
+        width: Math.max(1, maxX - minX),
+        height: Math.max(1, maxY - minY),
+      },
+      sectors,
+      iterations: 0,
+      layoutMs: nowMs() - start,
+    };
+  }
 
   for (let s = 0; s < sectorCount; s += 1) {
     const key = orderedScopeKeys[s];
@@ -78,7 +127,9 @@ export function computeGalaxyLayout(graph) {
     const ringFactor = sectorCount === 1 ? 0 : (0.86 + 0.24 * ((s % 2) === 0 ? 1 : -0.35));
     const cx = Math.cos(baseAngle) * sectorRingRadius * ringFactor;
     const cy = Math.sin(baseAngle) * sectorRingRadius * ringFactor;
-    const sectorRadius = Math.max(76, Math.sqrt(indices.length) * 19.5);
+    const sectorRadius = isSmallGraph
+      ? Math.max(150, Math.sqrt(indices.length) * 34)
+      : Math.max(76, Math.sqrt(indices.length) * 19.5);
 
     sectors.push({
       scopeKey: key,
@@ -88,6 +139,77 @@ export function computeGalaxyLayout(graph) {
       radius: sectorRadius,
       count: indices.length,
     });
+
+    // 单域小图（贴合生产每群 3–89 条观察）：匿名成员/枢纽内环 + 其余记录按关联枢纽与类型外环分布
+    if (isSmallGraph && sectorCount === 1) {
+      const hubs = [];
+      const records = [];
+      for (let j = 0; j < indices.length; j += 1) {
+        const idx = indices[j];
+        const node = graph.nodes[idx];
+        if (node.isDatelessMember) hubs.push(idx);
+        else records.push(idx);
+      }
+
+      if (hubs.length > 0 && records.length > 0) {
+        hubs.sort((a, b) => {
+          const d = (graph.degree[b] || 0) - (graph.degree[a] || 0);
+          if (d !== 0) return d;
+          return graph.nodes[a].id.localeCompare(graph.nodes[b].id);
+        });
+        const innerRadius = Math.max(66, Math.min(sectorRadius * 0.44, hubs.length * 21));
+        const hubAngles = new Map();
+        for (let h = 0; h < hubs.length; h += 1) {
+          const idx = hubs[h];
+          const ang = hubs.length === 1 ? 0 : (h / hubs.length) * Math.PI * 2 - Math.PI / 2;
+          const r = hubs.length === 1 ? 0 : innerRadius;
+          const px = cx + Math.cos(ang) * r;
+          const py = cy + Math.sin(ang) * r;
+          xs[idx] = px;
+          ys[idx] = py;
+          anchorX[idx] = px;
+          anchorY[idx] = py;
+          hubAngles.set(idx, ang);
+        }
+
+        const hubSet = new Set(hubs);
+        records.sort((a, b) => {
+          const ea = (graph.incidentEdgesByIndex[a] || []).find(ei => {
+            const edge = graph.edges[ei];
+            return hubSet.has(edge.fromIndex) || hubSet.has(edge.toIndex);
+          });
+          const eb = (graph.incidentEdgesByIndex[b] || []).find(ei => {
+            const edge = graph.edges[ei];
+            return hubSet.has(edge.fromIndex) || hubSet.has(edge.toIndex);
+          });
+          const getHubKey = ei => {
+            if (ei === undefined) return 'zzz';
+            const edge = graph.edges[ei];
+            const hIdx = hubSet.has(edge.fromIndex) ? edge.fromIndex : edge.toIndex;
+            return graph.nodes[hIdx].id;
+          };
+          const ka = getHubKey(ea);
+          const kb = getHubKey(eb);
+          if (ka !== kb) return ka.localeCompare(kb);
+          return graph.nodes[a].id.localeCompare(graph.nodes[b].id);
+        });
+
+        const outerBase = Math.max(innerRadius + 82, sectorRadius * 0.78);
+        for (let m = 0; m < records.length; m += 1) {
+          const idx = records[m];
+          const band = m % 2;
+          const ang = (m / records.length) * Math.PI * 2 - Math.PI / 2 + ((hashString(graph.nodes[idx].id) & 0xff) / 255 - 0.5) * 0.08;
+          const r = outerBase + band * 48;
+          const px = cx + Math.cos(ang) * r;
+          const py = cy + Math.sin(ang) * r;
+          xs[idx] = px;
+          ys[idx] = py;
+          anchorX[idx] = px;
+          anchorY[idx] = py;
+        }
+        continue;
+      }
+    }
 
     // 域内按 kind 划分局部子星团
     const kindBuckets = new Map();
@@ -115,6 +237,8 @@ export function computeGalaxyLayout(graph) {
         const ha = na.hitsUsed ?? -1;
         const hb = nb.hitsUsed ?? -1;
         if (hb !== ha) return hb - ha;
+        const degDiff = (graph.degree[b] || 0) - (graph.degree[a] || 0);
+        if (degDiff !== 0) return degDiff;
         return na.id.localeCompare(nb.id);
       });
 
@@ -124,7 +248,10 @@ export function computeGalaxyLayout(graph) {
       const subOffset = subCount === 1 ? 0 : sectorRadius * 0.42;
       const scx = cx + Math.cos(subAngle) * subOffset;
       const scy = cy + Math.sin(subAngle) * subOffset;
-      const spreadBase = Math.max(15, sectorRadius * (subCount === 1 ? 0.92 : 0.56) / Math.sqrt(Math.max(1, bucket.length)));
+      const spreadBase = Math.max(
+        isSmallGraph ? 28 : 15,
+        sectorRadius * (subCount === 1 ? 0.92 : 0.56) / Math.sqrt(Math.max(1, bucket.length)),
+      );
 
       for (let m = 0; m < bucket.length; m += 1) {
         const idx = bucket[m];
@@ -142,10 +269,12 @@ export function computeGalaxyLayout(graph) {
   }
 
   // O(N + E) 局部弹簧 + 网格密度斥力松弛
-  const iterations = n > 800 ? 6 : 16;
+  const iterations = n > 800 ? 6 : isSmallGraph ? 24 : 16;
   const dx = new Float32Array(n);
   const dy = new Float32Array(n);
-  const cellSize = Math.max(36, Math.min(92, worldScale / Math.max(12, Math.sqrt(n) * 0.55)));
+  const cellSize = isSmallGraph
+    ? 68
+    : Math.max(36, Math.min(92, worldScale / Math.max(12, Math.sqrt(n) * 0.55)));
   const invCell = 1 / cellSize;
 
   // 对网格密度斥力使用平铺哈希桶，避免每轮分配 JS Map
@@ -155,9 +284,9 @@ export function computeGalaxyLayout(graph) {
   const bucketY = new Float32Array(tableSize);
   const bucketCount = new Uint16Array(tableSize);
 
-  const springStrength = n > 800 ? 0.065 : 0.095;
-  const anchorPull = n > 800 ? 0.24 : 0.16;
-  const repelStrength = n > 800 ? 0.16 : 0.24;
+  const springStrength = n > 800 ? 0.065 : isSmallGraph ? 0.055 : 0.095;
+  const anchorPull = n > 800 ? 0.24 : isSmallGraph ? 0.22 : 0.16;
+  const repelStrength = n > 800 ? 0.16 : isSmallGraph ? 0.34 : 0.24;
   const maxStep = cellSize * 0.42;
 
   const edges = graph.edges;

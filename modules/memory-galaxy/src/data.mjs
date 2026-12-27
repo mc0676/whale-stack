@@ -39,11 +39,13 @@ function createEmptyDiagnostics() {
   };
 }
 
-function buildEmptyGraph(diagnostics, asOf = null) {
+function buildEmptyGraph(diagnostics, asOf = null, total = null, count = null) {
   return {
     versionStatus: diagnostics.versionStatus,
     rawVersion: diagnostics.rawVersion,
     asOf,
+    total,
+    count,
     nodes: [],
     edges: [],
     nodeById: new Map(),
@@ -51,12 +53,33 @@ function buildEmptyGraph(diagnostics, asOf = null) {
     incidentEdgesByIndex: [],
     degree: new Uint32Array(0),
     maxHitsUsed: 0,
+    maxDegree: 0,
+    knownHitsUsedCount: 0,
+    positiveHitsUsedCount: 0,
+    allHitsUsedZero: false,
+    datelessMemberCount: 0,
+    datedNodeCount: 0,
     scopes: [],
     hasUnknownScope: false,
     kindsPresent: [],
     timeRange: { minCreatedAt: null, maxCreatedAt: null },
     diagnostics,
   };
+}
+
+function detectDatelessMember(node) {
+  if (node.kind !== 'person' || node.createdAt !== null) return false;
+  if (typeof node.sourceLabel === 'string' && node.sourceLabel.includes('匿名')) return true;
+  if (/^p\d+$/.test(node.id) && node.summary === null && node.hitsUsed === null) return true;
+  if (
+    node.summary === null
+    && node.hitsUsed === null
+    && node.hitsInjected === null
+    && node.hitsRetrieved === null
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -83,6 +106,8 @@ export function normalizeSnapshot(input) {
   }
 
   const asOf = isValidTimestamp(input.asOf) ? input.asOf : null;
+  const total = Number.isSafeInteger(input.total) && input.total >= 0 ? input.total : null;
+  const count = Number.isSafeInteger(input.count) && input.count >= 0 ? input.count : null;
 
   let rawNodes = [];
   if (Array.isArray(input.nodes)) {
@@ -105,6 +130,10 @@ export function normalizeSnapshot(input) {
   const kindSetPresent = new Set();
   let hasUnknownScope = false;
   let maxHitsUsed = 0;
+  let knownHitsUsedCount = 0;
+  let positiveHitsUsedCount = 0;
+  let datelessMemberCount = 0;
+  let datedNodeCount = 0;
   let minCreatedAt = null;
   let maxCreatedAt = null;
 
@@ -149,6 +178,7 @@ export function normalizeSnapshot(input) {
     if (createdAt === null) {
       diagnostics.unknownCreatedAtCount += 1;
     } else {
+      datedNodeCount += 1;
       if (minCreatedAt === null || createdAt < minCreatedAt) minCreatedAt = createdAt;
       if (maxCreatedAt === null || createdAt > maxCreatedAt) maxCreatedAt = createdAt;
     }
@@ -165,8 +195,12 @@ export function normalizeSnapshot(input) {
     const hitsUsed = isNonNegativeFinite(raw.hitsUsed) ? raw.hitsUsed : null;
     if (hitsUsed === null) {
       diagnostics.unknownHitsUsedCount += 1;
-    } else if (hitsUsed > maxHitsUsed) {
-      maxHitsUsed = hitsUsed;
+    } else {
+      knownHitsUsedCount += 1;
+      if (hitsUsed > 0) positiveHitsUsedCount += 1;
+      if (hitsUsed > maxHitsUsed) {
+        maxHitsUsed = hitsUsed;
+      }
     }
 
     const summary = normalizeTextField(raw.summary);
@@ -191,11 +225,14 @@ export function normalizeSnapshot(input) {
       hitsUsed,
       summary,
       sourceLabel,
+      isDatelessMember: false,
       brightness: { value: 0.16, norm: 0, logScore: null, known: false },
       searchBlob: [id, label || '', scope || '', sourceLabel || '', summary || '']
         .join('\n')
         .toLowerCase(),
     };
+    node.isDatelessMember = detectDatelessMember(node);
+    if (node.isDatelessMember) datelessMemberCount += 1;
 
     nodes.push(node);
     nodeById.set(id, node);
@@ -271,6 +308,13 @@ export function normalizeSnapshot(input) {
     degree[toIndex] += 1;
   }
 
+  let maxDegree = 0;
+  for (let i = 0; i < degree.length; i += 1) {
+    if (degree[i] > maxDegree) maxDegree = degree[i];
+  }
+
+  const allHitsUsedZero = nodes.length > 0 && knownHitsUsedCount > 0 && positiveHitsUsedCount === 0;
+
   const scopes = Array.from(scopeSet).sort((a, b) => a.localeCompare(b));
   const kindsPresent = VALID_KINDS.filter(k => kindSetPresent.has(k));
   if (kindSetPresent.has('unknown')) kindsPresent.push('unknown');
@@ -279,6 +323,8 @@ export function normalizeSnapshot(input) {
     versionStatus: diagnostics.versionStatus,
     rawVersion: diagnostics.rawVersion,
     asOf,
+    total,
+    count,
     nodes,
     edges,
     nodeById,
@@ -286,6 +332,12 @@ export function normalizeSnapshot(input) {
     incidentEdgesByIndex,
     degree,
     maxHitsUsed,
+    maxDegree,
+    knownHitsUsedCount,
+    positiveHitsUsedCount,
+    allHitsUsedZero,
+    datelessMemberCount,
+    datedNodeCount,
     scopes,
     hasUnknownScope,
     kindsPresent,

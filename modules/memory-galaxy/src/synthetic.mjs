@@ -188,3 +188,123 @@ export function generateEdgeCaseDataset() {
     ],
   };
 }
+
+/**
+ * 贴合生产观察形态的单群全零计数抽象小图（默认 36 条记录 + 10 个无日期匿名成员）。
+ * - hitsUsed 全为 0，strength 全为 null；
+ * - 匿名成员编号仅在当前快照内有效，不含任何真实身份或聊天内容。
+ */
+export function generateGroupZeroHitsDataset({
+  recordCount = 36,
+  memberCount = 10,
+  seed = 20261227,
+  asOf = Date.UTC(2026, 11, 27, 10, 0, 0),
+} = {}) {
+  const rand = createRng(seed);
+  const nodes = [];
+  const edges = [];
+
+  for (let i = 0; i < memberCount; i += 1) {
+    nodes.push({
+      id: `p${i + 1}`,
+      kind: 'person',
+      scope: '当前群',
+      label: `成员 ${i + 1}`,
+      sourceLabel: '当前快照内匿名编号',
+      createdAt: null,
+      lastUsedAt: null,
+      hitsRetrieved: null,
+      hitsInjected: null,
+      hitsUsed: null,
+      summary: null,
+    });
+  }
+
+  const recordKinds = ['person', 'event', 'person'];
+  for (let i = 0; i < recordCount; i += 1) {
+    const id = `m${i + 1}`;
+    const kind = recordKinds[i % recordKinds.length];
+    const dayOffset = Math.floor((i / Math.max(1, recordCount)) * 12);
+    const createdAt = asOf - (12 - dayOffset) * DAY_MS + Math.floor(rand() * (DAY_MS * 0.7));
+    nodes.push({
+      id,
+      kind,
+      scope: '当前群',
+      label: `${kind === 'event' ? '抽象事件' : '抽象记录'} #${String(i + 1).padStart(2, '0')}`,
+      sourceLabel: `${kind === 'event' ? '事件' : '人物记录'} v1`,
+      createdAt,
+      lastUsedAt: null,
+      hitsRetrieved: Math.floor(rand() * 8),
+      hitsInjected: Math.floor(rand() * 4),
+      hitsUsed: 0,
+      summary: `抽象合成条目 ${id}（hitsUsed=0），用于验证小图可读性与入库时间轴回放。`,
+    });
+
+    const primary = Math.floor(rand() * memberCount);
+    edges.push({ from: `p${primary + 1}`, to: id, kind: '关联人物', strength: null });
+    if (memberCount > 1 && rand() < 0.45) {
+      const secondary = (primary + 1 + Math.floor(rand() * (memberCount - 1))) % memberCount;
+      edges.push({ from: `p${secondary + 1}`, to: id, kind: '关联人物', strength: null });
+    }
+  }
+
+  return {
+    version: SNAPSHOT_VERSION,
+    asOf,
+    total: recordCount,
+    count: recordCount,
+    nodes,
+    edges,
+  };
+}
+
+/**
+ * 极小 3 节点图：1 个匿名成员 + 2 条全零记录，验证极小图可读性与阶段对比门槛。
+ */
+export function generateThreeNodeDataset() {
+  const base = Date.UTC(2026, 11, 26, 10, 0, 0);
+  return {
+    version: SNAPSHOT_VERSION,
+    asOf: base + DAY_MS,
+    total: 2,
+    count: 2,
+    nodes: [
+      {
+        id: 'p1',
+        kind: 'person',
+        scope: '当前群',
+        label: '成员 1',
+        sourceLabel: '当前快照内匿名编号',
+        createdAt: null,
+      },
+      {
+        id: 'm1',
+        kind: 'event',
+        scope: '当前群',
+        label: '抽象事件 #01',
+        sourceLabel: '事件 v1',
+        createdAt: base,
+        hitsRetrieved: 0,
+        hitsInjected: 0,
+        hitsUsed: 0,
+        summary: '三节点极小样本条目 1。',
+      },
+      {
+        id: 'm2',
+        kind: 'person',
+        scope: '当前群',
+        label: '抽象记录 #02',
+        sourceLabel: '人物记录 v1',
+        createdAt: base + 3600_000,
+        hitsRetrieved: 0,
+        hitsInjected: 0,
+        hitsUsed: 0,
+        summary: '三节点极小样本条目 2。',
+      },
+    ],
+    edges: [
+      { from: 'p1', to: 'm1', kind: '关联人物', strength: null },
+      { from: 'p1', to: 'm2', kind: '关联人物', strength: null },
+    ],
+  };
+}
