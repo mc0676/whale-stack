@@ -3,6 +3,35 @@ import assert from 'node:assert/strict'
 import { watchResponse, observeRequests } from '../adapters/dsh-bridge-context/request-meter.mjs'
 import { Control } from '../src/control.mjs'
 
+test('late failure persists once and cannot replace confirmed delivery',()=>{
+  const turn={trace:'a',chat:'group:1',replies:[],ended:true,status:'结束 · 未关联出站'}
+  const saved=[]
+  const control=Object.assign(Object.create(Control.prototype),{
+    recent:new Map([[turn.trace,turn]]),saveTurn:t=>saved.push(t.status)
+  })
+  const info={trace:turn.trace,chatId:turn.chat,ts:Date.now()}
+  control.result({...info,chatId:'group:2'},null,false)
+  assert.deepEqual(saved,[])
+  control.result(info,null,false)
+  control.result(info,null,false)
+  assert.deepEqual(saved,['发送失败'])
+  control.result(info,null,true)
+  control.result(info,null,false)
+  assert.equal(turn.status,'已回复')
+  assert.deepEqual(saved,['发送失败','已回复'])
+})
+
+test('normal stop preserves successful delivery without a message id',()=>{
+  const turn={trace:'b',chat:'group:1',mid:'1',replies:[]}
+  const control=Object.assign(Object.create(Control.prototype),{
+    recent:new Map([[turn.trace,turn]]),running:new Map(),saveTurn:()=>{}
+  })
+  control.result({trace:turn.trace,chatId:turn.chat,ts:Date.now()},null,true)
+  control.stop({traceId:turn.trace,chatId:turn.chat,mid:turn.mid})
+  assert.equal(turn.ended,true)
+  assert.equal(turn.status,'已回复')
+})
+
 test('watchdog reports once then cancels only the waiting request',t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const calls=[]

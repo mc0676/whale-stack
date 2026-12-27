@@ -265,7 +265,7 @@ export class Control {
     t.ended=true;t.endedAt=Date.now()
     const outcome={failed:'请求失败',timeout:'等待超时',cancelled:'已取消',blocked:'已拦截',superseded:'已被后续消息接替'}
     if(Object.hasOwn(outcome,body.outcome))t.status=outcome[body.outcome]
-    else if(!t.replies.length&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
+    else if(!t.replies.length&&!t.confirmedAt&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
     this.saveTurn(t)
   }
   hasActiveTurn(chat, now = Date.now()) {
@@ -299,7 +299,14 @@ export class Control {
   result(info,mid,success){
     const t=this.recent.get(info.trace)
     if(!t||t.chat!==info.chatId)return
-    if(!success){if(!t.replies.length)t.status='发送失败';return}
+    if(!success){
+      // Receipts may arrive after stop(), with no later turn updates to persist them.
+      if(!t.replies.length && !t.confirmedAt && t.status!=='发送失败'){
+        t.status='发送失败'
+        this.saveTurn(t)
+      }
+      return
+    }
     if(t.auto&&!t.replies.length){
       const now=Date.now()
       this.limits.set(t.chat,[...(this.limits.get(t.chat)||[]).filter(x=>now-x<3600000),now].slice(-500))
