@@ -66,6 +66,7 @@ asyncio.run(run())
     page.on('request',r=>{if(r.url().endsWith('/frame'))frames++;});
     await page.goto(String(buf).trim());
     await page.waitForFunction(()=>!document.querySelector('#open').disabled);
+    assert.match(await page.textContent('#replyRoute'),/QQ/);
     assert.ok(!page.url().includes('#'));
     await page.click('#open');
     await page.click('#snap');
@@ -99,12 +100,14 @@ asyncio.run(run())
     console.log('fake camera / mask / microphone / one upload / stop playback OK');
     await page.goto((await lines.next()).value);
     await page.check('#noiseMode');
+    assert.match(await page.textContent('#replyRoute'),/6/);
     await page.click('#startCall');
     await page.waitForSelector('#reviewTurn:visible');
     assert.equal(await page.locator('#candidate').textContent(),'A');
     assert.equal(await page.evaluate(()=>plays),0);
     await page.click('#confirmTurn');
     await page.waitForFunction(()=>document.querySelector('#answer').textContent==='B');
+    assert.match(await page.textContent('#replyRoute'),/5/);
     assert.equal(await page.isVisible('#micPanel'),true);
     assert.ok(await page.locator('#inputDevice option').count()>=1);
     await page.waitForFunction(()=>document.querySelector('#levelText').textContent!=='— dBFS');

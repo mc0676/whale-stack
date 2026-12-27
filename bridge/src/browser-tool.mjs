@@ -7,6 +7,12 @@ const refPattern = /^@e[0-9]{1,8}$/;
 const fail = error => ({ error });
 const sessions = new WeakMap();
 
+export function browserSummary(bridge,session) {
+  const tab=sessions.get(bridge)?.tabs.get(session);
+  if (!tab || tab.saved || tab.until<=bridge.now()) return {session};
+  return {session,host:tab.host,secondsLeft:Math.ceil((tab.until-bridge.now())/1000)};
+}
+
 export async function browserTool(bridge, body) {
   const { chatId, sessionId, op, session, ref, value, direction } = body ?? {};
   const match = typeof sessionId === 'string' && sessionId.match(/^onebot-(group|private)-([1-9]\d*)(?:-|$)/);
@@ -52,7 +58,7 @@ export async function browserTool(bridge, body) {
         await run('whale-browser', [op, url]);
       if (saved && result.error === 'already_open') return { error: 'window_in_use', message: '独立窗口正在使用，请继续原会话，或由主人关闭后再开。' };
       if (op === 'open' && tokenPattern.test(result.session)) {
-        state.tabs.set(result.session, { sessionId, saved, until: now + (saved ? 1800000 : 660000) });
+        state.tabs.set(result.session, { sessionId, saved, host:new URL(url).hostname, until: now + (saved ? 1800000 : 660000) });
       }
       return result;
     }

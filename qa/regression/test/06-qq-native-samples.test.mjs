@@ -52,6 +52,6 @@ test('[server-sample-required] QQ 原生图片与表情包：真实链接下载�
   skip: '缺少正式服务器脱敏 QQ 原生图片/表情包样本，禁止构造消息；服务器侧待验矩阵见 qa/regression/HANDOFF.md',
 }, () => {});
 
-test('[server-sample-required] QQ 原生视频与视频文件：video/file 取链、64MB 上限、并发锁与 6 帧拼图', {
+test('[server-sample-required] QQ 原生视频与视频文件：video/file 取链、64MB 上限、并发锁与均分九宫格', {
   skip: '缺少正式服务器脱敏 QQ 原生视频/文件样本，禁止构造消息；服务器侧待验矩阵见 qa/regression/HANDOFF.md',
 }, () => {});

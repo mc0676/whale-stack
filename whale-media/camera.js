@@ -39,6 +39,7 @@ function finish(message, revoke=true) {
   canvas.hidden = el('confirm').hidden = el('open').hidden = true;
   el('question').value = el('clock').textContent = '';
   el('intro').hidden = false;
+  el('replyRoute').textContent='本次连接已结束';
   el('hint').textContent = '共享已结束';
   el('stop').disabled = true;
   note(message);
@@ -164,7 +165,9 @@ async function start() {
     claimed = true;
     voice.enable(grant.asr);
     compose(false);
+    el('replyRoute').textContent='单次问答 · 确认发送后，回复发回 QQ 私聊并显示在这里';
     if (grant.live) {
+      el('replyRoute').textContent='连续通话 · 仅网页回复，不发 QQ · 最多 6 轮 · 打断会停止当前回复';
       el('single').hidden=el('singleNote').hidden=el('send').hidden=true;
       el('callConsent').hidden=el('startCall').hidden=false;
       el('auto').checked=!el('auto').disabled;

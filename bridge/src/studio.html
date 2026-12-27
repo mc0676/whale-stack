@@ -1526,13 +1526,13 @@ document.addEventListener('click',e=>{
 $('resetCurve').onclick=()=>{filters.clear();rings();chart()}
 async function openOwnerDmModal(){
  const st=await api('owner-dm/status')
- const p=dialog('私发链接给我（主人 QQ 私聊）')
+ const p=dialog('网页接管与私发链接 · 主人 QQ 私聊')
  p.style.overflow='auto'
  p.append(el('p',st.ownerConfigured?'所有链接与接管入口将直接私发到配置中的唯一主人 QQ，不会发送到任何群聊。':'未配置 adminUsers 主人 QQ，请先检查 gateway 配置。',st.ownerConfigured?'hint':'bad'))
  const guiCard=el('div','','card')
  const guiStatus=st.guiActive?(st.guiReturned?'已交还':'运行中'):'未启动'
  add(guiCard,add(el('div','','row'),el('h3','独立图形浏览器'),el('span',guiStatus,'pill push')))
- guiCard.append(el('p',st.guiActive?'重新接管当前窗口。要打开其他网站，请先关闭当前窗口。':'输入公开 HTTPS 网址，启动独立窗口。默认使用临时资料，关闭后清除。','hint'))
+ guiCard.append(el('p',st.guiActive?'重新接管独立窗口。交还允许助手继续，断开仅退出控制，关闭浏览器会销毁窗口。':'输入公开 HTTPS 网址，启动独立窗口。默认使用临时资料，关闭后清除。','hint'))
  const guiInput=el('input');guiInput.type='url';guiInput.placeholder='https://example.org/';guiInput.hidden=st.guiActive
  guiInput.setAttribute('aria-label','公开 HTTPS 网址')
  const guiBtn=btn(st.guiActive?'重发 5 分钟接管链接':'启动并私发 5 分钟接管链接',async()=>{
@@ -1542,14 +1542,15 @@ async function openOwnerDmModal(){
  },'primary')
  add(guiCard,add(el('div','','row'),guiInput,guiBtn))
  guiInput.style.flex='1'
- p.append(guiCard)
  const brCard=el('div','','card')
  add(brCard,el('h3','接管现有网页会话'))
+ brCard.append(el('p','继续原网页请选这里。接管页点「交还给助手」保留页面，点「结束会话」关闭浏览器。会话空闲可能提前结束，临时登录不保留。','hint'))
  const sessions=st.browserSessions||[]
  if(!sessions.length){
   brCard.append(el('p','当前没有运行中的网页会话。','hint'))
  }else{
   for(const s of sessions){
+   brCard.append(el('p',(s.host||'站点未知')+' · '+(Number.isFinite(s.secondsLeft)?'预计最多剩 '+Math.floor(s.secondsLeft/60)+' 分 '+s.secondsLeft%60+' 秒':'剩余时间未知')+' · 链接不延长会话','hint'))
    const b=btn('发送 5 分钟接管链接 · '+s.session.slice(0,8)+'...',async()=>{
     const r=await api('owner-dm',{source:'studio',kind:'handoff',session:s.session})
     if(!r.ok)throw Error('发送失败：'+(r.message||'unavailable'))
@@ -1558,9 +1559,9 @@ async function openOwnerDmModal(){
    brCard.append(add(el('div','','row'),b))
   }
  }
- p.append(brCard)
+ p.append(brCard,guiCard)
  const linkCard=el('div','','card')
- add(linkCard,el('h3','自定义公开 HTTPS 链接'))
+ add(linkCard,el('h3','自定义公开 HTTPS 链接'),el('p','仅发送网址，不开启浏览器或交出控制权。','hint'))
  const urlInput=el('input');urlInput.placeholder='https://...'
  const noteInput=el('input');noteInput.placeholder='可选简短说明（最多 120 字）'
  const sendBtn=btn('私发到我 QQ',async()=>{

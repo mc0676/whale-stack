@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
 
 const worker = fileURLToPath(new URL('./qq-video.py', import.meta.url));
 const running = new WeakSet();
@@ -14,7 +13,15 @@ export async function sampleQQVideo(bridge, body) {
   if (!turn || !traceId || turn.traceId !== traceId || !sessionId || active?.sid !== sessionId ||
       active.chat !== chatId || active.mid !== String(mid) || active.ended ||
       Date.now()-turn.prepared > 900000) return {error:'current_turn_required'};
-  if (sampled.has(turn)) return sampled.get(turn);
+  if (bridge.cfg?.behavior?.dryRun) return {error:'dry_run'};
+  const {mode='overview',at}=body;
+  if (!['overview','detail','frame','subtitles'].includes(mode) || (mode==='overview')!==(at==null) ||
+      (at!=null && (!Number.isInteger(at)||at<0||at>=1200))) return {error:'invalid_video_request'};
+  if (mode==='subtitles') return {status:'partial',subtitleStatus:'unavailable',audio:false,excerpt:''};
+  const views=sampled.get(turn)??new Map();
+  const key=JSON.stringify([mode,at]);
+  if (views.has(key)) return views.get(key);
+  if (views.size>=32) return {error:'view_limit'};
   if (running.has(bridge)) return {error:'video_busy'};
   running.add(bridge);
   try {
@@ -49,23 +56,32 @@ export async function sampleQQVideo(bridge, body) {
     } else url=d.url;
     if (!url) return {error:'missing_download_url'};
     const run=await bridge.runExec('/usr/bin/python3',['-I',worker],{
-      input:JSON.stringify({url,native}),timeoutMs:45000
+      input:JSON.stringify({url,native,mode,at}),timeoutMs:45000,maxBuffer:1024*1024
     });
     if (run.code!==0) return {error:'video_processing_failed'};
     const output=JSON.parse(run.stdout);
     if (output.error) return {error:output.error};
-    const jpeg=Buffer.from(output.jpeg,'base64');
-    if (jpeg.length<100 || jpeg.readUInt16BE(0)!==0xffd8) throw Error();
+    const {duration,sheets}=output;
+    const count=mode==='overview'?Math.ceil(duration/600):1;
+    if (!(duration>0&&duration<=1200)||!Array.isArray(sheets)||sheets.length!==count) throw Error();
     const dir=await fs.mkdtemp(path.join('/tmp','whale-video-'));
-    const file=path.join(dir,randomUUID()+'.jpg');
-    await fs.writeFile(file,jpeg,{mode:0o600,flag:'wx'});
-    const result={image:file,duration:output.duration,frames:6,audio:false};
-    sampled.set(turn,result);
-    setTimeout(async()=>{
-      sampled.delete(turn);
-      await fs.unlink(file).catch(()=>{});
-      await fs.rmdir(dir).catch(()=>{});
-    },300000).unref();
+    const cleanup=async()=>{await fs.rm(dir,{recursive:true,force:true}).catch(()=>{});};
+    const images=[];
+    try {
+      for (const {from,to,times,jpeg} of sheets) {
+        const bytes=Buffer.from(jpeg,'base64');
+        if (bytes.length<100 || bytes.readUInt16BE(0)!==0xffd8 ||
+            times.length!==(mode==='frame'?1:9)) throw Error();
+        const image=path.join(dir,mode+'-'+(at??0)+'-'+images.length+'.jpg');
+        await fs.writeFile(image,bytes,{mode:0o600,flag:'wx'});
+        images.push({from,to,times,image});
+      }
+    } catch(err){await cleanup();throw err;}
+    const result={source:'qq',duration,audio:false,subtitleStatus:'unavailable',subtitleCount:0,
+      ...(mode==='overview'?{sheets:images}:images[0])};
+    views.set(key,result);
+    sampled.set(turn,views);
+    setTimeout(()=>{views.delete(key);void cleanup();},300000).unref();
     return result;
   } catch {return {error:'qq_video_unavailable'};}
   finally {running.delete(bridge);}

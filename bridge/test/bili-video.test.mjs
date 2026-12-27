@@ -156,3 +156,23 @@ test('searchBili validates turn, dryRun, query and executes without shell',async
   assert.equal((await searchBili(bridge,{...base,query:'MC'})).error,'dry_run');
   assert.equal((await searchBili(bridge,{...base,chatId:'group:99999',query:'MC'})).error,'current_turn_required');
 });
+
+test('QQ uses shared interval plan and review, marks missing transcript, never replays calls',async()=>{
+  const sheets=framePlan(660).map((s,i)=>({...s,image:'/tmp/whale-video-Qq1234/overview-0-'+i+'.jpg'}))
+  const data={duration:660,sheets,source:'qq',subtitleStatus:'unavailable',audio:false}
+  let seen=0
+  const review=createVideoReview({async execute({calls}){
+    seen+=calls.length
+    return {results:calls.map(c=>({callId:c.id,result:{content:[{type:'text',text:'ok'}]}}))}
+  }})
+  const turn={}
+  for(let i=0;i<2;i++){
+    const out=await review(data,{},turn,()=>true)
+    assert.equal(out.status,'partial')
+    assert.equal(out.sheetsRead,2)
+    assert.equal(out.views[1].from,330)
+    assert.equal(out.audio,false)
+    assert.ok(!JSON.stringify(out).includes('/tmp/'))
+  }
+  assert.equal(seen,2)
+})

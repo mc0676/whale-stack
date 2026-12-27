@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { browserTool } from '../src/browser-tool.mjs';
+import { browserTool, browserSummary } from '../src/browser-tool.mjs';
 
 test('browser operations require an owner session and use fixed helpers', async () => {
   const calls = [];
@@ -22,6 +22,10 @@ test('browser operations require an owner session and use fixed helpers', async 
   assert.equal((await run('open',{ url: 'file:///etc' })).error, 'invalid_url');
   assert.equal((await run('read')).error, 'unknown_session');
   assert.equal((await run('open',{ url: url+'@'+ctx.botQQ })).session, session);
+  const summary=browserSummary(ctx,session);
+  assert.equal(summary.host,'haiguitang.net');
+  assert.ok(summary.secondsLeft>0 && summary.secondsLeft<=660);
+  assert.deepEqual(Object.keys(summary).sort(),['host','secondsLeft','session']);
   assert.deepEqual(calls[0], ['/usr/local/bin/whale-browser','open',url]);
   assert.equal((await run('read',{sessionId:'onebot-private-100000001-s2'})).error, 'unknown_session');
   for (const op of ['worker','mail_fill','pause','bash']) assert.equal((await run(op)).error, 'invalid_operation');

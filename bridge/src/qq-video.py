@@ -3,7 +3,7 @@ import http.client, inspect, ipaddress, json, socket, subprocess, sys
 from urllib.parse import urlsplit
 
 
-def decode():
+def decode(planner, mode, at):
     import base64, json, math, shutil, subprocess, sys, tempfile
     with tempfile.TemporaryDirectory() as directory:
         source = directory + '/clip'
@@ -15,19 +15,43 @@ def decode():
         if not math.isfinite(duration) or not 0 < duration <= 1200:
             print(json.dumps({'error':'unsupported_duration'}))
             return
-        # Seek to six evenly spaced positions instead of decoding the entire file.
-        cmd = ['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-filter_complex_threads', '1']
-        filters = []
-        for i in range(6):
-            cmd.extend([*flags, '-threads','1', '-ss',str(duration*(i+.5)/6), '-i',source])
-            filters.append(f'[{i}:v:0]trim=end_frame=1,setpts=PTS-STARTPTS,scale=384:256:force_original_aspect_ratio=decrease,pad=384:256:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[f{i}]')
-        filters.append('[f0][f1][f2][f3][f4][f5]xstack=inputs=6:layout=0_0|384_0|768_0|0_256|384_256|768_256[out]')
-        cmd.extend(['-filter_complex',';'.join(filters),'-map','[out]','-frames:v','1','-threads','1',
-                    '-q:v','7','-c:v','mjpeg','-f','image2pipe','pipe:1'])
-        jpeg = subprocess.check_output(cmd,timeout=16)
-        if len(jpeg)>175000 or not jpeg.startswith(b'\xff\xd8'):
-            raise ValueError()
-        print(json.dumps({'duration':round(duration,2),'jpeg':base64.b64encode(jpeg).decode()}))
+        # Run the deployed Bili framePlan with numeric metadata only, inside the same sandbox.
+        script=planner+'\nconsole.log(JSON.stringify(framePlan(...JSON.parse(process.argv[1]))))'
+        if at is not None and not 0 <= at < duration:
+            print(json.dumps({'error':'invalid_timestamp','duration':duration}))
+            return
+        plan=json.loads(subprocess.check_output(['/usr/bin/node','--input-type=module','-e',
+            script,json.dumps([duration,mode,at])],timeout=3))
+        for view in plan:
+            times=view['times']
+            cmd=['/usr/bin/ffmpeg','-nostdin','-v','error','-filter_complex_threads','1']
+            filters=[]
+            for i,t in enumerate(times):
+                cmd.extend([*flags,'-threads','1','-ss',str(t),'-i',source])
+                size='960:640' if len(times)==1 else '384:256'
+                filters.append(f'[{i}:v:0]trim=end_frame=1,setpts=PTS-STARTPTS,scale={size}:force_original_aspect_ratio=decrease,pad={size}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[f{i}]')
+            if len(times)==9:
+                layout='|'.join(f'{i%3*384}_{i//3*256}' for i in range(9))
+                filters.append(''.join(f'[f{i}]' for i in range(9))+'xstack=inputs=9:shortest=1:layout='+layout+'[out]')
+            cmd.extend(['-filter_complex',';'.join(filters),'-map','[out]' if len(times)==9 else '[f0]',
+                        '-frames:v','1','-threads','1','-q:v','7','-c:v','mjpeg','-f','image2pipe','pipe:1'])
+            jpeg=subprocess.check_output(cmd,timeout=16)
+            if len(jpeg)>300000 or not jpeg.startswith(b'\xff\xd8'):
+                raise ValueError()
+            view['jpeg']=base64.b64encode(jpeg).decode()
+        print(json.dumps({'duration':duration,'sheets':plan}))
+
+def render(clip,mode,at,planner):
+    cmd = ['/usr/bin/systemd-run','--wait','--quiet','--collect','--pipe']
+    for prop in ['DynamicUser=yes','PrivateTmp=yes','PrivateNetwork=yes','PrivateDevices=yes',
+                 'ProtectSystem=strict','ProtectHome=yes','NoNewPrivileges=yes','MemoryMax=640M',
+                 'TasksMax=80','CPUQuota=150%','RuntimeMaxSec=25','LimitFSIZE=70000000','UMask=0077']:
+        cmd.extend(['-p',prop])
+    cmd.extend(['/usr/bin/python3','-I','-c',inspect.getsource(decode)+'\ndecode(*'+repr((planner,mode,at))+')'])
+    result=subprocess.run(cmd,input=clip,capture_output=True,timeout=30)
+    if result.returncode:
+        return {'error':'video_decode_failed'}
+    return json.loads(result.stdout)
 
 
 def main():
@@ -54,16 +78,8 @@ def main():
     conn.close()
     if len(clip)>limit:
         return {'error':'video_too_large'}
-    cmd = ['/usr/bin/systemd-run','--wait','--quiet','--collect','--pipe']
-    for prop in ['DynamicUser=yes','PrivateTmp=yes','PrivateNetwork=yes','PrivateDevices=yes',
-                 'ProtectSystem=strict','ProtectHome=yes','NoNewPrivileges=yes','MemoryMax=640M',
-                 'TasksMax=80','CPUQuota=150%','RuntimeMaxSec=25','LimitFSIZE=70000000','UMask=0077']:
-        cmd.extend(['-p',prop])
-    cmd.extend(['/usr/bin/python3','-I','-c',inspect.getsource(decode)+'\ndecode()'])
-    result=subprocess.run(cmd,input=clip,capture_output=True,timeout=30)
-    if result.returncode:
-        return {'error':'video_decode_failed'}
-    return json.loads(result.stdout)
+    with open('/opt/whale-bili/frame-plan.mjs',encoding='utf8') as f:
+        return render(clip,data['mode'],data.get('at'),f.read())
 
 
 if __name__=='__main__':

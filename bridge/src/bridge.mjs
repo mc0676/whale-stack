@@ -1,5 +1,5 @@
 import { Control } from './control.mjs';
-import { browserTool } from './browser-tool.mjs';
+import { browserTool, browserSummary } from './browser-tool.mjs';
 import { qqAction, shareVideo } from './qq-actions.mjs';
 import { biliVideo, searchBili } from './bili-video.mjs';
 import { sampleQQVideo } from './qq-video.mjs';
@@ -986,7 +986,6 @@ export class WhaleBridge {
           const result=await qqAction(this,body,sub==='/draw');
           return send(result.error==='forbidden'?403:200,result);
         }
-        if (sub==='/qq-video' && !body?.bvid && (body?.mode || body?.at!=null)) return send(400,{error:'bvid_required'});
         const handle = sub === '/browser' ? browserTool : body?.bvid !== undefined ? biliVideo : sampleQQVideo;
         const result = await handle(this, body);
         return send(result.error === 'owner_only' ? 403 : 200, result);
@@ -2802,12 +2801,12 @@ export class WhaleBridge {
     return false;
   }
 
-  runExec(cmd, args = [], { input = '', timeoutMs = 20_000 } = {}) {
+  runExec(cmd, args = [], { input = '', timeoutMs = 20_000, maxBuffer = 256 * 1024 } = {}) {
     if (typeof this.execHelper === 'function') {
       return Promise.resolve(this.execHelper(cmd, args, { input, timeoutMs }));
     }
     return new Promise((resolve) => {
-      const child = execFile(cmd, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 256 * 1024 }, (err, stdout = '', stderr = '') => {
+      const child = execFile(cmd, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer }, (err, stdout = '', stderr = '') => {
         resolve({
           code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
           stdout: String(stdout || ''),
@@ -2834,7 +2833,7 @@ export class WhaleBridge {
         for (const entry of fs.readdirSync('/run')) {
           const m = entry.match(/^fishweb-([a-f0-9]{24})$/);
           if (m && fs.existsSync(path.join('/run', entry, 'control'))) {
-            browserSessions.push({ session: m[1] });
+            browserSessions.push(browserSummary(this,m[1]));
           }
         }
       }

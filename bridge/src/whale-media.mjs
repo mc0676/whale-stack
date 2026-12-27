@@ -103,8 +103,8 @@ export class CameraAdapter {
       this.controller=new AbortController();
       try {
         const voice=action==='voice';
-        const hint=live?'通话链接仅本人使用，5 分钟内最多 6 轮。网页启动后自动转写并提交，回复只在网页播放。撤销请发「鲸 结束通话」。':
-          (voice?'语音':'相机')+'问答链接限用一次，5 分钟有效。请勿转发。确认发送后调用在线模型。撤销请发「鲸 关闭相机」。';
+        const hint=live?'通话链接仅本人使用，5 分钟内最多 6 轮。网页启动后自动转写并提交，只在网页显示和朗读，不发回 QQ。撤销请发「鲸 结束通话」。':
+          (voice?'语音':'相机')+'问答回复发回 QQ 私聊，网页也会显示。链接限用一次，5 分钟有效。请勿转发。确认发送后调用在线模型。撤销请发「鲸 关闭相机」。';
         await this.send(hint+'\n'+this.base+(voice?'?voice=1':'')+'#'+ticket);
       } catch {
         await this.request('cancel',id).catch(()=>{});

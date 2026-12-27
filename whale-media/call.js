@@ -3,6 +3,7 @@
 function createCall({post,token,voice,note,finish,canvas}) {
   const by=id=>document.getElementById(id);
   let ws,ctx,source,node,stream,watch,closed=false,turn=0,last=0,interrupted=0;
+  let questions=0;
   let lastMeter=0, switching=false, audioStarted=false;
   const input=by('inputDevice'), submit=by('submitTurn');
   const noise=by('noiseMode'), review=by('reviewTurn'), blank=new ArrayBuffer(1024);
@@ -136,6 +137,8 @@ function createCall({post,token,voice,note,finish,canvas}) {
       if (data.last) finish('本次转写次数已用完。',false);
       else note('已忽略，等待下一句');
     } else if (data.event==='question') {
+      questions++;
+      by('replyRoute').textContent='仅网页回复 · 已提交 '+questions+' 轮 · 最多还可提问 '+Math.max(0,6-questions)+' 次';
       by('heard').textContent=(data.photo?'附图 · ':'')+data.text;
       note('正在回答…');
     } else if (data.event==='answer' || data.event==='miss') {
