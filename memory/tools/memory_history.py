@@ -7,6 +7,8 @@ import sys
 import time
 from pathlib import Path
 import memory_versions as versions
+import read_stats
+from verified_evidence import enable_sources, sources
 from group_delta import memory_body, pilot_owner, BLOCK, authorized, compact, digest
 
 
@@ -39,7 +41,7 @@ def safe(db,scope,item):
     for e in item['evidence']:
         if not authorized(db,scope,e):
             return False
-        row=db.execute('SELECT is_admin,raw_text,user_id FROM g.messages WHERE chat_id=? AND seq=?',(scope,e['seq'])).fetchone()
+        row=db.execute(f'SELECT is_admin,raw_text,user_id FROM {sources(db)} WHERE chat_id=? AND seq=?',(scope,e['seq'])).fetchone()
         if not row or (row[0]!=0 and not (row[0]==1 and str(row[2])==pilot_owner(scope))) or BLOCK.search(memory_body(db,scope,row[1]) or '@'):
             return False
     return True
@@ -61,7 +63,7 @@ def graph_counts(db, evidence, columns):
 
 
 def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versions_mode=False,visible=None,graph=False):
-    if not re.fullmatch(r'group:[1-9][0-9]*',scope) or not 1<=limit<=(500 if graph else 30):
+    if not re.fullmatch(r'group:[1-9][0-9]*',scope) or not 1<=limit<=(2000 if graph else 30):
         raise ValueError('invalid selection')
     if not key and versions_mode:
         raise ValueError('version selection requires key')
@@ -77,6 +79,7 @@ def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versio
     count=0
     entries=[]
     columns = {r[1] for r in db.execute('PRAGMA table_info(memories)')} if graph else set()
+    usage=graph and db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_read_stats'").fetchone()
     more=False
     for ident,k,v,t,payload,active,stamp in db.execute(sql,(scope,key,key,kind,kind,versions_mode)):
         item=json.loads(payload)
@@ -95,9 +98,17 @@ def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versio
             more=True
             continue
         if graph:
+            counts=graph_counts(db,item['evidence'],columns)
+            if usage:
+                refs=[read_stats.version_ref(scope,k,v)]+['m:'+str(i) for i in {e['legacy'] for e in item['evidence']}]
+                reads,used,last=db.execute("SELECT sum(returned),sum(used),max(last_used) FROM whale_read_stats WHERE ref IN ("+','.join('?' for _ in refs)+")",refs).fetchone()
+                counts['toolReads']=reads or 0
+                counts['toolUsed']=used or 0
+                counts['lastUsedAt']=last*1000 if last else None
+                counts['hitsUsed']=(counts.get('hitsUsed') or 0)+(used or 0)
             entries.append(dict(kind=t,version=v,active=bool(active),topic=label,
                                 text=item['text'],people=item['people'],stamp=stamp,
-                                **graph_counts(db,item['evidence'],columns)))
+                                **counts))
             continue
         evidence=item['evidence']
         entries.append(dict(id=ident,key=k,version=v,kind=t,active=bool(active),topic=label,
@@ -144,9 +155,11 @@ if __name__=='__main__':
     mode='ro' if op=='list' else 'rw'
     db=sqlite3.connect(file.as_uri()+'?mode='+mode,uri=True,timeout=2)
     db.execute('ATTACH DATABASE ? AS g',(Path(os.environ['WHALE_GATEWAY_DB']).resolve().as_uri()+'?mode=ro',))
+    if op=='list':
+        enable_sources(db)
     if op=='list' and args.get('graph') is True:
         db.execute('BEGIN')
-        result=timeline(db,scope,limit=500,graph=True)
+        result=timeline(db,scope,limit=2000,graph=True)
     elif op=='list':
         key=args.get('key','')
         result=timeline(db,scope,str(args.get('person','')),str(args.get('topic',''))[:80],

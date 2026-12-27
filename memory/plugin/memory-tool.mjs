@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 
-export function registerMemory(ctx, home, gateway, transport, bridge={}) {
+export function registerMemory(ctx, home, gateway, transport, bridge={}, onEvidence) {
   const bound = new WeakMap()
   function request(data, signal) {
     if (transport) return transport(data, signal)
@@ -55,9 +55,16 @@ export function registerMemory(ctx, home, gateway, transport, bridge={}) {
         const mid=await anchorFor(entry,exec.signal)
         if (bound.get(exec.agent)!==entry || exec.signal?.aborted) return status('cancelled')
         if (!mid) return status(entry.failure || 'anchor_missing')
-        const value=await request({op:'run',session:entry.session,mid,args},exec.signal)
+        const value=await request({op:'run',session:entry.session,mid,args,
+          ...(entry.session.startsWith('bili-whale-')?{turnStamp:entry.started}:{})},exec.signal)
         if (bound.get(exec.agent)!==entry || exec.signal?.aborted) return status('cancelled')
         if (typeof value==='string') return value ? {text:value} : status('empty')
+        if(value?.status==='ok' && value.text && Array.isArray(value.evidence)){
+          try{
+            onEvidence?.(exec.agent,value.evidence,receipts=>
+              request({op:'usage',session:entry.session,receipts}).catch(()=>{}))
+          }catch{}
+        }
         return value?.status==='ok' && value.text ? {text:value.text} : status(value?.status || 'backend_error')
       } catch { return status('backend_error') }
     }

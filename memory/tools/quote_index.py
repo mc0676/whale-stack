@@ -5,6 +5,7 @@ import re
 import sqlite3
 
 from group_delta import memory_body, BLOCK
+from verified_evidence import sources
 
 
 def install_quotes(db):
@@ -35,8 +36,8 @@ class QuoteIndex:
         self.src = rehearsal if rehearsal is not None else db
 
     def _source(self, legacy, mid):
-        rows = self.src.execute("""SELECT CAST(r.user_id AS TEXT),r.seq,r.ts,r.raw_text
-            FROM g.messages r JOIN memories m ON m.id=? AND m.source='chat:'||r.chat_id
+        rows = self.src.execute(f"""SELECT CAST(r.user_id AS TEXT),r.seq,r.ts,r.raw_text
+            FROM {sources(self.src)} r JOIN memories m ON m.id=? AND m.source='chat:'||r.chat_id
             AND m.content=r.raw_text WHERE r.chat_type='group' AND r.chat_id=?
             AND CAST(r.message_id AS TEXT)=? AND r.is_bot=0 AND m.privacy=0
             AND m.retired=0 AND m.is_active=1 LIMIT 2""",(legacy,self.scope,str(mid))).fetchall()

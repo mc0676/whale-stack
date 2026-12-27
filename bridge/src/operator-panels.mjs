@@ -13,8 +13,8 @@ export function panelProxy(req,read=readFileSync){
   }catch{return false}
 }
 
-export function studioPage() {
-  const html=readFileSync(new URL('./studio.html',import.meta.url),'utf8');
+export function studioPage(galaxy=false) {
+  const html=readFileSync(new URL(galaxy?'./galaxy.html':'./studio.html',import.meta.url),'utf8');
   try {
     const script=readFileSync(new URL('./operator-panels.bundle.js',import.meta.url),'utf8');
     if (/<\/script/i.test(script)) throw Error('invalid inline asset');
@@ -70,16 +70,17 @@ export function galaxySnapshot(page,now=Date.now()){
     const id='m'+(nodes.length+1);
     const stamp=Date.parse(String(x.stamp).replace(' ','T')+'Z');
     const title={person:'人物记录',event:'事件',impression:'印象'}[x.kind];
-    nodes.push({id,kind:x.kind==='event'?'event':'person',scope:'当前群',
-      label:x.topic||title+' '+(nodes.length+1),summary:x.text,sourceLabel:title+' v'+x.version,
-      createdAt:metric(stamp),lastUsedAt:null,hitsRetrieved:metric(x.hitsRetrieved),
+    nodes.push({id,kind:x.kind==='event'?'event':'person',scope:'长期记忆',
+      label:x.topic||title+' '+(nodes.length+1),summary:x.text,
+      sourceLabel:title+' v'+x.version+' · 查询返回 '+(metric(x.toolReads)??'未知')+' · 回答匹配 '+(metric(x.toolUsed)??'未知'),
+      createdAt:metric(stamp),lastUsedAt:metric(x.lastUsedAt),hitsRetrieved:metric(x.hitsRetrieved),
       hitsInjected:metric(x.hitsInjected),hitsUsed:metric(x.hitsUsed)});
     for(const key of new Set((x.people||[]).map(String))){
       if(!key)continue;
       if(!actors.has(key)){
         const person='p'+(actors.size+1);
         actors.set(key,person);
-        nodes.push({id:person,kind:'person',scope:'当前群',label:'成员 '+actors.size,
+        nodes.push({id:person,kind:'person',scope:'长期记忆',label:'成员 '+actors.size,
           sourceLabel:'当前快照内匿名编号',createdAt:null});
       }
       edges.push({from:actors.get(key),to:id,kind:'关联人物',strength:null});
@@ -91,5 +92,20 @@ export function galaxySnapshot(page,now=Date.now()){
 export async function panelRequest(bridge,body,read=memoryAdmin){
   if(body?.view==='health')return healthSnapshot(bridge);
   if(body?.view!=='galaxy'||typeof body.chatId!=='string'||!/^group:[1-9]\d*$/.test(body.chatId))return null;
-  return galaxySnapshot(await read({action:'list',chatId:body.chatId,graph:true}));
+  const snapshot=galaxySnapshot(await read({action:'list',chatId:body.chatId,graph:true}));
+  const db=bridge.storage?.db;
+  if(!db)return snapshot;
+  const day=Math.floor((snapshot.asOf/1000+14400)/86400);
+  const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
+  if(tables.has('day_digests')){
+    for(const r of db.prepare("SELECT day_key,summary,updated_at FROM day_digests WHERE chat_id=? AND chat_type='group' AND day_key BETWEEN ? AND ? AND length(summary)>0 ORDER BY day_key DESC").all(body.chatId,day-2,day)){
+      const label=['今日回顾','昨日回顾','前日回顾'][day-r.day_key];
+      snapshot.nodes.push({id:'day'+r.day_key,kind:'event',scope:'当天记忆',label,summary:r.summary,sourceLabel:'当前群便签',createdAt:r.updated_at});
+    }
+  }
+  if(tables.has('open_loops')){
+    const open=db.prepare("SELECT topic,created_at FROM open_loops WHERE chat_id=? AND status='open' AND expires_at>? ORDER BY updated_at DESC LIMIT 3").all(body.chatId,snapshot.asOf);
+    open.forEach((r,i)=>snapshot.nodes.push({id:'loop'+i,kind:'event',scope:'未完事项',label:'未完事项 '+(i+1),summary:r.topic,sourceLabel:'当前群',createdAt:r.created_at}));
+  }
+  return snapshot;
 }

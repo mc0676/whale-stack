@@ -1476,6 +1476,15 @@ for(const [key,title] of [['galaxy','记忆星图'],['health','运行健康'],['
  $('nav').insertBefore(button,$('openOwnerDm'))
 }
 async function openPanel(k,trace){
+ if(k==='galaxy'){
+   const target=new URL('./galaxy',location.href)
+   const token=new URL(location.href).searchParams.get('access_token')
+   if(token)target.searchParams.set('access_token',token)
+   if(/^group:[1-9]\d*$/.test(chat))target.hash=chat
+   if(location.hash==='#galaxy')location.replace(target)
+   else location.assign(target)
+   return
+ }
  if(!isOperatorPage(k)&&!['home','mood','turns','flow','memory','cost','ops','balance'].includes(k))k='home'
  window.whalePanels?.clear()
  operatorHost.hidden=!isOperatorPage(k)

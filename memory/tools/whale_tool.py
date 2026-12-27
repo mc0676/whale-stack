@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from group_delta import pilot_owner, trusted_qqs, read_group
 from quote_index import QuoteIndex
+from verified_evidence import enable_sources, sources
+import read_stats
 
 TURN_BYTES = 2400
 PAGE_BYTES = 1200
@@ -90,7 +92,9 @@ def current_day(db,scope,seq,qq,allowed,phrase='',mid=None):
             if phrase.casefold() in text.casefold() and allowed(scope,str(author),str(m),legacy) is True]
 
 
-def action(db, context, args, budget, allowed, rehearsal=None):
+def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
+    if refs is None:
+        refs={}
     scope,_,seq,sender = context
     src = db if rehearsal is None else rehearsal
     mid = str(args.get('mid',''))
@@ -139,7 +143,11 @@ def action(db, context, args, budget, allowed, rehearsal=None):
             matches=current_day(db,scope,seq,sender,allowed,mid=mid)
             if len(matches)==1:
                 idx.remember(matches[0][2],mid)
-        return idx.page(mid,seq+1,budget,size,args.get('offset',0)) or ''
+        answer=idx.page(mid,seq+1,budget,size,args.get('offset',0)) or ''
+        if answer:
+            key=db.execute('SELECT legacy FROM whale_quote WHERE scope=? AND mid=?',(scope,mid)).fetchone()
+            if key:refs['m:'+str(key[0])]=json.loads(answer)['text']
+        return answer
     if op in ('today','history'):
         offset=args.get('offset',0)
         phrase=args.get('phrase','')
@@ -186,6 +194,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
                 if size(encode({'rows':page+[brief],'next':n}))>budget:
                     break
                 page.append(brief)
+                refs['m:'+str(legacy)]=brief[-1]
                 cursor=n
             else:
                 cursor=None
@@ -203,11 +212,12 @@ def action(db, context, args, budget, allowed, rehearsal=None):
                     if size(encode({'rows':page+[brief],'next':cursor}))>budget:
                         break
                     page.append(brief)
+                    refs['m:'+str(bid)]=brief[-1]
                     if len(page)>=20:
                         break
         else:
-            for item in db.execute("""SELECT r.seq,r.message_id,r.user_id,r.ts,r.raw_text,m.id
-                FROM whale_scoped s JOIN memories m ON s.legacy=m.id JOIN g.messages r
+            for item in db.execute(f"""SELECT r.seq,r.message_id,r.user_id,r.ts,r.raw_text,m.id
+                FROM whale_scoped s JOIN memories m ON s.legacy=m.id JOIN {sources(db)} r
                 ON r.chat_id=s.scope AND r.seq=s.seq AND r.raw_text=m.content
                 WHERE s.scope=? AND r.chat_type='group' AND r.seq<? AND r.ts BETWEEN ? AND ?
                 AND m.source='chat:'||s.scope AND m.privacy=0 AND m.retired=0 AND m.is_active=1
@@ -220,6 +230,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
                 if size(encode({'rows':page+[brief],'next':n}))>budget:
                     break
                 page.append(brief)
+                refs['m:'+str(legacy)]=brief[-1]
                 cursor=n
             else:
                 cursor=None
@@ -267,6 +278,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
                     break
                 answer=candidate
                 entries.append(entry)
+                refs['m:'+str(mid)]=label
                 last_id=mid
             return answer if entries else ''
         if not re.fullmatch(r'group:[1-9][0-9]*', scope):
@@ -295,6 +307,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
                 break
             answer=candidate
             entries.append(entry)
+            refs[read_stats.version_ref(scope,e['key'],e['version'])]=label
         else:
             if entries:
                 final=encode(dict(rows=entries,next=page['next'],total=page['total']))
@@ -328,6 +341,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
             if size(encode(out+[entry]))>budget:
                 break
             out.append(entry)
+            refs['m:'+str(mid)]=txt
             if len(out)>=40:
                 break
         return encode(out) if out else ''
@@ -353,6 +367,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
         entry = {'summary':text,'refs':[e['mid'] for e in evidence]}
         if size(encode(out+[entry]))<=budget:
             out.append(entry)
+            refs[read_stats.version_ref(scope,record['key'],record['version'])]=text
     for hit in idx.related(qq,seq+1,phrase=phrase) if op=='person' or not out else ():
         entry = {'mid':hit['mid'],'ts':hit['ts']}
         if size(encode(out+[entry]))<=budget:
@@ -369,7 +384,7 @@ def action(db, context, args, budget, allowed, rehearsal=None):
     return encode(out) if out else ''
 
 
-def invoke(db, session, expected, args, allowed, now=None, rehearsal=None, *, diagnostic=False):
+def invoke(db, session, expected, args, allowed, now=None, rehearsal=None, *, diagnostic=False, turn_stamp=None):
     src = db if rehearsal is None else rehearsal
     db.execute('BEGIN IMMEDIATE')
     try:
@@ -385,14 +400,25 @@ def invoke(db, session, expected, args, allowed, now=None, rehearsal=None, *, di
         remaining = min(PAGE_BYTES,TURN_BYTES-used)
         if remaining<=0 or calls>=MAX_CALLS:
             return {'status':'limit_reached'} if diagnostic else ''
-        result = action(db,ctx,args,remaining,allowed,rehearsal)
+        refs={}
+        result = action(db,ctx,args,remaining,allowed,rehearsal,refs)
         if size(result)>remaining:
             raise ValueError('over budget')
         db.execute('INSERT OR REPLACE INTO whale_tool_usage VALUES(?,?,?,?,?)',
                    (scope,mid,used+size(result),calls+1,int(time.time())))
+        receipt=[]
+        if diagnostic and result and refs and rehearsal is None:
+            db.execute('SAVEPOINT stats')
+            try:
+                stamp=turn_stamp if scope=='bili:owner' and type(turn_stamp) is int else mid
+                receipt=read_stats.record(db,session,scope,stamp,refs)
+            except sqlite3.Error:
+                db.execute('ROLLBACK TO stats')
+            finally:
+                db.execute('RELEASE stats')
         db.commit()
         if diagnostic:
-            return {'status':'ok','text':result} if result else {'status':'empty'}
+            return {'status':'ok','text':result,**({'evidence':receipt} if receipt else {})} if result else {'status':'empty'}
         return result
     finally:
         if db.in_transaction:
@@ -404,6 +430,10 @@ def run():
     path=Path(os.environ.get('WHALE_MEMORY_DB') or Path(__file__).with_name('memory.db'))
     db = sqlite3.connect(path.resolve().as_uri()+'?mode=rw',uri=True,timeout=2)
     db.execute('ATTACH DATABASE ? AS g',(Path(req['gateway']).resolve().as_uri()+'?mode=ro',))
+    if req.get('v')==2 and req.get('op')=='usage':
+        return json.dumps({'used':read_stats.feedback(db,req['session'],req.get('receipts'))})
+    if req.get('op')=='run':
+        enable_sources(db)
     if req.get('v')==2 and req['op']=='anchor':
         now=int(time.time()*1000)
         if not 0 <= now-req['started'] <= 300000:
@@ -426,7 +456,7 @@ def run():
         return not db.execute("""SELECT 1 FROM g.messages WHERE chat_id=? AND message_id=?
             AND (is_bot IS NOT 0 OR (is_admin IS NOT 0 AND (is_admin IS NOT 1 OR CAST(user_id AS TEXT) IS NOT ? OR user_id IS NULL)))""",(scope,mid,pilot_owner(scope))).fetchone()
     if req.get('v')==2:
-        return json.dumps(invoke(db,req['session'],req['mid'],req['args'],allowed,diagnostic=True),ensure_ascii=False)
+        return json.dumps(invoke(db,req['session'],req['mid'],req['args'],allowed,diagnostic=True,turn_stamp=req.get('turnStamp')),ensure_ascii=False)
     return invoke(db,req['session'],req['mid'],req['args'],allowed)
 
 

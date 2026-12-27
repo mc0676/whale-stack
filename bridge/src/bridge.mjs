@@ -80,7 +80,9 @@ export class WhaleBridge {
     this.random = deps.random ?? Math.random;
     this.execHelper = deps.execHelper ?? null;
     this.logger = deps.logger ?? new GatewayLogger(cfg.logging);
-    this.storage = deps.storage ?? new GatewayStorage(cfg.storage.dbPath, cfg.storage);
+    this.storage = deps.storage ?? new GatewayStorage(cfg.storage.dbPath, {
+      ...cfg.storage, evidenceDb:process.env.WHALE_MEMORY_DB || cfg.memoryDbPath
+    });
     this.mediaDir = cfg.storage?.dbPath && cfg.storage.dbPath !== ':memory:'
       ? path.join(path.dirname(cfg.storage.dbPath), 'media')
       : null;
@@ -1126,8 +1128,8 @@ export class WhaleBridge {
         } catch { /* Missing metering must not hide scheduler health. */ }
         return send(200,{jobs,usage});
       }
-      if ((sub === '/console' || sub === '/debug') && req.method === 'GET') {
-        const page=studioPage();
+      if (['/console','/debug','/galaxy'].includes(sub) && req.method === 'GET') {
+        const page=studioPage(sub==='/galaxy');
         res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
           'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',
           'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"});
@@ -2179,6 +2181,8 @@ export class WhaleBridge {
     // 2. Non-message events (meta heartbeat, notices, requests) pass straight through,
     //    except poke notices targeting the bot, which merge into a single pseudo-message.
     if (msg.post_type !== 'message') {
+      if(msg.post_type==='notice' && msg.notice_type==='group_recall' && !this.cfg.behavior.dryRun)
+        this.storage.revokeEvidence?.('group:'+msg.group_id,msg.message_id);
       if (this.isPokeForBot(msg) && this.handlePokeNotice(msg)) {
         return;
       }

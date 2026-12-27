@@ -29,9 +29,10 @@ function manual(host){
     const item=make(line.startsWith('- ')?'li':line.startsWith('注意')?'strong':'p');
     const text=line.replace(/^- /,'');
     let start=0;
-    for(const match of text.matchAll(/\[([^\]]+)\]\(https:\/\/startiney\.top\/bridge\/console#([a-z]+)\)/g)){
-      const link=make('a',match[1]);link.href='#'+match[2];
-      link.onclick=e=>{e.preventDefault();document.dispatchEvent(new CustomEvent('whale-guide-page',{detail:match[2]}))};
+    for(const match of text.matchAll(/\[([^\]]+)\]\(https:\/\/startiney\.top\/bridge\/(?:console#([a-z]+)|(galaxy))\)/g)){
+      const dest=match[2]||match[3];
+      const link=make('a',match[1]);link.href=dest==='galaxy'?'./galaxy':'#'+dest;
+      link.onclick=e=>{e.preventDefault();document.dispatchEvent(new CustomEvent('whale-guide-page',{detail:dest}))};
       item.append(text.slice(start,match.index),link);
       start=match.index+match[0].length;
     }
@@ -87,7 +88,7 @@ async function show(host,view,chatId){
     const data=await res.json();
     if(current!==owner)return;
     note.textContent=view==='galaxy'
-      ? '当前群可见记忆 '+data.count+' / '+data.total+' 条，最多 500 条。编号仅本次有效，时间按版本入库计算。亮度和计数来自每条记录的去重关联证据，记录间可能共用证据。'
+      ? '本群长期记录 '+data.count+' / '+data.total+' 条 · 当天及近期回顾 '+data.nodes.filter(n=>n.scope==='当天记忆').length+' 条 · 未完事项 '+data.nodes.filter(n=>n.scope==='未完事项').length+' 条。按来源域筛选。编号仅本次有效，使用次数按回答匹配估计，关联证据可能共用。'
       : '全部渠道 · 近 24 小时最多 256 个留存回合。未连续采集覆盖时段，缺失的价格和工具明细不会估算。';
     owner.instance=(view==='galaxy'?galaxy:health)(root,data);
   }catch{

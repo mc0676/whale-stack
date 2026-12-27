@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>记忆星图 · 鲸栈</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#090f19;color:#e2ecf6;font:15px/1.6 system-ui,sans-serif}
+main,header{width:min(100%,1680px);padding:16px 3vw;margin:auto}header,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid #213348}h1{font-size:21px;margin:0 auto 0 0}a{color:#8ae1d4;text-decoration:none}
+select,button{background:#132234;color:inherit;border:1px solid #375367;border-radius:8px;padding:8px;font:inherit;max-width:100%}
+button{cursor:pointer}button:hover{border-color:#7de7d7}p{color:#a3bad0}#viewer{min-width:0}main{padding-top:0}
+@media(max-width:600px){nav{width:100%}select{min-width:0;flex:1}main,header{padding-left:10px;padding-right:10px}}
+</style></head><body>
+<header><h1>记忆星图</h1><a href="./console#home">返回首页</a><a href="./console#guide">使用指南</a>
+<nav><label for="scope">当前群</label><select id="scope"></select><button id="reload">刷新</button></nav></header>
+<main><div id="viewer" aria-live="polite">正在读取可见群…</div></main>
+<!--operator-panels-->
+<script>
+const scope=document.getElementById('scope'),viewer=document.getElementById('viewer');
+const query=new URLSearchParams(location.search),token=query.get('access_token');
+function show(){
+  window.whalePanels.clear();
+  if(!scope.value){viewer.textContent='还没有可选群会话。';return}
+  window.whalePanels.show(viewer,'galaxy',scope.value)
+}
+async function init(){
+  const result=await fetch('./debug/targets',{cache:'no-store',redirect:'error',headers:token?{Authorization:'Bearer '+token}:{}});
+  if(!result.ok||!window.whalePanels)throw Error();
+  const {groups}=await result.json();
+  for(const group of groups){
+    const id=String(group.id).replace(/^group:/,'');
+    if(!/^[1-9]\d*$/.test(id))continue;
+    scope.add(new Option(group.name||'群 · '+id.slice(-4),'group:'+id))
+  }
+  const selected=location.hash.slice(1);
+  if(selected&&Array.from(scope.options).some(o=>o.value===selected))scope.value=selected;
+  if(token)for(const a of document.querySelectorAll('a')){
+    const u=new URL(a.href);u.searchParams.set('access_token',token);a.href=u.href
+  }
+  scope.onchange=()=>{history.replaceState(null,'','#'+scope.value);show()};
+  document.getElementById('reload').onclick=show;show()
+}
+window.addEventListener('pageshow',e=>{if(e.persisted)show()});
+init().catch(()=>{viewer.textContent='无法打开星图，请重新登录首页。'})
+</script></body></html>

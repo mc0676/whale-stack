@@ -1,5 +1,6 @@
 """One reviewed QQ group delta at a time. No scheduler or implicit retries."""
 import hashlib
+from verified_evidence import sources
 import os
 import json
 import re
@@ -46,6 +47,8 @@ def memory_body(db,scope,text):
         return text
     bots=db.execute('''SELECT DISTINCT CAST(user_id AS TEXT) FROM g.messages
         WHERE chat_id=? AND chat_type='group' AND is_bot=1 LIMIT 2''',(scope,)).fetchall()
+    if not bots and db.execute("SELECT 1 FROM g.sqlite_master WHERE name='whale_source_bots'").fetchone():
+        bots=db.execute("SELECT bot FROM g.whale_source_bots WHERE scope=? LIMIT 2",(scope,)).fetchall()
     if len(bots)!=1 or bots[0][0]!=match[1]:
         return text
     return text[match.end():].strip()
@@ -221,7 +224,7 @@ def visible(db, scope, qq, allowed, limit=2):
 
 def authorized(db, scope, e):
     """Caller binds g to the real gateway DB. Revoked source invalidates derived reads."""
-    return db.execute("""SELECT 1 FROM memories m JOIN g.messages r
+    return db.execute(f"""SELECT 1 FROM memories m JOIN {sources(db)} r
        ON m.source='chat:'||r.chat_id AND m.content=r.raw_text
        WHERE m.id=? AND m.privacy=0 AND m.retired=0 AND m.is_active=1
        AND r.chat_type='group' AND r.chat_id=? AND r.seq=? AND r.ts=?

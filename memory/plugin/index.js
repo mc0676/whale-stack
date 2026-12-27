@@ -257,7 +257,15 @@ function chatIdOfKey(key) {
 }
 
 export function apply(ctx, rawConfig = {}) {
-  const bindMemory = registerMemory(ctx, DSH_HOME, process.env.WHALE_GATEWAY_DB || path.join(HOME,'whale-gateway','data','gateway.db'), undefined, rawConfig)
+  const manual=new WeakMap()
+  const bindMemory = registerMemory(ctx, DSH_HOME, process.env.WHALE_GATEWAY_DB || path.join(HOME,'whale-gateway','data','gateway.db'), undefined, rawConfig,
+    (agent,hits,confirm)=>{
+      const p=manual.get(agent)
+      if(p && p.session===agent.session?.id){
+        p.confirm=confirm
+        p.hits.push(...hits.slice(0,Math.max(0,128-p.hits.length)))
+      }
+    })
   const cfg = { bridgeUrl: 'http://127.0.0.1:3010/bridge', accessToken: '', ...rawConfig };
   const base = String(cfg.bridgeUrl).replace(/\/+$/, '');
   const skipStrangerPriv = cfg.skipStrangerPrivateRecall ?? (process.env.WHALE_SKIP_STRANGER_PRIVATE_RECALL === '1')
@@ -315,6 +323,7 @@ export function apply(ctx, rawConfig = {}) {
     bindMemory(agent,mid)
 
     const cleanedQuery = built.cleaned || cleanRecallQuery(query)
+    if(agent)manual.set(agent,{session:agent.session?.id,turn,hits:[],queryTokens:extractRecallTokens(cleanedQuery||'')})
     const chatForSkip = chatIdOfKey(key)
     if (!cleanedQuery || cleanedQuery.length < RECALL_MIN_QUERY) {
       if (key) recallBySession.delete(key)
@@ -370,13 +379,21 @@ export function apply(ctx, rawConfig = {}) {
     ctx.effect(() => ctx.on('agent/turn-stopping', ({ agent, turn }) => {
       const key = String((agent && agent.session && agent.session.id) || (agent && agent.id) || '')
       const pend = pendingUsedBySession.get(key)
-      if (!pend || pend.turn !== turn) return
-      pendingUsedBySession.delete(key)
+      const tool=manual.get(agent)
+      const active=tool && tool.turn===turn && tool.session===agent?.session?.id
+      if(active)manual.delete(agent)
+      const auto=pend && pend.turn===turn
+      if(!auto && !(active && tool.hits.length))return
+      if(auto)pendingUsedBySession.delete(key)
       try {
         const last = agent?.session?.deriveMessages?.()?.at?.(-1)
         if (last?.role === 'assistant' && Array.isArray(last.content)) {
           const replyText = last.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
-          const matched = detectUsedMemoryIds(pend.hits, replyText, pend.queryTokens)
+          if(active && tool.hits.length){
+            const used=detectUsedMemoryIds(tool.hits,replyText,tool.queryTokens)
+            if(used.length)void tool.confirm(used)
+          }
+          const matched = auto ? detectUsedMemoryIds(pend.hits, replyText, pend.queryTokens) : []
           if (matched.length) {
             markMemoryIds('mark-used', matched)
             ctx.logger?.info?.('[whale-memory] 命中复用 ' + matched.map(id => '#' + id).join(','))

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 
 const DEFAULT_MODE = { at: true, keyword: true, random: true };
 
@@ -9,6 +10,7 @@ export class GatewayStorage {
     this.dbPath = dbPath;
     this.formationLedger = opts.formationLedger ?? process.env.WHALE_FORMATION_LEDGER;
     this.maxMessagesPerChat = opts.maxMessagesPerChat ?? 1000;
+    this.evidenceDb = opts.evidenceDb;
     this.maxMessageAgeDays = opts.maxMessageAgeDays ?? 14;
     this.annotationTtlMs = opts.annotationTtlMs ?? 300_000;
     if (dbPath !== ':memory:') {
@@ -22,6 +24,14 @@ export class GatewayStorage {
 
   initSchema() {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS whale_evidence(
+        seq INTEGER PRIMARY KEY,scope TEXT NOT NULL,mid TEXT NOT NULL,author TEXT NOT NULL,
+        stamp INTEGER NOT NULL,admin INTEGER NOT NULL,fingerprint TEXT NOT NULL,
+        UNIQUE(scope,mid));
+      CREATE TABLE IF NOT EXISTS whale_revoked(
+        scope TEXT NOT NULL,mid TEXT NOT NULL,PRIMARY KEY(scope,mid));
+      CREATE TABLE IF NOT EXISTS whale_source_bots(
+        scope TEXT NOT NULL,bot TEXT NOT NULL,PRIMARY KEY(scope,bot));
       CREATE TABLE IF NOT EXISTS messages (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         chat_type TEXT NOT NULL,
@@ -578,8 +588,55 @@ export class GatewayStorage {
     }
   }
 
+  revokeEvidence(scope,mid) {
+    if(!/^group:[1-9]\d*$/.test(scope)||!/^[-]?\d+$/.test(String(mid)))return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      this.db.prepare('INSERT OR IGNORE INTO whale_revoked VALUES(?,?)').run(scope,String(mid));
+      this.db.prepare('DELETE FROM whale_evidence WHERE scope=? AND mid=?').run(scope,String(mid));
+      this.db.prepare('DELETE FROM messages WHERE chat_id=? AND message_id=?').run(scope,String(mid));
+      this.db.exec('COMMIT');
+    }catch(e){this.db.exec('ROLLBACK');throw e}
+  }
+
+  expireMessages(cutoff,now) {
+    const memory=new DatabaseSync(this.evidenceDb,{readOnly:true});
+    try{
+      memory.exec('PRAGMA busy_timeout=1000; BEGIN');
+      const proof=memory.prepare(`SELECT q.fingerprint FROM whale_quote q
+        JOIN whale_scoped s ON s.legacy=q.legacy AND s.scope=q.scope AND s.seq=q.seq
+        JOIN memories m ON m.id=q.legacy AND m.source='chat:'||q.scope
+        WHERE q.scope=? AND q.mid=? AND q.seq=? AND q.author=? AND q.stamp=?
+        AND m.privacy=0 AND m.is_active=1 AND m.retired=0`);
+      const save=this.db.prepare('INSERT OR IGNORE INTO whale_evidence VALUES(?,?,?,?,?,?,?)');
+      this.db.exec('BEGIN IMMEDIATE');
+      try{
+        this.db.exec(`INSERT OR IGNORE INTO whale_source_bots
+          SELECT DISTINCT chat_id,CAST(user_id AS TEXT) FROM messages
+          WHERE chat_type='group' AND is_bot=1 AND user_id IS NOT NULL`);
+        for(const r of this.db.prepare(`SELECT seq,chat_id,message_id,user_id,ts,is_admin,raw_text
+          FROM messages WHERE ts<? AND chat_type='group' AND is_bot=0 AND message_id IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM whale_revoked WHERE scope=chat_id AND mid=message_id)`).iterate(cutoff)){
+          const q=proof.get(r.chat_id,r.message_id,r.seq,r.user_id,r.ts);
+          if(q && q.fingerprint===createHash('sha256').update(r.raw_text).digest('hex'))
+            save.run(r.seq,r.chat_id,r.message_id,r.user_id,r.ts,r.is_admin,q.fingerprint);
+        }
+        const remove=this.db.prepare('DELETE FROM whale_evidence WHERE seq=?');
+        for(const a of this.db.prepare('SELECT * FROM whale_evidence').all()){
+          if(proof.get(a.scope,a.mid,a.seq,a.author,a.stamp)?.fingerprint!==a.fingerprint)remove.run(a.seq);
+        }
+        this.db.prepare('DELETE FROM messages WHERE ts < ?').run(cutoff);
+        this.db.prepare('DELETE FROM turn_annotations WHERE expires_at < ?').run(now);
+        this.db.exec('COMMIT');
+      }catch(e){this.db.exec('ROLLBACK');throw e}
+    }finally{memory.close()}
+  }
+
   prune(now = Date.now()) {
     const cutoffSec = Math.floor(now / 1000) - this.maxMessageAgeDays * 86_400;
+    if(this.evidenceDb){
+      return this.expireMessages(cutoffSec,now);
+    }
     this.db.prepare('DELETE FROM messages WHERE ts < ?').run(cutoffSec);
     this.db.prepare('DELETE FROM turn_annotations WHERE expires_at < ?').run(now);
     const pins = this.pendingEvidence();

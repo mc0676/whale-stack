@@ -58,7 +58,7 @@ async function studio(page) {
     const r=route.request(), url=new URL(r.url());
     if(url.origin!=='http://offline.test')return route.abort();
     const path=url.pathname.slice('/bridge/'.length);
-    if(path==='console')return route.fulfill({contentType:'text/html; charset=utf-8',body:studioPage(),
+    if(path==='console'||path==='galaxy')return route.fulfill({contentType:'text/html; charset=utf-8',body:studioPage(path==='galaxy'),
       headers:{'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"}});
     if(path==='operator/panels'){
       const {view,chatId}=r.postDataJSON();
@@ -82,6 +82,14 @@ async function studio(page) {
     for(const [name,selector] of [['health','.whd-root'],['galaxy','.wmg-root']]){
       await page.locator('#nav [data-page='+name+']').click();
       await page.locator(selector).waitFor();
+      if(name==='galaxy'){
+        assert.equal(new URL(page.url()).pathname,'/bridge/galaxy');
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+        await page.getByText('返回首页',{exact:true}).click();
+        await page.locator('#targets button').first().waitFor({state:'attached'});
+        await page.locator('#nav [data-page=health]').waitFor();
+        continue;
+      }
       await page.locator('#closePanelModal').click();
       await page.locator(selector).waitFor({state:'detached'});
     }
@@ -100,8 +108,8 @@ async function studio(page) {
   const pending=page.waitForRequest(r=>r.url().endsWith('/operator/panels'));
   await page.locator('#nav [data-page=galaxy]').click();
   await pending;
-  await page.keyboard.press('Escape');
-  await page.locator('#panelModal').waitFor({state:'hidden'});
+  await page.getByText('返回首页',{exact:true}).click();
+  await page.locator('#targets button').first().waitFor({state:'attached'});
   await page.locator('#nav [data-page=health]').click();
   await page.locator('.whd-root').waitFor();
   release();
