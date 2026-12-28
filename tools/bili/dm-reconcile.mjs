@@ -3,7 +3,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { persist } from './plugin/poll-runtime.js'
+
+async function loadPersist() {
+  for (const rel of ['./plugin/poll-runtime.js', './lib/poll-runtime.js']) {
+    try {
+      const mod = await import(rel)
+      if (typeof mod.persist === 'function') return mod.persist
+    } catch {}
+  }
+  throw Error('poll-runtime.js not found')
+}
 
 /**
  * Read-only reconciliation of pending Bilibili DM handoffs against gateway.db.
@@ -88,7 +97,7 @@ export function reconcilePendingWithGateway(pendingState, dbPath, { windowMs = 6
   }
 }
 
-function main() {
+async function main() {
   const args = process.argv.slice(2)
   const action = args[0] || 'status'
   const key = args[1]
@@ -126,6 +135,7 @@ function main() {
       if (matched.length !== 1) throw Error('no unique pending handoff')
       matched[0].phase = action === 'confirm-received' ? 'accepted' : 'ready'
       if (matched[0].phase === 'accepted') matched[0].text = ''
+      const persist = await loadPersist()
       persist(file, state)
       console.log(matched[0].phase)
     } finally {
@@ -135,5 +145,5 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main()
+  await main()
 }
