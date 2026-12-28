@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
-import { isCommandText } from './conversation-day.mjs';
+import { logicalDayKey, logicalDayStart, isCommandText } from './shared-utils.mjs';
+
+export { logicalDayKey as dayKeyOf };
 
 const bytes = (s) => Buffer.byteLength(String(s || ''), 'utf8');
 
@@ -28,10 +30,8 @@ function clipText(str, maxChars) {
   return s.length > maxChars ? s.slice(0, maxChars - 1) + '…' : s;
 }
 
-// 凌晨 04:00 CST 日切键，与 DayMemory / ConversationDay 保持一致
-export function dayKeyOf(tsSec) {
-  return Math.floor((Number(tsSec) + 14400) / 86400);
-}
+// 凌晨 04:00 CST 日切键，统一自 shared-utils.mjs
+const dayKeyOf = logicalDayKey;
 
 export function parseDigestJson(out) {
   if (out?.json && typeof out.json === 'object') return out.json;
@@ -237,7 +237,7 @@ export class DayDigest {
     if (!this.runLlm || !chatId) return { ok: false, skipped: 'disabled' };
     const nowSec = Math.floor(now / 1000);
     const dk = dayKeyOf(nowSec);
-    const dayStartSec = dk * 86400 - 14400;
+    const dayStartSec = logicalDayStart(dk);
     this.prune(nowSec);
 
     const prev = this.db.prepare('SELECT * FROM day_digests WHERE day_key = ? AND chat_id = ?').get(dk, chatId);
@@ -304,7 +304,7 @@ export class DayDigest {
       maxTokens: 260,
       retry: 2,
       timeout: 15,
-    }, `digest-${chatId}-${now}`);
+    }, { origin: 'day_digest', turnId: `digest-${chatId}-${now}`, chatId });
 
     const parsed = out?.ok ? parseDigestJson(out) : null;
     if (!out?.ok || !parsed) {
@@ -353,7 +353,7 @@ export class DayDigest {
     if (!this.runLlm) return { ok: false, error: 'llm disabled', results: [] };
     const nowSec = Math.floor(now / 1000);
     const dk = dayKeyOf(nowSec);
-    const dayStartSec = dk * 86400 - 14400;
+    const dayStartSec = logicalDayStart(dk);
     this.prune(nowSec);
 
     const chats = this.db.prepare(

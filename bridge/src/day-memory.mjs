@@ -18,6 +18,7 @@ export function isTrustedPrivate(scope) {
 }
 
 import { DatabaseSync } from 'node:sqlite';
+import { logicalDayKey, logicalDayStart } from './shared-utils.mjs';
 
 // The gateway authenticates the conversation. The host cannot supply another scope.
 export class DayMemory {
@@ -39,9 +40,8 @@ export class DayMemory {
     const isGroup=/^group:[1-9]\d*$/.test(scope);
     const isPriv=isTrustedPrivate(scope);
     if ((!isGroup && !isPriv) || !current.seq || !Number.isSafeInteger(maxBytes) || maxBytes<=0) return [];
-    const day=ts=>Math.floor((ts+14400)/86400);
-    if (day(current.ts)!==day(Math.floor(now/1000))) return [];
-    const start=day(current.ts)*86400-14400;
+    if (logicalDayKey(current.ts)!==logicalDayKey(Math.floor(now/1000))) return [];
+    const start=logicalDayStart(logicalDayKey(current.ts));
     const blocked=new Set([...exclude,reply,current.message_id].map(String));
     try {
       const memory=this.getStore();

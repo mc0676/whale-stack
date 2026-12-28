@@ -97,13 +97,15 @@ export function galaxySnapshot(page,now=Date.now()){
   return {version:1,asOf:now,nodes,edges,total:page.total,count:page.entries.length};
 }
 
+import { logicalDayKey } from './shared-utils.mjs';
+
 export async function panelRequest(bridge,body,read=memoryAdmin){
   if(body?.view==='health')return healthSnapshot(bridge,Date.now(),body.days);
   if(body?.view!=='galaxy'||typeof body.chatId!=='string'||!/^group:[1-9]\d*$/.test(body.chatId))return null;
   const snapshot=galaxySnapshot(await read({action:'list',chatId:body.chatId,graph:true}));
   const db=bridge.storage?.db;
   if(!db)return snapshot;
-  const day=Math.floor((snapshot.asOf/1000+14400)/86400);
+  const day=logicalDayKey(snapshot.asOf/1000);
   const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
   if(tables.has('day_digests')){
     for(const r of db.prepare("SELECT day_key,summary,updated_at FROM day_digests WHERE chat_id=? AND chat_type='group' AND day_key BETWEEN ? AND ? AND length(summary)>0 ORDER BY day_key DESC").all(body.chatId,day-2,day)){

@@ -319,7 +319,7 @@ export function deriveSceneTag(chatType, isAdmin, reason = '') {
     return isAdmin ? 'private-owner' : 'private-stranger';
   }
   if (reason === 'at' || reason === 'reply' || reason === 'reply_bot') return 'group-at';
-  if (reason === 'random_poke') return 'group-random';
+  if (reason === 'random_poke' || reason === 'wake_gate') return 'group-random';
   if (reason === 'admin_slash_cmd') return 'admin-command';
   return 'group-keyword'; // keyword:*, admin_id_wake, probe_bait_rewrite
 }

@@ -1,7 +1,8 @@
 import { pilotOwner, trustedQQs } from './day-memory.mjs'
 import { formatSpeaker } from './turn-context.mjs'
+import { logicalDayKey as day, logicalDayStart, isCommandText } from './shared-utils.mjs'
+export { isCommandText }
 // The gateway keeps references only. Never copy a transcript into a second prompt store.
-const day=ts=>Math.floor((ts+14400)/86400)
 const number=x=>/^[1-9]\d*$/.test(String(x))
 const bytes=s=>Buffer.byteLength(s,'utf8')
 
@@ -40,13 +41,6 @@ export function fitDayRow(fields,limit){
     prefix+=ch
   }
   return bytes(prefix.trim())>=24 ? head+prefix+suffix : null
-}
-const CMD_PREFIX_RE = /^\/(?:new|clear|reset|help|compact|status|[a-z][a-z0-9_-]{1,20})(?:\s|$)/i
-const WHALE_CMD_RE = /^鲸\s*(?:潜水|下潜|巡游|上浮|漂流|洄游|换气|声呐|状态|命令|全权|放权|解锁|完全权限|收权|沙箱|锁回|限权|关权|关闭全权|全权关闭|全权关|dive|cruise|drift|toggle|reset|sonar|help|full|sandbox)(?:\s|$)/i
-
-export function isCommandText(s) {
-  const t = String(s || '').trim()
-  return Boolean(t && (CMD_PREFIX_RE.test(t) || WHALE_CMD_RE.test(t)))
 }
 
 export function extractTerms(s) {
@@ -88,7 +82,7 @@ export class ConversationDay {
         .run(String(bot),row.chat_id,row.seq,row.ts,JSON.stringify(ids))
     }
     if(this.lastDay!==day(row.ts)){
-      const start=day(row.ts)*86400-14400
+      const start=logicalDayStart(day(row.ts))
       this.db.prepare('DELETE FROM whale_seen WHERE stamp<?').run(start)
       this.db.prepare('DELETE FROM whale_day_targets WHERE stamp<?').run(start)
       this.db.prepare('DELETE FROM whale_participation WHERE stamp<?').run(start)
@@ -163,7 +157,7 @@ export class ConversationDay {
     if(!group && !isBili && chat!=='private:'+current.user_id)return empty
     const ownerSet=new Set((ownerQQs||[]).map(String).filter(Boolean))
     const isOwnerPriv=(current.chat_type==='private'&&ownerSet.has(String(current.user_id)))||chat==='bili:owner'
-    const start=day(current.ts)*86400-14400
+    const start=logicalDayStart(day(current.ts))
     let data
     if(isOwnerPriv){
       const privChats=[...new Set(['bili:owner',...[...ownerSet].map(q=>`private:${q}`)])]

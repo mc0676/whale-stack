@@ -1,14 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
+import { calendarDayKey } from './shared-utils.mjs';
 
 export function readBudget(now=Date.now()) {
-  const file=process.env.WHALE_BUDGET_DB;
+  const file=process.env.WHALE_BUDGET_DB || process.env.WHALE_JUDGE_BUDGET_DB;
   if(!file)return {state:'not-configured'};
   let db;
   try {
     db=new DatabaseSync(file,{readOnly:true});
     db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100');
-    const day=Math.floor((now/1000+28800)/86400);
-    const policy=JSON.parse(process.env.WHALE_BUDGET_POLICY||'{}');
+    const day=calendarDayKey(now/1000);
+    const policy=JSON.parse(process.env.WHALE_BUDGET_POLICY || process.env.WHALE_JUDGE_BUDGET_POLICY || '{}');
     const stats=db.prepare(`SELECT origin, count(*) calls, sum(input) input, sum(output) output,
        sum(micro_cny) charge,sum(CASE WHEN settled=0 THEN micro_cny ELSE 0 END) reserved,
        sum(CASE WHEN settled=0 THEN 1 ELSE 0 END) pending

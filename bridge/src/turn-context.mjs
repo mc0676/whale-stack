@@ -77,7 +77,7 @@ export function groupReplyHint(reason, kind) {
     return '明确点名，请给一条可见回复，连发合并答；明确要求不回复时尊重';
   if (reason?.startsWith('keyword:'))
     return '若在叫你或向你提问，请直接回应，连发合并答；只是谈到你可沉默';
-  if (reason==='attention'||reason==='random_poke') return '可沉默';
+  if (reason==='attention'||reason==='random_poke'||reason==='wake_gate') return '可沉默';
   return '';
 }
 

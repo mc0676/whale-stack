@@ -145,7 +145,7 @@ export class Control {
   }
   decide(chat,mid,trig){
     if(!mid)return
-    this.decisions.set(chat+'/'+mid,{reason:trig.reason||'未唤醒',triggered:!!trig.triggered,auto:!!trig.randomPoke||trig.reason==='attention'})
+    this.decisions.set(chat+'/'+mid,{reason:trig.reason||'未唤醒',triggered:!!trig.triggered,auto:!!trig.randomPoke||trig.reason==='attention'||trig.reason==='wake_gate'})
     if(this.decisions.size>1500)this.decisions.delete(this.decisions.keys().next().value)
   }
   values(actor){
@@ -212,7 +212,7 @@ export class Control {
     if(!trace||this.recent.has(trace))return
     const d=this.decisions.get(chat+'/'+mid)
     const t={trace,chat,mid:String(mid),sid,at:Date.now(),version:this.version,reason:reason||d?.reason,actor,
-      auto:d?.auto||['random_poke','attention'].includes(reason),status:'已准备',replies:[],changes:{},
+      auto:d?.auto||['random_poke','attention','wake_gate'].includes(reason),status:'已准备',replies:[],changes:{},
       introspect:'',
       values:this.values(actor),peerValues:this.peerValues(actor),labels:Object.fromEntries(this.dims.map(d=>[d.id,d.name])),
       sections:Object.fromEntries(['sceneProfile','annotationText','direct','background','dayText'].map(k=>[k,sections[k]]))}
@@ -268,6 +268,7 @@ export class Control {
     if(Object.hasOwn(outcome,body.outcome))t.status=outcome[body.outcome]
     else if(!t.replies.length&&!t.confirmedAt&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
     this.saveTurn(t)
+    this.b?.wakePipeline?.recordCoreOutcome(t.chat,t.mid,t.replies.length>0||Boolean(t.confirmedAt))
   }
   hasActiveTurn(chat, now = Date.now()) {
     const run = this.recent.get(this.running.get(chat));

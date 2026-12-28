@@ -5,7 +5,6 @@ import path from 'node:path'
 import os from 'node:os'
 import {DatabaseSync} from 'node:sqlite'
 import {archive, readArchive} from '../src/private-replay.mjs'
-import {CapabilityRoutes} from '../src/capability-routes.mjs'
 import {readBudget} from '../src/budget-view.mjs'
 
 function temporary(t,...keys){
@@ -31,21 +30,8 @@ test('replay is opt-in, isolates keys, and redacts credential fields',t=>{
   assert.equal(readArchive('a',2).events.length,0)
 })
 
-test('automatic routing requires catalog membership and expires per chat',()=>{
-  const catalog=['general','media','bili'].map(model=>({provider:'test',model}))
-  const [general,media,bili]=catalog
-  assert.equal(new CapabilityRoutes().choose('a',catalog,0),null)
-  const routes=new CapabilityRoutes({enabled:true,general,media,bili})
-  routes.turns.set('a',{kind:'media',now:1})
-  assert.equal(routes.choose('a',[general],1),null)
-  assert.equal(routes.choose('a',catalog,1).model,'media')
-  assert.equal(routes.choose('b',catalog,1).model,'general')
-  assert.equal(routes.choose('bili-owner',catalog,1).model,'bili')
-  assert.equal(routes.choose('a',catalog,300001).model,'general')
-})
-
 test('budget view separates local days and pending charges without writing',t=>{
-  const root=temporary(t,'WHALE_BUDGET_DB','WHALE_BUDGET_POLICY')
+  const root=temporary(t,'WHALE_BUDGET_DB','WHALE_BUDGET_POLICY','WHALE_JUDGE_BUDGET_DB','WHALE_JUDGE_BUDGET_POLICY')
   assert.equal(readBudget().state,'not-configured')
   const file=path.join(root,'ledger.db')
   process.env.WHALE_BUDGET_DB=file
@@ -62,4 +48,7 @@ test('budget view separates local days and pending charges without writing',t=>{
   assert.equal(view.entries[0].pending,1)
   assert.equal(view.trend.length,2)
   assert.equal(view.trend[1].tokens,12)
+  delete process.env.WHALE_BUDGET_DB
+  process.env.WHALE_JUDGE_BUDGET_DB=file
+  assert.equal(readBudget(midnight).entries[0].charge,9)
 })

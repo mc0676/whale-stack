@@ -8,7 +8,7 @@ import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import { cameraCommand, gatewayCamera } from './whale-media.mjs';
-import { spawn, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 
 import { WebSocketServer, WebSocket } from 'ws';
@@ -21,17 +21,16 @@ import { resolveQuote, segmentCounts } from './quoted-media.mjs';
 import { DayMemory, pilotOwner, trustedQQs } from './day-memory.mjs';
 import { ConversationDay } from './conversation-day.mjs';
 import { DayDigest, dayKeyOf } from './day-digest.mjs';
-import { groupWindowDecision, groupWindowPolicy } from './group-window.mjs';
-import { readBudget } from './budget-view.mjs';
+import { groupWindowDecision } from './group-window.mjs';
 import { archive, readArchive } from './private-replay.mjs';
 import { STATIC_CONTEXT_SECTIONS } from '../adapters/dsh-bridge-context/index.js';
 import { memoryAdmin } from './memory-admin.mjs';
 import { panelProxy, panelRequest, studioPage } from './operator-panels.mjs';
-import { CapabilityRoutes } from './capability-routes.mjs';
+import { SmallLlmClient } from './small-llm.mjs';
+import { WakePipeline } from './wake-pipeline.mjs';
+import { handleOperatorRoutes } from './http-routes.mjs';
 import {
   parseCommand,
-  evaluateTrigger,
-  checkProbeBait,
   deriveSceneTag,
   RepeatDetector,
   sanitizeNick,
@@ -116,7 +115,28 @@ export class WhaleBridge {
     this.control=new Control(this);
     this.mood.onDelta=(dim,before,after,why,scope)=>this.control.change(this.judgeTrace,dim,before,after,why,scope);
     this.attention = new Attention(this.storage.db);
-    this.capabilities=new CapabilityRoutes(cfg.capabilityRoutes);
+    this.smallLlm = deps.smallLlm ?? new SmallLlmClient({
+      llmPath: this.runtimePaths.llmPath,
+      logger: this.logger,
+      now: this.now,
+    });
+    this.wakePipeline = new WakePipeline({
+      attention: this.attention,
+      smallLlm: this.smallLlm,
+      now: this.now,
+      random: this.random,
+      hasActiveTurn: (chatId, nowMs) => Boolean(this.control?.hasActiveTurn?.(chatId, nowMs)),
+      logger: this.logger,
+      onWake: async (item) => {
+        this.control.decide(item.meta.chatId, item.meta.messageId, {
+          triggered: true,
+          randomPoke: false,
+          reason: item.meta.triggerReason,
+        });
+        this.storage.markTriggered(item.meta.chatId, item.meta.messageId);
+        await this.deliverItem(item, { mergedCount: 1, queueWaitMs: 0 });
+      },
+    });
     this.turnTrace = new TurnTrace();
     // Optional, short-lived handoff for an operator-initiated gateway restart.
     // Only accept a short-lived, locally owned metadata handoff.
@@ -318,6 +338,7 @@ export class WhaleBridge {
     if (this.sceneRefreshTimer) clearInterval(this.sceneRefreshTimer);
     if (this.sceneWarmupTimer) clearTimeout(this.sceneWarmupTimer);
     this.queue.stop();
+    this.wakePipeline?.stop();
 
     for (const [echo, p] of this.pendingBridgeCalls) {
       clearTimeout(p.timer);
@@ -488,49 +509,17 @@ export class WhaleBridge {
         }catch{return send(409,{error:'check version, source visibility and configuration'})}
       }
 
-      if (sub === '/status' && req.method === 'GET') {
-        const dbStats = this.storage.stats();
-        const mem = process.memoryUsage();
-        const cpu=process.cpuUsage();
-        const host={
-          cpuCount:os.cpus().length,load:os.loadavg(),uptimeSec:Math.floor(os.uptime()),
-          totalMb:Math.round(os.totalmem()/1048576),freeMb:Math.round(os.freemem()/1048576),
-          processCpuMs:Math.round((cpu.user+cpu.system)/1000),
-          heapTotalMb:Math.round(mem.heapTotal/1048576),
-          externalMb:Math.round(mem.external/1048576)
-        };
-        try {
-          const path=this.cfg.storage.dbPath;
-          const disk=fs.statfsSync(path);
-          host.diskMb=Math.round(disk.blocks*disk.bsize/1048576);
-          host.diskFreeMb=Math.round(disk.bavail*disk.bsize/1048576);
-          host.dbBytes=fs.statSync(path).size;
-          host.walBytes=fs.statSync(path+'-wal',{throwIfNoEntry:false})?.size??0;
-        } catch { /* An in-memory gateway has no database volume. */ }
-        return send(200, {
-          ok: true,
-          host,
-          uptimeSec: Math.floor((this.now() - this.startedAt) / 1000),
-          dryRun: this.cfg.behavior.dryRun,
-          botQQ: this.botQQ,
-          upstream: {
-            url: this.cfg.upstream.url,
-            connected: this.upstreamConnected,
-            lastFrameAgeMs: this.lastUpstreamFrameAt ? this.now() - this.lastUpstreamFrameAt : null,
-          },
-          downstream: {
-            primaryConnected: Boolean(this.primary && this.primary.readyState === WebSocket.OPEN),
-            taps: this.taps.size,
-            offlineBufferedChats: this.offlineBuffer.size,
-          },
-          queue: this.queue.depth(),
-          storage: dbStats,
-          counters: this.counters,
-          memoryMb: {
-            rss: Math.round(mem.rss / 1048576),
-            heapUsed: Math.round(mem.heapUsed / 1048576),
-          },
-        });
+      if (await handleOperatorRoutes(this, {
+        req,
+        sub,
+        url,
+        send,
+        readJsonBody,
+        defaultModelCatalog: DEFAULT_MODEL_CATALOG,
+        parseTargetNames,
+        collectTargetUsage,
+      })) {
+        return;
       }
 
       if(sub==='/studio' && req.method==='GET'){
@@ -921,42 +910,6 @@ export class WhaleBridge {
         return send(200, this.storage.exportMessages({ sinceSeq, limit, excludeBot }));
       }
 
-      if (sub === '/model-route' && req.method === 'GET') {
-        const chatId = url.searchParams.get('chatId') || '';
-        if (!chatId) return send(400, { error: 'chatId required' });
-        const direct = this.storage.getModelRoute(chatId);
-        if (direct) return send(200, direct);
-        const global = this.storage.getModelRoute('global');
-        const auto=this.inPilot(chatId)?this.capabilities.choose(chatId,this.cfg.models?.length?this.cfg.models:DEFAULT_MODEL_CATALOG,this.now()):null;
-        return send(200, global ? { ...global, chatId, inherited: true } : auto || { chatId, provider: null, model: null });
-      }
-
-      if (sub === '/models' && req.method === 'GET') {
-        const catalog = Array.isArray(this.cfg.models) && this.cfg.models.length ? this.cfg.models : DEFAULT_MODEL_CATALOG;
-        return send(200, { models: catalog, source: Array.isArray(this.cfg.models) && this.cfg.models.length ? 'config' : 'default' });
-      }
-
-      if (sub === '/model-routes' && req.method === 'GET') {
-        return send(200, { routes: this.storage.listModelRoutes() });
-      }
-
-      if (sub === '/model-route' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const chatId = String(body.chatId ?? '');
-        const provider = String(body.provider ?? '');
-        const model = String(body.model ?? '');
-        if (!chatId || !provider || !model) return send(400, { error: 'chatId/provider/model required' });
-        this.storage.setModelRoute(chatId, provider, model, this.now());
-        return send(200, { ok: true, chatId, provider, model });
-      }
-
-      if (sub === '/model-route' && req.method === 'DELETE') {
-        const chatId = url.searchParams.get('chatId') || '';
-        if (!chatId) return send(400, { error: 'chatId required' });
-        this.storage.deleteModelRoute(chatId);
-        return send(200, { ok: true, chatId });
-      }
-
       if (sub === '/session-permission' && req.method === 'GET') {
         const chatId = url.searchParams.get('chatId') || '';
         if (!chatId) return send(400, { error: 'chatId required' });
@@ -1106,9 +1059,6 @@ export class WhaleBridge {
         return send(200, { scope, chatId: chatId || null, actor: actorInfo.uid || null, emotions, peer, drives, bonds, residuals, slots, overflows });
       }
 
-      if (sub === '/budget-summary' && req.method === 'GET') {
-        return send(200,readBudget(this.now()));
-      }
       if (sub === '/poll-health' && req.method === 'GET') {
         const jobs=['night','comment','dm','live'].map(name=>{
           try {
@@ -1224,55 +1174,6 @@ export class WhaleBridge {
           return send(404, { error: 'avatar unavailable' });
         }
       }
-      if (sub === '/debug/targets' && req.method === 'GET') {
-        if(this.upstreamConnected&&!this.cfg.behavior.dryRun && Date.now()-(this.control.nameTime||0)>3600000){
-          this.control.nameTime=Date.now()
-          await this.control.namesFromQQ().catch(()=>{})
-        }
-        const targets = this.storage.getTargets();
-        const names = parseTargetNames(this.runtimePaths.groupsPath);
-        const biliLabel = (t) => {
-          if (t.id === 'bili:owner' || t.id === 'bili:chat') return 'B站开发者私信';
-          if (t.id.startsWith('bili:peer:')) return `B站访客 · ${t.id.slice(10)}`;
-          if (t.id === 'bili:live') return 'B站直播间';
-          if (t.id === 'bili:public' || t.id === 'bili:comment') return 'B站评论互动';
-          return t.id;
-        };
-        const enrich = (t) => ({ ...t, name: (t.type === 'group' ? (names.groups[t.id] || this.control.label(t)) : t.type === 'bili' ? biliLabel(t) : this.control.label(t)) });
-        const biliMap = new Map(targets.filter((t) => t.type === 'bili').map((t) => [t.id, enrich(t)]));
-        for (const [id, name] of [['bili:owner', 'B站开发者私信'], ['bili:live', 'B站直播间']]) {
-          if (!biliMap.has(id)) {
-            biliMap.set(id, { type: 'bili', id, lastActive: 0, messageCount: 0, lastSeq: 0, name });
-          }
-        }
-        const privates = await Promise.all(
-          targets.filter((t) => t.type === 'private').map(async (t) => {
-            let name = this.control.label(t);
-            if (!name && this.upstreamConnected && !this.cfg.behavior.dryRun) {
-              name = await this.control.strangerName(t.id.slice(8));
-            }
-            if (!name) name = names.privates[t.id] || '';
-            return { ...t, name: name || t.id };
-          })
-        );
-        const biliRows = [...biliMap.values()];
-        return send(200, {
-          count: targets.length,
-          groups: targets.filter((t) => t.type === 'group').map(enrich),
-          privates,
-          bili: biliRows,
-        });
-      }
-
-      if (sub === '/debug/sessions' && req.method === 'GET') {
-        const chatId = url.searchParams.get('chatId') || '';
-        if (!chatId) return send(400, { error: 'chatId required' });
-        const days = Math.max(1, Math.min(30, Number(url.searchParams.get('days')) || 1));
-        const dir = this.cfg.behavior.commands?.sonar?.tokenUsageDir;
-        if (!dir) return send(200, { chatId, days, sessions: [], summary: null, error: 'tokenUsageDir 未配置' });
-        return send(200, collectTargetUsage(dir, chatId, days));
-      }
-
       if (sub === '/report/injection' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const chatId = String(body.chatId ?? '');
@@ -1316,81 +1217,6 @@ export class WhaleBridge {
           text,
         });
         return send(200, { ok: true, chatId });
-      }
-
-      if (sub === '/debug/memory' && req.method === 'GET') {
-        const chatId = url.searchParams.get('chatId') || '';
-        if (!chatId) return send(400, { error: 'chatId required' });
-        const limit = Number(url.searchParams.get('limit')) || 5;
-        const items = this.storage.getMemoryRecalls(chatId, limit);
-        return send(200, { chatId, count: items.length, items });
-      }
-
-      if (sub === '/debug/digests' && req.method === 'GET') {
-        const items = this.dayDigest ? this.dayDigest.listRecent(this.now(), 3) : [];
-        const openLoops = this.dayDigest ? this.dayDigest.listOpenLoops('', this.now()) : [];
-        return send(200, { count: items.length, items, openLoops });
-      }
-
-      if (sub === '/debug/digest-warm' && req.method === 'POST') {
-        if (!this.dayDigest) return send(400, { ok: false, error: 'dayDigest disabled' });
-        const body = await readJsonBody(req).catch(() => ({}));
-        const result = await this.dayDigest.warmToday({ now: this.now(), force: Boolean(body.force) });
-        return send(200, result);
-      }
-
-      if (sub === '/debug/introspects' && req.method === 'GET') {
-        const chatId = url.searchParams.get('chatId') || '';
-        if (!chatId) return send(400, { error: 'chatId required' });
-        const limit = Number(url.searchParams.get('limit')) || 5;
-        const items = this.storage.getIntrospects(chatId, limit);
-        return send(200, { chatId, count: items.length, items });
-      }
-
-      if (sub === '/debug/judge-logs' && req.method === 'GET') {
-        const chatId = url.searchParams.get('chatId') || '';
-        const limit = Number(url.searchParams.get('limit')) || 5;
-        const items = this.storage.getJudgeLogs(chatId, limit);
-        return send(200, { chatId, count: items.length, items });
-      }
-
-      if (sub === '/debug/persona' && req.method === 'GET') {
-        const file = this.runtimePaths.personaPath;
-        let text = '';
-        try {
-          if (fs.existsSync(file)) text = fs.readFileSync(file, 'utf8');
-        } catch { /* ignore */ }
-        return send(200, { path: file, chars: text.length, text });
-      }
-
-      if (sub === '/debug/last-turn' && req.method === 'GET') {
-        const chatId = url.searchParams.get('chatId') || '';
-        if (!chatId) return send(400, { error: 'chatId required' });
-        const groupMode = this.storage.getGroupMode(chatId);
-        const modelRoute = this.storage.getModelRoute(chatId);
-        const turn = this.storage.getTurnContext({ chatId, limit: 15, bootstrapLimit: 12, consume: false, now: this.now() });
-        const recentTriggers = this.logger.tail({ type: 'audit', chatId, lines: 30 })
-          .filter((r) => r.action === 'forwarded')
-          .map((r) => ({ at: r.ts, mid: r.msgId, uid: r.uid, reason: r.triggerReason, flags: r.annotations, mergedCount: r.mergedCount, latencyMs: r.latencyMs }));
-        return send(200, {
-          chatId,
-          groupMode,
-          modelRoute: modelRoute ?? null,
-          turn: { mid: turn.mid, lastSeq: turn.lastSeq, nextSeq: turn.nextSeq, annotations: turn.annotations, deltaMessages: turn.deltaMessages },
-          recentTriggers,
-          sceneTag: null,
-          moodContext: null,
-        });
-      }
-
-      if (sub === '/logs' && req.method === 'GET') {
-        const type = url.searchParams.get('type') === 'audit' ? 'audit' : 'gateway';
-        const lines = Number(url.searchParams.get('lines') || 50);
-        const chatId = url.searchParams.get('chatId') || '';
-        const level = url.searchParams.get('level') || '';
-        const traceId = url.searchParams.get('traceId') || '';
-        const items = this.logger.tail({ type, lines, chatId, level, traceId });
-        return send(200, { type, count: items.length, items });
       }
 
       return send(404, { error: 'unknown bridge endpoint' });
@@ -1647,49 +1473,8 @@ export class WhaleBridge {
     }
   }
 
-  async runLlm(input, turnId='') {
-    const llmPath = this.runtimePaths.llmPath;
-    return new Promise((resolve) => {
-      const childEnv={...process.env,WHALE_TURN_ID:turnId};
-      if(process.env.WHALE_JUDGE_BUDGET_DB){
-        childEnv.WHALE_BUDGET_DB=process.env.WHALE_JUDGE_BUDGET_DB;
-        childEnv.WHALE_BUDGET_POLICY=process.env.WHALE_JUDGE_BUDGET_POLICY||'{}';
-      }
-      const child = spawn(process.execPath, [llmPath], { env:childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
-      let stdout = '';
-      
-      child.stdout.on('data', (d) => { stdout += d; });
-      child.stderr.resume();
-      let timedOut=false;
-      const timer = setTimeout(() => { timedOut=true;child.kill(); }, 30_000);
-      child.on('error', (e) => {
-        clearTimeout(timer);
-        this.logger.warn(`llm helper failed: ${e.message}`);
-        resolve(null);
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        if (code !== 0) {
-          // Never retain provider response text, credentials or the prompt in diagnostics.
-          let reason='';
-          try{reason=String(JSON.parse(stdout.trim()).error||'')}catch{}
-          const status=/^http ([1-5][0-9]{2})\b/i.exec(reason)?.[1]
-          const err=timedOut||/^timeout/.test(reason)?'timeout':status?'HTTP '+status:
-            code===3?'missing-key':/^budget /.test(reason)?'budget':
-            /fetch failed|network|ECONN/i.test(reason)?'network':'helper-exit-'+code
-          this.logger.warn('llm helper failed: '+err)
-          return resolve({ok:false,err});
-        }
-        try {
-          resolve(JSON.parse(stdout.trim()));
-        } catch {
-          this.logger.warn('llm helper bad json output');
-          resolve(null);
-        }
-      });
-      child.stdin.write(JSON.stringify(input));
-      child.stdin.end();
-    });
+  async runLlm(input, optsOrTurnId = '') {
+    return this.smallLlm.run(input, optsOrTurnId);
   }
 
   // 出站后异步判定本轮情绪变化（fire-and-forget，不阻塞回复）
@@ -1818,7 +1603,7 @@ export class WhaleBridge {
         +'只输出 JSON {"changes":[],"event":""}。有变化填写简短客观事件（不含“内省/判定/略升”等元词），最多两项，每项含 dim、direction（1或-1）、level（light/medium/strong），若变化针对来信者可填 targetUid。'
         +JSON.stringify(payload);
       const out=await this.runLlm({prompt,jsonMode:true,maxTokens:220,retry:2,timeout:12,
-        ...(cfg.judgeModel ? {model:cfg.judgeModel} : {})},turnId);
+        ...(cfg.judgeModel ? {model:cfg.judgeModel} : {})},{origin:'mood_judge',turnId,chatId});
       if(version!=null && version!==this.control.version)return;
       if (!out?.ok || !out?.json) {
         const failure=out?.err??(out?.ok?'invalid-json':'helper-unavailable');
@@ -2348,50 +2133,24 @@ export class WhaleBridge {
       return;
     }
 
-    // 9. Trigger evaluation & probe bait
+    // 9. Trigger evaluation & probe bait (unified via WakePipeline)
     let effectiveEvent = msg;
     let trig;
 
     if (chatType === 'private') {
-      trig = { triggered: true, explicitMention: true, reason: 'private', flags: [] };
+      const evaluated = this.wakePipeline.evaluateInbound({ msg, chatId, chatType, nowMs: t0 });
+      trig = evaluated.trig;
     } else {
-      const prefs=this.control.rules(chatId)
-      const triggerCfg = {...this.cfg.behavior.trigger,at:prefs.at,reply:prefs.reply}
-      if(!prefs.keyword)triggerCfg.keywords=[]
+      const prefs = this.control.rules(chatId);
+      const triggerCfg = { ...this.cfg.behavior.trigger, at: prefs.at, reply: prefs.reply };
+      if (!prefs.keyword) triggerCfg.keywords = [];
       let replyAuthorId;
       const replyId = extractReplyId(msg);
       if (replyId && triggerCfg.replyVerifyBotAuthor === true && groupMode.at !== false && triggerCfg.reply !== false) {
-        replyAuthorId = await this.lookupQuoteAuthor(replyId,chatId);
+        replyAuthorId = await this.lookupQuoteAuthor(replyId, chatId);
       }
 
-      const pokeCfg = prefs;
-      const previous=[...this.control.recent.values()].reverse().find(t=>t.chat===chatId);
-      const windowPolicy=groupWindowPolicy(previous,t0);
-      const canPoke = Boolean(
-        pokeCfg.enabled && this.control.eligible(chatId,t0) &&
-        groupMode.random !== false &&
-        (t0 - (this.lastRandomPokeAt.get(chatId) ?? 0) >= (pokeCfg.cooldownMs ?? 300_000)) &&
-        this.random() < (pokeCfg.rate ?? 0.03) * windowPolicy.factor
-      );
-
-      trig = evaluateTrigger(msg, {
-        botQQ: this.botQQ,
-        groupMode,
-        triggerCfg,
-        isAdmin,
-        replyAuthorId,
-        canRandomPoke: canPoke,
-        random: () => this.random(),
-      });
-
-      let attention=this.inPilot(chatId)?triggerCfg.attention:undefined;
-      if(attention?.enabled && this.inPilot(chatId)){
-        const owner=pilotOwner(chatId);
-        attention={...attention,
-          anchorQQs:attention.anchorQQs?.length?attention.anchorQQs:owner?[owner]:[],
-          skipUserIds:triggerCfg.wakeSkipUserIds ?? [],
-          topics:attention.topics?.length?attention.topics:['红石','minecraft','插件','梗图','人工智能']};
-      }
+      const previous = [...this.control.recent.values()].reverse().find((t) => t.chat === chatId);
       const moodSnap = this.mood ? {
         fatigue: Number(this.mood.get('global', 'fatigue')?.value ?? 0),
         burnout: Number(this.mood.get('global', 'burnout')?.value ?? 0),
@@ -2399,18 +2158,42 @@ export class WhaleBridge {
         curiosity: Number(this.mood.get('global', 'curiosity')?.value ?? 0),
         excited: Number(this.mood.get('global', 'excited')?.value ?? 0),
       } : null;
-      trig = this.attention.observe({
-        chatId, userId, mid: messageId, replyId, text: full, now: t0, trigger: trig,
-        canJoin: !isDiving && groupMode.random !== false && !cmd && this.control.eligible(chatId,t0),
-        cfg: attention,
-        mood: moodSnap,
+
+      const evaluated = this.wakePipeline.evaluateInbound({
+        msg,
+        chatId,
+        chatType,
+        messageId,
+        userId,
+        nick,
+        isAdmin,
+        full,
+        botQQ: this.botQQ,
+        groupMode,
+        triggerCfg,
+        pokeCfg: prefs,
+        replyId,
+        replyAuthorId,
+        previousTurn: previous,
+        lastRandomPokeAt: this.lastRandomPokeAt.get(chatId) ?? 0,
+        isDiving,
+        cmd,
+        eligible: this.control.eligible(chatId, t0),
+        inPilot: this.inPilot(chatId),
+        pilotOwnerId: this.inPilot(chatId) ? pilotOwner(chatId) : null,
+        moodSnap,
+        traceId,
+        nowMs: t0,
+        probeBaitCfg: this.cfg.behavior.probeBait,
+        canSendProbeBait: true,
       });
+      trig = evaluated.trig;
       if (trig.randomPoke) {
         this.lastRandomPokeAt.set(chatId, t0);
       }
 
       // Check probe bait when non-admin sends /cmd or #cmd without mention
-      if (!trig.triggered && !isDiving && checkProbeBait(full, { isAdmin, triggered: false, cfg: this.cfg.behavior.probeBait })) {
+      if (evaluated.probeBait) {
         const baitCfg = this.cfg.behavior.probeBait ?? {};
         const lastB = this.lastBaitAt.get(chatId) ?? 0;
         if (t0 - lastB > (baitCfg.cooldownMs ?? 60_000)) {
@@ -2499,7 +2282,6 @@ export class WhaleBridge {
     }
 
     const finalMid = String(event.message_id ?? meta.messageId ?? '');
-    if(this.inPilot(meta.chatId))this.capabilities.remember(meta.chatId,event,segmentCounts(event),this.now());
     if (finalMid) {
       this.storage.saveAnnotation({
         chatId: meta.chatId,

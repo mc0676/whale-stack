@@ -1,4 +1,5 @@
 import { conversationIndex } from './conversation-index.mjs';
+import { calendarDayKey } from './shared-utils.mjs';
 
 // Match literal topic fragments only. Never extract account identity from text.
 function terms(text) {
@@ -67,8 +68,7 @@ export function memoryView(chatId, rows, mid, canRead) {
     return packEvidence(rank(options.excluded), options);
   }
   // Gateway message timestamps use Unix seconds. Calendar boundary is UTC+8.
-  const day = ts => Math.floor((Number(ts) + 28800) / 86400);
-  const today = conversationIndex(chatId, prior.filter(r => day(r.ts) === day(current.ts))
+  const today = conversationIndex(chatId, prior.filter(r => calendarDayKey(r.ts) === calendarDayKey(current.ts))
     .map(r => ({ ...r, reply_id: index.source(r.message_id)?.replyId ?? null })));
   return Object.freeze({ qq, parent, history: index.history, thread: index.thread,
     today: options => today.history(qq, options),
