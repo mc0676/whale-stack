@@ -26,8 +26,25 @@ test('helper classifiers and mood/window threshold modulation work as designed',
 
   assert.deepEqual(
     parseWakeGateDecision({ content: 'prefix {"speak":true,"reason":"topic","targetMid":"42","confidence":0.9} trailing' }),
-    { speak: true, reason: 'topic', confidence: 0.9, targetMid: '42' }
+    { speak: true, score: null, reason: 'topic', confidence: 0.9, targetMid: '42' }
   );
+
+  assert.deepEqual(
+    parseWakeGateDecision({ json: { score: 7, speak: false, reason: 'owner_context', targetMid: '88' } }),
+    { speak: false, score: 7, reason: 'owner_context', confidence: 0.7, targetMid: '88' }
+  );
+
+  const pCheck = new WakePipeline()._buildPrompt({
+    chatId: 'group:1',
+    history: [{ messageId: '1', userId: '10', nick: 'Owner', isAdmin: true, text: 'hi' }],
+    batch: [{ messageId: '1' }],
+    gateCfg: { contextLimit: 12, maxContextChars: 1200 },
+    moodHint: 'neutral',
+    topics: ['红石', '梗图'],
+  });
+  assert.equal(pCheck.includes('(主人)'), true);
+  assert.equal(pCheck.includes('关注话题=红石、梗图'), true);
+  assert.equal(pCheck.includes('"confidence":0.2'), false);
 
   const base = { cooldownMs: 90_000, minMessages: 4 };
   assert.deepEqual(computeEffectiveGateThresholds(base, { moodHint: 'neutral', windowFactor: 1 }), { cooldownMs: 90_000, minMessages: 4 });
