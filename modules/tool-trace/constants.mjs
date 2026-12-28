@@ -42,3 +42,9 @@ export const KNOWN_WHALE_TOOLS = Object.freeze([
   'whale_leave',
   'search_meme_wiki',
 ]);
+
+// Only names on this list may be persisted. Unknown names collapse to one bucket.
+export const OBSERVED_NAMES = Object.freeze([...KNOWN_WHALE_TOOLS,
+  'whale_catalog','bash','read','write','edit','modlens_read_image','run_code',
+  'b_shell','b_terminal_start','b_terminal_read','b_terminal_stop','b_subagent',
+  'read_page','x_search','unknown_tool']);

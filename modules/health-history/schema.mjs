@@ -130,6 +130,7 @@ const REQUEST_STATE_MAP = new Map([
 ]);
 
 const TOOL_STATE_MAP = new Map([
+  ['unobservable', { state: 'unobservable', rank: 1 }],
   ['running', { state: 'running', rank: 1 }],
   ['pending', { state: 'running', rank: 1 }],
   ['in_progress', { state: 'running', rank: 1 }],

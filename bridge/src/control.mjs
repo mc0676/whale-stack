@@ -200,6 +200,7 @@ export class Control {
   }
   saveTurn(t){
     if(!t?.trace||!this.db?.prepare)return
+    this.b.healthHistory?.record(t)
     try{
       this.db.prepare('INSERT INTO console_turns(trace,chat,at,body) VALUES(?,?,?,?) ON CONFLICT(trace) DO UPDATE SET chat=excluded.chat,at=excluded.at,body=excluded.body')
         .run(t.trace,String(t.chat||''),Number(t.at)||Date.now(),JSON.stringify(t))

@@ -189,6 +189,10 @@ export class WhaleBridge {
   }
 
   async start() {
+    try{
+      const {openHealth}=await import('./health-observer.mjs');
+      this.healthHistory=openHealth(this);
+    }catch{this.logger.warn('[health] history unavailable; using short window')}
     await this.startServer();
     this.startTimers();
     if (this.cfg.upstream?.url) {
@@ -304,6 +308,8 @@ export class WhaleBridge {
 
   async stop() {
     this.closed = true;
+    this.healthHistory?.close();
+    this.healthHistory=null;
     this.camera?.controller?.abort();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
@@ -966,7 +972,7 @@ export class WhaleBridge {
         return send(200, { ok: true });
       }
 
-      if (['/browser','/qq-video','/qq-share','/qq-query','/draw','/bili-search'].includes(sub) && req.method === 'POST') {
+      if (['/report/tool','/browser','/qq-video','/qq-share','/qq-query','/draw','/bili-search'].includes(sub) && req.method === 'POST') {
         res.setHeader('Cache-Control', 'no-store');
         if (!isLoopback) return send(403, { error: 'local_only' });
         let key;
@@ -975,6 +981,10 @@ export class WhaleBridge {
           return send(403, { error: 'browser_auth_required' });
         }
         const body = await readJsonBody(req);
+        if(sub==='/report/tool'){
+          const ok=this.healthHistory?.tool(body)===true;
+          return send(ok?200:409,{ok});
+        }
         if (sub==='/bili-search') {
           const result=await searchBili(this,body);
           return send(result.error==='forbidden'?403:200,result);

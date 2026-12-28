@@ -36,7 +36,12 @@ function aliases(prefix){
     return map.get(key);
   };
 }
-export function healthSnapshot(bridge,now=Date.now()){
+export function healthSnapshot(bridge,now=Date.now(),days=1){
+  if(bridge.healthHistory && days!==0){
+    const from=now-86400000*([1,7,30].includes(days)?days:1);
+    const data=bridge.healthHistory.snapshot(from,now);
+    if(data.coverage!==null)return {...data,services:servicePoints(bridge,now)};
+  }
   const from=now-86400000;
   const rows=bridge.storage.db.prepare(
     'SELECT body FROM console_turns WHERE at BETWEEN ? AND ? ORDER BY at DESC LIMIT 256'
@@ -57,10 +62,13 @@ export function healthSnapshot(bridge,now=Date.now()){
       at:t.at,endedAt:metric(t.endedAt),status:states.has(t.status)?t.status:'待核',
       replyCount:Array.isArray(t.replies)?t.replies.length:null,requests});
   }
-  const services=[['网关',true],['QQ 上游',bridge.upstreamConnected],['主宿主',bridge.primary?.readyState===1]]
-    .map(([name,up])=>({name,state:up?'up':'down',checkedAt:now}));
+  const services=servicePoints(bridge,now);
   // Point observations do not establish continuous coverage.
   return {version:1,from,to:now,services,coverage:null,turns,tools:null};
+}
+function servicePoints(bridge,now){
+  return [['网关',true],['QQ 上游',bridge.upstreamConnected],['主宿主',bridge.primary?.readyState===1]]
+    .map(([name,up])=>({name,state:up?'up':'down',checkedAt:now}));
 }
 
 export function galaxySnapshot(page,now=Date.now()){
@@ -90,7 +98,7 @@ export function galaxySnapshot(page,now=Date.now()){
 }
 
 export async function panelRequest(bridge,body,read=memoryAdmin){
-  if(body?.view==='health')return healthSnapshot(bridge);
+  if(body?.view==='health')return healthSnapshot(bridge,Date.now(),body.days);
   if(body?.view!=='galaxy'||typeof body.chatId!=='string'||!/^group:[1-9]\d*$/.test(body.chatId))return null;
   const snapshot=galaxySnapshot(await read({action:'list',chatId:body.chatId,graph:true}));
   const db=bridge.storage?.db;

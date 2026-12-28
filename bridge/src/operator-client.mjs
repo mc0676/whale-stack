@@ -59,7 +59,7 @@ function clear(){
   old.host.replaceChildren();
 }
 
-async function show(host,view,chatId){
+async function show(host,view,chatId,days=1){
   clear();
   const owner={host,abort:new AbortController()};
   current=owner;
@@ -68,6 +68,22 @@ async function show(host,view,chatId){
   const note=document.createElement('p');
   const root=document.createElement('div');
   host.replaceChildren(note,root);
+  if(view==='health'){
+    const label=document.createElement('label');
+    label.textContent='统计范围 ';
+    const range=document.createElement('select');
+    for(const [n,title] of [[1,'近 24 小时'],[7,'近 7 天'],[30,'近 30 天'],[0,'原 24 小时快照']]){
+      const option=document.createElement('option');
+      option.value=String(n);option.textContent=title;option.selected=days===n;
+      range.append(option);
+    }
+    range.onchange=()=>show(host,view,chatId,Number(range.value));
+    label.append(range);
+    const refresh=document.createElement('button');
+    refresh.textContent='刷新';refresh.style.marginLeft='8px';
+    refresh.onclick=()=>show(host,view,chatId,days);
+    host.prepend(label,refresh);
+  }
   if(view==='galaxy'&&!/^group:[1-9]\d*$/.test(chatId)){
     note.textContent='请先选择一个 QQ 群会话，星图只展示该群可见的记忆。';
     return;
@@ -78,7 +94,7 @@ async function show(host,view,chatId){
       method:'POST',cache:'no-store',redirect:'error',
       headers:{...(token?{Authorization:'Bearer '+token}:{}),'X-Whale-Operator':'1','Content-Type':'application/json'},
       signal:AbortSignal.any([owner.abort.signal,AbortSignal.timeout(12000)]),
-      body:JSON.stringify(view==='galaxy'?{view,chatId}:{view})
+      body:JSON.stringify(view==='galaxy'?{view,chatId}:{view,days})
     });
     if(current!==owner)return;
     if(!res.ok){
@@ -89,7 +105,9 @@ async function show(host,view,chatId){
     if(current!==owner)return;
     note.textContent=view==='galaxy'
       ? '本群长期记录 '+data.count+' / '+data.total+' 条 · 当天及近期回顾 '+data.nodes.filter(n=>n.scope==='当天记忆').length+' 条 · 未完事项 '+data.nodes.filter(n=>n.scope==='未完事项').length+' 条。按来源域筛选。编号仅本次有效，使用次数按回答匹配估计，关联证据可能共用。'
-      : '全部渠道 · 近 24 小时最多 256 个留存回合。未连续采集覆盖时段，缺失的价格和工具明细不会估算。';
+      : data.history ? '覆盖条表示网关心跳，非工具采集完整率。仅统计已关联回合的宿主工具事件，成功表示宿主未报错。上线前仅保留部分回合状态，未补录工具或费用。'+
+        (data.writeErrors?' 写入异常 '+data.writeErrors+' 次，请检查服务。':'')
+      : (days?'历史库暂不可用，已切回原快照。':'')+'近 24 小时最多 256 个回合，不含新工具明细。';
     owner.instance=(view==='galaxy'?galaxy:health)(root,data);
   }catch{
     if(current===owner){

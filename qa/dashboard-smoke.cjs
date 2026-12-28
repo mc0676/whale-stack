@@ -52,6 +52,7 @@ async function studio(page) {
   page.setDefaultTimeout(3500);
   const health=healthSnapshot({storage:{db:{prepare:()=>({all:()=>[]})}}});
   const galaxy=galaxySnapshot({entries:[{kind:'event',active:true,people:['1']}],total:1});
+  let lastDays=null;
   let blocked=false;
   let delay=null;
   await page.route('**/*',async route=>{
@@ -61,7 +62,8 @@ async function studio(page) {
     if(path==='console'||path==='galaxy')return route.fulfill({contentType:'text/html; charset=utf-8',body:studioPage(path==='galaxy'),
       headers:{'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"}});
     if(path==='operator/panels'){
-      const {view,chatId}=r.postDataJSON();
+      const {view,chatId,days}=r.postDataJSON();
+      if(view==='health')lastDays=days;
       if(r.headers()['x-whale-operator']!=='1'||r.headers().authorization!=='Bearer mock')errors.push('missing auth');
       if(view==='galaxy'&&chatId!=='group:1')errors.push('wrong scope');
       if(delay&&view==='galaxy')await delay;
@@ -100,6 +102,11 @@ async function studio(page) {
     await search.fill('运行健康');
     await page.getByRole('link',{name:'运行健康',exact:true}).click();
     await page.locator('.whd-root').waitFor();
+    for(const days of [7,30,0,1]){
+      await page.getByLabel('统计范围',{exact:false}).selectOption(String(days));
+      await page.locator('.whd-root').waitFor();
+      assert.equal(lastDays,days);
+    }
     await page.locator('#closePanelModal').click();
     console.log('studio',width,'passed');
   }

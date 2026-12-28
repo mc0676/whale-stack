@@ -189,8 +189,14 @@ export function apply(ctx, rawConfig = {}) {
   const disposers = [];
   const turns=new WeakMap();
   const live=new Map();
+  let observer,disposed=false;
+  import('./tool-observer.mjs').then(({observeTools})=>{
+    if(!disposed)observer=observeTools(base,cfg.accessToken)
+  }).catch(()=>console.warn('[whale] observation module unavailable'));
+  disposers.push(()=>{disposed=true;observer?.close()});
   function close(info,outcome) {
     if(!info || live.get(info.sid)!==info)return
+    try{observer?.end(info,outcome)}catch{}
     live.delete(info.sid)
     meter?.bind(info.sid,null)
     const {chatId,mid,traceId,silent}=info
@@ -200,6 +206,10 @@ export function apply(ctx, rawConfig = {}) {
       body:JSON.stringify({chatId,mid,traceId,silent,stage:'ended',outcome})}).catch(()=>{})
   }
   if(typeof ctx.on==='function')disposers.push(ctx.on('session/event',(session,event)=>{
+    if(event?.type==='tool/call'||event?.type==='tool/result'){
+      try{observer?.event(live.get(session?.id),event)}catch{}
+      return
+    }
     if(event?.type!=='turn/end')return
     const info=live.get(session?.id)
     if(!info || info.turn!==event.data?.turn)return
