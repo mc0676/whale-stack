@@ -113,12 +113,17 @@ export class InboundQueue {
       const mergedEvent = list.length === 1 ? list[0].event : mergeEvents(list.map((x) => x.event));
       // Keep highest-priority metadata from the batch (prefer triggered item)
       const winner = list.findLast((x) => x.meta?.triggered) ?? list[list.length - 1];
+      // Preserve the last event/trace anchor, but don't let a later random poke
+      // demote a direct request from this sender to optional conversation.
+      const priority = list.findLast(x => x.meta?.triggered && ['at','reply_bot'].includes(x.meta.triggerReason))
+        ?? list.findLast(x => x.meta?.triggered && x.meta.triggerReason?.startsWith('keyword:'));
       const allFlags = [...new Set(list.flatMap((x) => x.meta?.flags ?? []))];
       if (list.length > 1) allFlags.push('merged_batch');
       batches.push({
         event: mergedEvent,
         meta: {
           ...winner.meta,
+          ...(priority ? {triggerReason: priority.meta.triggerReason, sceneTag: priority.meta.sceneTag} : {}),
           flags: allFlags,
           mergedCount: list.length,
         },

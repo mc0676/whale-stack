@@ -242,6 +242,7 @@ export function evaluateTrigger(msg, ctx) {
     isAdmin = false,
     replyAuthorId = undefined,
     canRandomPoke = false,
+    random = Math.random,
   } = ctx;
 
   const segs = extractSegments(msg);
@@ -271,12 +272,11 @@ export function evaluateTrigger(msg, ctx) {
     }
   }
 
-  // 3. Skip wake words for listed users or nick patterns (e.g., sibling fish/whale bots)
+  // 3. Only configured IDs suppress keyword wake. A display name is not identity.
   const skipIds = triggerCfg.wakeSkipUserIds ?? [];
   const skipPatterns = triggerCfg.wakeSkipNickPatterns ?? [];
-  const nickSkipped = skipPatterns.some((p) => p && nick.includes(p));
-  const idSkipped = skipIds.includes(userId);
-  const wakeSkipped = nickSkipped || idSkipped;
+  const nickHint = skipPatterns.some(p => p && nick.includes(p));
+  const wakeSkipped = skipIds.some(id => String(id) === userId);
 
   // 4. Keyword wake (only when groupMode.keyword !== false and not skipped)
   if (!wakeSkipped && groupMode.keyword !== false) {
@@ -306,7 +306,8 @@ export function evaluateTrigger(msg, ctx) {
   }
 
   // 6. Random poke (only when groupMode.random !== false and caller passes cooldown/roll)
-  if (groupMode.random !== false && canRandomPoke) {
+  // Apply a soft 1/2 factor only to an already eligible unsolicited poke.
+  if (!wakeSkipped && groupMode.random !== false && canRandomPoke && (!nickHint || random() < 0.5)) {
     return { triggered: true, explicitMention: false, reason: 'random_poke', flags: ['random_poke'], randomPoke: true };
   }
 

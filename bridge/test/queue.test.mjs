@@ -15,6 +15,7 @@ test('InboundQueue merges per-sender, extends countdown, and bypasses slash comm
         raw: item.event.raw_message,
         mergedCount: stats.mergedCount,
         triggered: item.meta.triggered,
+        reason:item.meta.triggerReason,mid:item.event.message_id,
       });
     },
   });
@@ -27,7 +28,7 @@ test('InboundQueue merges per-sender, extends countdown, and bypasses slash comm
   // Triggered countdown starts; second user chatter rides along; first user extends
   const p1 = q.push('group:1', {
     event: { user_id: 10, message_id: 'm1', time: 1, message: [{ type: 'text', data: { text: '第一句' } }], raw_message: '第一句' },
-    meta: { triggered: true, flags: [] },
+    meta: { triggered: true, flags: [],triggerReason:'at' },
   }, { isTrigger: true });
 
   const p2 = q.push('group:1', {
@@ -37,7 +38,7 @@ test('InboundQueue merges per-sender, extends countdown, and bypasses slash comm
 
   const p3 = q.push('group:1', {
     event: { user_id: 10, message_id: 'm3', time: 3, message: [{ type: 'text', data: { text: '第二句' } }], raw_message: '第二句' },
-    meta: { triggered: true, flags: [] },
+    meta: { triggered: true, flags: [],triggerReason:'random_poke' },
   }, { isTrigger: true });
 
   // Bypass command delivers immediately even while slot is open
@@ -55,6 +56,8 @@ test('InboundQueue merges per-sender, extends countdown, and bypasses slash comm
   const u10 = delivered.find((d) => d.uid === '10' && d.mergedCount === 2);
   const u20 = delivered.find((d) => d.uid === '20');
   assert.ok(u10);
+  assert.equal(u10.reason,'at');
+  assert.equal(u10.mid,'m3');
   assert.equal(u10.raw, '第一句\n第二句');
   assert.equal(u10.triggered, true);
   assert.ok(u20);

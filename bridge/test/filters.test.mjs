@@ -99,13 +99,16 @@ test('evaluateTrigger respects @, reply verification, wakeSkip, adminMentionIds,
   );
   assert.equal(botReply.triggered, true);
 
-  // Sibling fish/whale nick skips wake words
-  const fishSkip = evaluateTrigger(
-    { user_id: 222, sender: { card: 'bot管理员' }, message: [{ type: 'text', data: { text: 'bot真好玩' } }] },
-    { botQQ: '10001', triggerCfg }
-  );
-  assert.equal(fishSkip.triggered, false);
-  assert.equal(fishSkip.wakeSkipped, true);
+  // Reuse the original fixture. A nickname alone never identifies a bot.
+  const named = { user_id: 222, sender: { card: 'bot管理员' }, message: [{ type: 'text', data: { text: 'bot真好玩' } }] };
+  const opts = {botQQ:'10001',triggerCfg};
+  assert.equal(evaluateTrigger(named,opts).reason,'keyword:bot');
+  const secondary={...opts,groupMode:{keyword:false,random:true},canRandomPoke:true};
+  assert.equal(evaluateTrigger(named,{...secondary,random:()=>0.49}).reason,'random_poke');
+  assert.equal(evaluateTrigger(named,{...secondary,random:()=>0.5}).triggered,false);
+  const blocked=evaluateTrigger(named,{...opts,canRandomPoke:true,triggerCfg:{...triggerCfg,wakeSkipUserIds:[222]}});
+  assert.equal(blocked.triggered,false);
+  assert.equal(blocked.wakeSkipped,true);
 
   // Normal member triggers on keyword includes, disabled in drift mode
   const kwHit = evaluateTrigger(
@@ -255,4 +258,14 @@ test('parseCommand supports spaced and unspaced full-permission toggle commands 
   assert.deepEqual(parseCommand('鲸 关闭全权', cmdCfg), { kind: 'whale', verb: 'sandbox', rawVerb: '关闭全权', arg: '' });
   assert.equal(parseCommand('鲸鱼真可爱', cmdCfg), undefined);
   assert.equal(parseCommand('鲸', cmdCfg), undefined);
+});
+
+import {groupReplyHint} from '../src/turn-context.mjs';
+test('reply guidance differentiates direct address, keyword and ambient turns',()=>{
+  assert.match(groupReplyHint('at','群聊·直接提及我'),/可见回复/);
+  assert.equal(groupReplyHint('at','群聊·全体通知'),'');
+  assert.match(groupReplyHint('reply_bot'),/合并答/);
+  assert.match(groupReplyHint('keyword:bot'),/谈到你可沉默/);
+  assert.equal(groupReplyHint('attention'),'可沉默');
+  assert.equal(groupReplyHint('random_poke'),'可沉默');
 });

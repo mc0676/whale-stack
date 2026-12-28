@@ -2381,6 +2381,7 @@ export class WhaleBridge {
         isAdmin,
         replyAuthorId,
         canRandomPoke: canPoke,
+        random: () => this.random(),
       });
 
       let attention=this.inPilot(chatId)?triggerCfg.attention:undefined;

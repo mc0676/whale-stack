@@ -72,6 +72,15 @@ export class SceneFacts {
   }
 }
 
+export function groupReplyHint(reason, kind) {
+  if (reason==='reply_bot' || (reason==='at' && kind==='群聊·直接提及我'))
+    return '明确点名，请给一条可见回复，连发合并答；明确要求不回复时尊重';
+  if (reason?.startsWith('keyword:'))
+    return '若在叫你或向你提问，请直接回应，连发合并答；只是谈到你可沉默';
+  if (reason==='attention'||reason==='random_poke') return '可沉默';
+  return '';
+}
+
 export function sceneOf({chatId,actor,botQQ,relation,quote,reason,profile={}}) {
   const group = chatId.startsWith('group:');
   const trusted = new Set(trustedQQs());
@@ -97,7 +106,8 @@ export function sceneOf({chatId,actor,botQQ,relation,quote,reason,profile={}}) {
   if (profile.note) parts.push(atom(profile.note));
   if (qq(actor)) parts.push('发言 '+qq(actor)+(trusted.has(qq(actor))?'(开发者)':''));
   if (relation.targets.length) parts.push('@ '+relation.targets.join('、'));
-  if (reason==='attention' || reason==='random_poke') parts.push('可沉默');
+  const hint=group && groupReplyHint(reason,kind);
+  if(hint)parts.push(hint);
   return parts.join(' · ');
 }
 
@@ -148,7 +158,8 @@ export function sceneDynamicOf({ chatId, actor, botQQ, relation, quote, reason }
   const parts = [kind];
   if (qq(actor)) parts.push((id.startsWith('bili:') ? 'UID ' : '发言 ') + qq(actor) + (!id.startsWith('bili:') && trusted.has(qq(actor)) ? '(开发者)' : ''));
   if (relation?.targets?.length) parts.push('@ ' + relation.targets.join('、'));
-  if (reason === 'attention' || reason === 'random_poke') parts.push('可沉默');
+  const hint=group && groupReplyHint(reason,kind);
+  if(hint)parts.push(hint);
   return parts.join(' · ');
 }
 
