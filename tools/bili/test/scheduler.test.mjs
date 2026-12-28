@@ -6,6 +6,9 @@ import path from 'node:path'
 import { startScheduler } from '../plugin/scheduler.js'
 import { pollRuntime, persist } from '../plugin/poll-runtime.js'
 import { dmChannel, dmEntries } from '../plugin/dm-channel.js'
+import { selectUnreadMessages, fetchSessionMessages } from '../lib/dm-fetch.mjs'
+import { reconcilePendingWithGateway } from '../dm-reconcile.mjs'
+import { DatabaseSync } from 'node:sqlite'
 import { privateWindows } from '../plugin/private-windows.js'
 import { biliChannel } from '../../../bridge/adapters/dsh-bridge-context/request-meter.mjs'
 
@@ -223,4 +226,96 @@ test('scheduler no longer injects personaLine or voice tags', () => {
   const src = fs.readFileSync(new URL('../plugin/scheduler.js', import.meta.url), 'utf8')
   assert.doesNotMatch(src, /personaLine/)
   assert.doesNotMatch(src, /［身份］|［说话］/)
+})
+
+test('dmEntries merges multi-message batches per sender in order and isolates visitors', () => {
+  const out = JSON.stringify({
+    hit: true,
+    mid: '100',
+    ts: 20,
+    text: 'second',
+    ownerMessages: [
+      { ts: 20, seqno: 2, msgKey: 'k2', text: 'second' },
+      { ts: 10, seqno: 1, msgKey: 'k1', text: 'first' },
+      { ts: 20, seqno: 2, msgKey: 'k2', text: 'second' }, // duplicate
+    ],
+    others: [
+      {
+        mid: '200',
+        ts: 25,
+        text: 'v2',
+        messages: [
+          { ts: 25, seqno: 12, msgKey: 'v2', text: 'v2' },
+          { ts: 22, seqno: 11, msgKey: 'v1', text: 'v1' },
+        ],
+      },
+    ],
+  })
+  const entries = dmEntries({ ok: true, exitCode: 0, out, err: '' })
+  assert.equal(entries.length, 2)
+  assert.equal(entries[0].owner, true)
+  assert.equal(entries[0].text, 'first\nsecond')
+  assert.equal(entries[0].msgCount, 2)
+  assert.deepEqual(entries[0].seqnos, [1, 2])
+  assert.deepEqual(entries[0].msgKeys, ['k1', 'k2'])
+  assert.equal(entries[1].owner, false)
+  assert.equal(entries[1].uid, '200')
+  assert.equal(entries[1].text, 'v1\nv2')
+})
+
+test('selectUnreadMessages and fetchSessionMessages handle multi-DM and degrade safely', async () => {
+  const raw = [
+    { sender_uid: 100, timestamp: 10, msg_seqno: 1, msg_key: 'a', content: '{"content":"old"}' },
+    { sender_uid: 100, timestamp: 15, msg_seqno: 2, msg_key: 'b', content: '{"content":"m1"}' },
+    { sender_uid: 999, timestamp: 16, msg_seqno: 3, msg_key: 's', content: '{"content":"self"}' },
+    { sender_uid: 200, timestamp: 17, msg_seqno: 4, msg_key: 'o', content: '{"content":"other"}' },
+    { sender_uid: 100, timestamp: 18, msg_seqno: 5, msg_key: 'c', content: 'm2' },
+  ]
+  const picked = selectUnreadMessages(raw, { senderUid: '100', selfUid: '999', sinceSeqno: 1 })
+  assert.deepEqual(picked.map((x) => x.text), ['m1', 'm2'])
+
+  const okRes = await fetchSessionMessages({
+    talkerId: '100',
+    selfUid: '999',
+    sinceSeqno: 1,
+    fetchFn: async () => ({ json: async () => ({ code: 0, data: { messages: raw } }) }),
+  })
+  assert.equal(okRes.degraded, false)
+  assert.deepEqual(okRes.messages.map((x) => x.text), ['m1', 'm2'])
+
+  const fbRes = await fetchSessionMessages({
+    talkerId: '100',
+    sinceTs: 10,
+    fallbackMsg: { sender_uid: 100, timestamp: 20, msg_seqno: 6, msg_key: 'fb', content: 'fallback' },
+    fetchFn: async () => { throw new Error('network down') },
+  })
+  assert.equal(fbRes.degraded, true)
+  assert.deepEqual(fbRes.messages.map((x) => x.text), ['fallback'])
+})
+
+test('reconcilePendingWithGateway reports likely-received vs not-found read-only', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-reconcile-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const dbPath = path.join(dir, 'gateway.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec('CREATE TABLE messages(chat_id TEXT, ts INTEGER, is_bot INTEGER); CREATE TABLE console_turns(chat TEXT, at INTEGER, body TEXT);')
+  const t0 = 1_700_000_000_000
+  db.prepare('INSERT INTO messages VALUES(?,?,?)').run('bili:owner', Math.floor((t0 + 5000) / 1000), 1)
+  db.prepare('INSERT INTO console_turns VALUES(?,?,?)').run('bili:owner', t0 + 3000, JSON.stringify({ status: '已回复', replies: ['r1'] }))
+  db.close()
+
+  const state = {
+    createdAt: t0,
+    entries: [
+      { id: '1111111111111111aaaa', owner: true, uid: '100', phase: 'pending', submittedAt: t0 },
+      { id: '2222222222222222bbbb', owner: false, uid: '200', phase: 'pending', submittedAt: t0 },
+    ],
+  }
+  const report = reconcilePendingWithGateway(state, dbPath)
+  assert.equal(report.ok, true)
+  assert.equal(report.checked, 2)
+  assert.equal(report.results[0].verdict, 'likely-received')
+  assert.equal(report.results[0].suggestedAction, 'confirm-received')
+  assert.equal(report.results[1].verdict, 'not-found')
+  assert.equal(report.results[1].suggestedAction, 'confirm-not-received')
 })

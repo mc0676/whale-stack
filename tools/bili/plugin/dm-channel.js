@@ -12,6 +12,25 @@ const read=(file,missing=null)=>{
 }
 
 // Never combine an untrusted sender's message with an owner instruction.
+function normalizeBatchMessages(rawList, fallback) {
+  const source = Array.isArray(rawList) && rawList.length ? rawList : (fallback ? [fallback] : [])
+  const seen = new Set()
+  const out = []
+  for (const item of source) {
+    if (!item || typeof item !== 'object') continue
+    const ts = Number(item.ts ?? item.timestamp ?? 0)
+    const seqno = Number(item.seqno ?? item.msg_seqno ?? 0)
+    const msgKey = item.msgKey ?? item.msg_key ?? ''
+    const text = String(item.text ?? '')
+    const dedup = msgKey ? `k:${msgKey}` : seqno > 0 ? `s:${seqno}` : `t:${ts}:${text}`
+    if (seen.has(dedup)) continue
+    seen.add(dedup)
+    out.push({ ts: Number.isFinite(ts) ? ts : 0, seqno: Number.isFinite(seqno) ? seqno : 0, msgKey: String(msgKey || ''), text })
+  }
+  out.sort((a, b) => (a.ts - b.ts) || (a.seqno - b.seqno))
+  return out
+}
+
 export function dmEntries(result) {
   if (!result) throw fail('DM_CLI_FAILED')
   if (result.ok===false || (result.exitCode!==undefined && result.exitCode!==0)) {
@@ -32,15 +51,31 @@ export function dmEntries(result) {
   }
   if (!data || data.ok===false) throw fail('DM_INVALID_OUTPUT')
   const entries=[]
-  function add(o,owner) {
+  function add(o,owner,rawList) {
     if (!/^[1-9]\d*$/.test(String(o?.mid??'')))throw fail('DM_INVALID_ACTOR')
     const uid=String(o.mid)
-    const text=String(o.text??'')
-    const id=hash([owner,uid,o.ts??data.ts??null,text])
-    if (!entries.some(e=>e.id===id)) entries.push({id,uid,owner,text,phase:'ready'})
+    const batch=normalizeBatchMessages(rawList,{ts:o.ts??data.ts??0,seqno:o.seqno??0,msgKey:o.msgKey??'',text:o.text??''})
+    const text=batch.length>1?batch.map(m=>m.text).join('\n'):String(batch[0]?.text??o.text??'')
+    const seqnos=batch.map(m=>m.seqno).filter(n=>n>0)
+    const msgKeys=batch.map(m=>m.msgKey).filter(Boolean)
+    const firstTs=batch[0]?.ts??(o.ts??data.ts??null)
+    const lastTs=batch.at(-1)?.ts??(o.ts??data.ts??null)
+    const idSeed=msgKeys.length?[owner,uid,msgKeys]:seqnos.length?[owner,uid,seqnos]:[owner,uid,lastTs??null,text]
+    const id=hash(idSeed)
+    if (!entries.some(e=>e.id===id)) {
+      const item={id,uid,owner,text,phase:'ready'}
+      if (batch.length>1 || msgKeys.length || seqnos.length) {
+        item.msgCount=batch.length||1
+        if (seqnos.length) item.seqnos=seqnos
+        if (msgKeys.length) item.msgKeys=msgKeys
+        if (firstTs) item.firstTs=firstTs
+        if (lastTs) item.lastTs=lastTs
+      }
+      entries.push(item)
+    }
   }
-  if (data.hit) add(data,true)
-  for (const o of data.others??[]) add(o,false)
+  if (data.hit) add(data,true,data.ownerMessages??data.messages)
+  for (const o of data.others??[]) add(o,false,o.messages)
   return entries
 }
 
@@ -89,6 +124,7 @@ export function dmChannel({root,cli,run,signal,notify}) {
       if(signal())return
       const mark=()=>{
         entry.phase='pending'
+        entry.submittedAt=Date.now()
         persist(file,job)
       }
       try {
