@@ -35,11 +35,11 @@ export function observeTools(base,token,send=async body=>{
     if(typeof raw!=='string'||!raw||raw.length>512)return;
     let turn=turns.get(info);
     if(e.type==='tool/call'){
-      if(!turn){turn={id:randomUUID(),seen:new Set(),pending:new Map()};turns.set(info,turn)}
+      if(!turn){turn={id:randomUUID(),seen:new Map(),pending:new Map()};turns.set(info,turn)}
       if(turn.seen.has(raw)||turn.seen.size>=1024)return;
       const id=randomUUID();
       if(!trace.start({id,turnId:turn.id,name:d.name}).accepted){warn();return}
-      turn.seen.add(raw);
+      turn.seen.set(raw,id);
       turn.pending.set(raw,id);
       routing.set(id,{traceId:info.traceId,pending:turn.pending,raw});
     }else if(e.type==='tool/result'){
@@ -49,8 +49,32 @@ export function observeTools(base,token,send=async body=>{
       trace.finish({id,state});
     }
   }
-  return {event,end(info,outcome){
+  // Re-read the host's visible event index independently of the live listener.
+  // Only local random aliases and evidence flags leave the adapter.
+  function check(info,session,turn){
+    if(!session || session.id!==info.sid || !session.surface?.nodes ||
+       typeof session.eventAt!=='function'||!info.traceId||info.turn==null)return;
+    const flags=new Map();
+    let found=false, scanned=0;
+    for(const seq of session.surface.nodes){
+      if(++scanned>20000)return;
+      const e=session.eventAt(seq);
+      if(e?.data?.turn!==info.turn)continue;
+      found=true;
+      if(e.type!=='tool/call' && e.type!=='tool/result')continue;
+      const isCall=e.type==='tool/call';
+      const raw=isCall?e.data.callId:e.data.message?.toolCallId;
+      if(typeof raw!=='string'||!raw||raw.length>512)return;
+      flags.set(raw,(flags.get(raw)||0)|(isCall?1:2));
+      if(flags.size>1024)return;
+    }
+    if(!found)return;
+    const checks=Array.from(flags,([raw,mask])=>[turn?.seen.get(raw)??null,mask]);
+    Promise.resolve(send({traceId:info.traceId,checks})).catch(warn);
+  }
+  return {event,end(info,outcome,session){
     const turn=turns.get(info);
+    try{check(info,session,turn)}catch{warn()}
     if(!turn)return;
     const state=({cancelled:'cancelled',superseded:'cancelled',timeout:'timeout',blocked:'blocked'})[outcome]||'unobservable';
     for(const id of turn.pending.values())trace.finish({id,state});

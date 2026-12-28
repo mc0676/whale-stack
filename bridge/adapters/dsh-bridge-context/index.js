@@ -194,9 +194,9 @@ export function apply(ctx, rawConfig = {}) {
     if(!disposed)observer=observeTools(base,cfg.accessToken)
   }).catch(()=>console.warn('[whale] observation module unavailable'));
   disposers.push(()=>{disposed=true;observer?.close()});
-  function close(info,outcome) {
+  function close(info,outcome,session) {
     if(!info || live.get(info.sid)!==info)return
-    try{observer?.end(info,outcome)}catch{}
+    try{observer?.end(info,outcome,session)}catch{}
     live.delete(info.sid)
     meter?.bind(info.sid,null)
     const {chatId,mid,traceId,silent}=info
@@ -218,7 +218,7 @@ export function apply(ctx, rawConfig = {}) {
       (/timeout|timed\s*out|超时/i.test([reason.error?.code,reason.error?.message].join(' '))?'timeout':'failed'):reason?.kind==='aborted'
       ? (reason.reason?.kind==='hook' && reason.reason.reason==='whale-qq-idle'?'timeout':'cancelled')
       : reason?.kind==='blocked'?'blocked':'completed'
-    close(info,outcome)
+    close(info,outcome,session)
   }))
   if(typeof ctx.on==='function')disposers.push(ctx.on('agent/turn-stopping',({agent,turn})=>{
     const info=turns.get(agent)
@@ -231,7 +231,7 @@ export function apply(ctx, rawConfig = {}) {
         info.silent=/<内省>[\s\S]*?<\/内省>/.test(text)&&!text.replace(/<内省>[\s\S]*?<\/内省>/g,'').trim()
       }
     }catch{}
-    close(info,'completed')
+    close(info,'completed',agent.session)
   }));
   const meter = cfg.budgetMode==='off' || typeof ctx.on!=='function' ? null : observeRequests(ctx,cfg,base);
   if (meter) disposers.push(()=>meter.dispose());
@@ -429,7 +429,7 @@ export function apply(ctx, rawConfig = {}) {
     disposers.push(
       ctx.on('agent/disposed', ({ agent }) => {
         const sessionId = String(agent?.session?.id ?? '');
-        close(turns.get(agent),'cancelled')
+        close(turns.get(agent),'cancelled',agent.session)
         elevatedSessions.delete(sessionId);
         const chatId = parseChatIdFromSessionId(sessionId);
         if (chatId && sessionId) notifySessionDisposed(chatId, sessionId);
@@ -476,7 +476,7 @@ export function apply(ctx, rawConfig = {}) {
         if (prepared && data.chatId===chatId && effMid && String(data.mid)===String(effMid)) {
           const info={turn,chatId,mid:effMid,traceId:data.traceId,sid:sessionId}
           const prev=live.get(sessionId)
-          if(prev && prev.traceId!==info.traceId)close(prev,'superseded')
+          if(prev && prev.traceId!==info.traceId)close(prev,'superseded',agent.session)
           if(agent)turns.set(agent,info)
           live.set(sessionId,info)
           meter?.bind(sessionId,data,()=>{

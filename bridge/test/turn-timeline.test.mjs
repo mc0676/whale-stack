@@ -1,0 +1,67 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {randomBytes} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {openHealth} from '../src/health-observer.mjs';
+import {observeTools} from '../adapters/dsh-bridge-context/tool-observer.mjs';
+import {timeline,summarize} from '../src/turn-timeline.mjs';
+
+test('parallel and nested spans clipped and unioned, incomplete time stays unknown',()=>{
+  const turn={at:100,endedAt:200};
+  const calls=[[115,120],[110,150],[140,160],[180,190],[190,195],[196,null],[188,170],[300,400]]
+    .map(([startedAt,finishedAt])=>({startedAt,finishedAt}));
+  const t=timeline(turn,calls);
+  assert.equal(t.busy,65);
+  assert.equal(t.outside,35);
+  assert.deepEqual(t.gaps.map(g=>[g.start,g.end]),[[0,10],[60,80],[95,100]]);
+  assert.equal(t.unknown.length,3);
+  assert.equal(timeline(turn,[{startedAt:99,finishedAt:201}]).busy,100);
+  assert.equal(timeline(turn,[]).busy,null);
+  assert.equal(timeline({...turn,endedAt:null},calls).outside,null);
+  assert.equal(timeline({...turn,endedAt:0},calls).total,null);
+});
+test('cross-check uses independent IDs, tolerates reordered delivery and expires with turns',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'whale-audit-'));
+  writeFileSync(join(dir,'health-history.key'),randomBytes(32));
+  let now=Date.now();
+  const info={traceId:'secret-marker',turn:5,sid:'sid-marker'};
+  const turn={trace:info.traceId,at:now-3000,chat:'other',status:'已采用',replies:[]};
+  const b={cfg:{storage:{dbPath:join(dir,'gateway.db')}},control:{recent:new Map([[turn.trace,turn]])}};
+  let h=openHealth(b,()=>now);
+  const sent=[],obs=observeTools('','',x=>sent.push(x));
+  t.after(()=>{obs.close();h.close();rmSync(dir,{recursive:true,force:true})});
+  const call=(callId,turn=5)=>({type:'tool/call',data:{turn,callId,name:'read',get args(){throw Error()}}});
+  const result=toolCallId=>({type:'tool/result',data:{turn:5,message:{toolCallId,isError:false,get content(){throw Error()}}}});
+  const ev=[call('foreign',3),call('raw-marker'),result('raw-marker'),call('lost'),call('lost'),result('onlyResult')];
+  const session={id:info.sid,surface:{nodes:ev.keys()},eventAt:i=>ev[i]};
+  obs.event(info,ev[1]);obs.event(info,ev[2]);obs.end(info,'completed',session);
+  assert.equal(sent.length,2);
+  const [tool,audit]=sent;
+  assert.equal(JSON.stringify(audit).includes('raw-marker'),false);
+  assert.equal(h.tool({...audit,checks:[['raw-marker',1]]}),false);
+  assert.ok(h.tool(audit));assert.ok(h.tool({...audit,checks:[]}));
+  const snap=()=>h.snapshot(now-86400000,now+1000);
+  assert.equal(summarize(snap()).matched,0);
+  assert.ok(h.tool(tool));assert.ok(h.tool(tool));
+  const s=summarize(snap());
+  assert.deepEqual([s.expected,s.matched,s.noResult,s.resultOnly,s.notObserved],[3,1,1,1,2]);
+  assert.equal(s.rows.values().next().value.issue,true);
+  const missing={...info,traceId:'missing'};
+  obs.end(missing,'completed',{...session,id:'another'});
+  assert.equal(sent.length,2);
+  const none={...info,traceId:'none'};
+  b.control.recent.set('none',{...turn,trace:'none'});
+  h.record(b.control.recent.get('none'));
+  assert.equal(summarize(snap()).checked,1);
+  assert.ok(h.tool({traceId:'none',checks:[]}));
+  assert.equal(summarize(snap()).checked,2);
+  const file=join(dir,'health-history.db');
+  h.close();
+  assert.equal(readFileSync(file).includes('marker'),false);
+  now+=31*86400000;h=openHealth(b,()=>now);
+  const db=new DatabaseSync(file,{readOnly:true});
+  try{assert.equal(db.prepare('select count(*) n from hh_tool_checks').get().n,0)}finally{db.close()}
+});

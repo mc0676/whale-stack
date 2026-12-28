@@ -49,6 +49,7 @@ function manual(host){
   host.replaceChildren(style,root);
 }
 
+import {mountTimeline} from './turn-timeline.mjs';
 let current=null;
 function clear(){
   if(!current)return;
@@ -109,6 +110,11 @@ async function show(host,view,chatId,days=1){
         (data.writeErrors?' 写入异常 '+data.writeErrors+' 次，请检查服务。':'')
       : (days?'历史库暂不可用，已切回原快照。':'')+'近 24 小时最多 256 个回合，不含新工具明细。';
     owner.instance=(view==='galaxy'?galaxy:health)(root,data);
+    if(view==='health'&&data.history){
+      const timeline=document.createElement('div');
+      root.before(timeline);
+      mountTimeline(timeline,data,root);
+    }
   }catch{
     if(current===owner){
       root.replaceChildren();

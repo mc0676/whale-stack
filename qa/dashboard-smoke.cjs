@@ -51,6 +51,11 @@ async function studio(page) {
   page.on('pageerror',e=>errors.push(e.message));
   page.setDefaultTimeout(3500);
   const health=healthSnapshot({storage:{db:{prepare:()=>({all:()=>[]})}}});
+  const demoId='turn_abcd12345678';
+  const demo={...health,history:true,coverage:[],turns:[{id:demoId,channel:'group',status:'已回复',
+    at:health.to-9000,endedAt:health.to-1000,replyCount:1,requests:[],
+    audit:{expected:2,matched:1,noResult:1,resultOnly:0,notObserved:1}}],
+    tools:[{id:'call_12345',turnId:demoId,name:'read',state:'ok',startedAt:health.to-8000,finishedAt:health.to-5000}]};
   const galaxy=galaxySnapshot({entries:[{kind:'event',active:true,people:['1']}],total:1});
   let lastDays=null;
   let blocked=false;
@@ -67,7 +72,7 @@ async function studio(page) {
       if(r.headers()['x-whale-operator']!=='1'||r.headers().authorization!=='Bearer mock')errors.push('missing auth');
       if(view==='galaxy'&&chatId!=='group:1')errors.push('wrong scope');
       if(delay&&view==='galaxy')await delay;
-      return blocked?route.fulfill({status:403,body:''}):route.fulfill({json:view==='health'?health:galaxy});
+      return blocked?route.fulfill({status:403,body:''}):route.fulfill({json:view==='health'?(days?demo:health):galaxy});
     }
     if(path.startsWith('avatar'))return route.abort();
     const fixtures={
@@ -106,6 +111,13 @@ async function studio(page) {
       await page.getByLabel('统计范围',{exact:false}).selectOption(String(days));
       await page.locator('.whd-root').waitFor();
       assert.equal(lastDays,days);
+      if(days){
+        await page.getByText(/工具追踪完整率.*50.0%/).waitFor();
+        await page.getByLabel('选择回合').selectOption(demoId);
+        await page.getByText(/工具占用 3 秒/).waitFor();
+        await page.locator('[data-turn-timeline]').first().click();
+        await page.getByText(/末次调用后/).waitFor();
+      }
     }
     await page.locator('#closePanelModal').click();
     console.log('studio',width,'passed');

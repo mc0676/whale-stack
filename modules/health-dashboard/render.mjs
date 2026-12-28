@@ -465,7 +465,9 @@ function buildHealthPanel(doc, data, state) {
           }
 
           return el(doc, 'tr', null, [
-            el(doc, 'td', { class: 'whd-mono', text: t.displayId }),
+            el(doc, 'td', { class: 'whd-mono' }, [t.id?.startsWith('turn_')
+              ? el(doc,'button',{type:'button',class:'whd-pill-btn','data-turn-timeline':t.id,text:t.id.slice(0,13)+' · 时间线'})
+              : el(doc,'span',{text:t.displayId})]),
             el(doc, 'td', { text: t.channel }),
             el(doc, 'td', { class: 'whd-mono', text: formatBeijingShort(t.at) }),
             el(doc, 'td', null, badge(doc, catMeta.label, catMeta.tone)),
@@ -1020,7 +1022,9 @@ function buildToolsPanel(doc, data, state) {
                 return el(doc, 'tr', null, [
                   el(doc, 'td', { class: 'whd-mono', text: c.displayId }),
                   el(doc, 'td', { class: 'whd-mono', text: c.name }),
-                  el(doc, 'td', { class: 'whd-mono', text: c.displayTurnId }),
+                  el(doc, 'td', { class: 'whd-mono' }, [c.displayTurnId?.startsWith('turn_')&&!c.missingTurnLink
+                    ? el(doc,'button',{type:'button',class:'whd-pill-btn','data-turn-timeline':c.displayTurnId,text:c.displayTurnId.slice(0,13)+' · 时间线'})
+                    : el(doc,'span',{text:c.displayTurnId})]),
                   el(doc, 'td', null, badge(doc, c.stateKind === 'unknown' && c.rawState ? `未知 (${c.rawState})` : stMeta.label, stMeta.tone)),
                   el(doc, 'td', { class: 'whd-mono', text: formatBeijingShort(c.startedAt) }),
                   el(doc, 'td', { class: 'whd-num whd-mono', text: c.negativeDuration ? '异常（负时长）' : formatDurationMs(c.durationMs) }),
