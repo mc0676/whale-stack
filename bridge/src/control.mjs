@@ -317,6 +317,7 @@ export class Control {
     t.status='已回复'
     if(mid&&!t.replies.includes(String(mid)))t.replies.push(String(mid))
     this.saveTurn(t)
+    this.b?.wakePipeline?.recordCoreOutcome(t.chat,t.mid,true)
   }
   setIntrospect(trace,text){
     const t=this.recent.get(trace)

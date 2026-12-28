@@ -115,6 +115,7 @@ export class WakePipeline {
 
     this.chats = new Map();
     this.pendingShadow = new Map();
+    this.settledShadow = new Map();
     this.inflightTasks = new Set();
     this.recentDecisions = [];
     this.counters = {
@@ -606,14 +607,29 @@ export class WakePipeline {
   recordCoreOutcome(chatId, mid, replied) {
     if (!chatId || !mid) return;
     const key = `${chatId}/${String(mid)}`;
-    const shadow = this.pendingShadow.get(key);
-    if (!shadow) return;
-    this.pendingShadow.delete(key);
-    this.counters.gate.shadowChecks += 1;
     const didReply = Boolean(replied);
-    if (shadow.speak === didReply) this.counters.gate.shadowMatchedCore += 1;
-    if (!shadow.speak && !didReply) this.counters.gate.shadowWouldBlockSilent += 1;
-    if (!shadow.speak && didReply) this.counters.gate.shadowWouldMissReply += 1;
+    const shadow = this.pendingShadow.get(key);
+    if (shadow) {
+      this.pendingShadow.delete(key);
+      this.counters.gate.shadowChecks += 1;
+      if (shadow.speak === didReply) this.counters.gate.shadowMatchedCore += 1;
+      if (!shadow.speak && !didReply) this.counters.gate.shadowWouldBlockSilent += 1;
+      if (!shadow.speak && didReply) this.counters.gate.shadowWouldMissReply += 1;
+      this.settledShadow.set(key, { ...shadow, replied: didReply });
+      if (this.settledShadow.size > 256) this.settledShadow.delete(this.settledShadow.keys().next().value);
+      return;
+    }
+    const settled = this.settledShadow.get(key);
+    if (settled && !settled.replied && didReply) {
+      // OneBot send receipt arrived after control.stop(): upgrade outcome idempotently.
+      settled.replied = true;
+      if (settled.speak) {
+        this.counters.gate.shadowMatchedCore += 1;
+      } else {
+        this.counters.gate.shadowWouldBlockSilent = Math.max(0, this.counters.gate.shadowWouldBlockSilent - 1);
+        this.counters.gate.shadowWouldMissReply += 1;
+      }
+    }
   }
 
   async flushPending() {

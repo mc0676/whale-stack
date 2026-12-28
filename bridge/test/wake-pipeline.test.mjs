@@ -193,3 +193,28 @@ test('WakePipeline preserves legacy random_poke path when wakeGate is disabled',
   assert.equal(res.tier, 'L3');
   pipeline.stop();
 });
+
+test('WakePipeline upgrades shadow outcome idempotently when delivery receipt arrives after stop()', () => {
+  const pipeline = new WakePipeline();
+  pipeline.pendingShadow.set('group:9/101', { speak: true, tier: 'L3', reason: 'topic', at: 1 });
+  pipeline.pendingShadow.set('group:9/102', { speak: false, tier: 'L3', reason: 'chatter', at: 2 });
+
+  // stop() fires before receipt arrives -> initially recorded as silent (false)
+  pipeline.recordCoreOutcome('group:9', '101', false);
+  pipeline.recordCoreOutcome('group:9', '102', false);
+  assert.equal(pipeline.stats().gate.shadowChecks, 2);
+  assert.equal(pipeline.stats().gate.shadowMatchedCore, 1);
+  assert.equal(pipeline.stats().gate.shadowWouldBlockSilent, 1);
+  assert.equal(pipeline.stats().gate.shadowWouldMissReply, 0);
+
+  // Late OneBot receipt arrives -> upgrade both idempotently without incrementing shadowChecks
+  pipeline.recordCoreOutcome('group:9', '101', true);
+  pipeline.recordCoreOutcome('group:9', '101', true); // duplicate receipt
+  pipeline.recordCoreOutcome('group:9', '102', true);
+  const g = pipeline.stats().gate;
+  assert.equal(g.shadowChecks, 2);
+  assert.equal(g.shadowMatchedCore, 2);
+  assert.equal(g.shadowWouldBlockSilent, 0);
+  assert.equal(g.shadowWouldMissReply, 1);
+  pipeline.stop();
+});
