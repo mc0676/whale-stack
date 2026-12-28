@@ -319,3 +319,12 @@ test('reconcilePendingWithGateway reports likely-received vs not-found read-only
   assert.equal(report.results[1].verdict, 'not-found')
   assert.equal(report.results[1].suggestedAction, 'confirm-not-received')
 })
+
+test('dm-await keeps WHALE_DM_CURSOR adapter marker and multi-DM integration', () => {
+  const src = fs.readFileSync(new URL('../commands/dm-await.mjs', import.meta.url), 'utf8')
+  assert.equal(src.includes('process.env.WHALE_DM_CURSOR'), true)
+  assert.equal(src.includes('WHALE_DM_CURSOR'), true)
+  assert.equal(src.includes('fetchSessionMessages'), true)
+  assert.equal(src.includes('ownerMessages'), true)
+  assert.equal(src.includes('process.exit(1)'), true)
+})
