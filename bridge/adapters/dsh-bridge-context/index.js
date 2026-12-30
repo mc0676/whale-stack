@@ -22,6 +22,7 @@ import {createVideoReview, videoOutput, feelingGuidance, videoGuidance} from './
 export const name = 'dsh-bridge-context';
 import { mountDirectory } from './tool-directory.mjs';
 import { mountChatAgent } from './chat-agent.mjs';
+import { createBiliReplyForwarder } from './bili-reply.mjs';
 export const inject = ['systemPrompt', 'tools'];
 
 export const STATIC_CONTEXT_SECTIONS = {
@@ -191,6 +192,13 @@ export function apply(ctx, rawConfig = {}) {
   const disposers = [];
   const turns=new WeakMap();
   const live=new Map();
+  const biliReply = createBiliReplyForwarder({
+    base,
+    accessToken: cfg.accessToken,
+    deliverFn: cfg.deliverBiliReply,
+    timeoutMs: cfg.biliDeliverTimeoutMs,
+  });
+  disposers.push(() => biliReply.dispose());
   let observer,disposed=false;
   import('./tool-observer.mjs').then(({observeTools})=>{
     if(!disposed)observer=observeTools(base,cfg.accessToken)
@@ -208,6 +216,7 @@ export function apply(ctx, rawConfig = {}) {
       body:JSON.stringify({chatId,mid,traceId,silent,stage:'ended',outcome})}).catch(()=>{})
   }
   if(typeof ctx.on==='function')disposers.push(ctx.on('session/event',(session,event)=>{
+    try{biliReply.onSessionEvent(session,event)}catch{}
     if(event?.type==='tool/call'||event?.type==='tool/result'){
       try{observer?.event(live.get(session?.id),event)}catch{}
       return
@@ -441,6 +450,7 @@ export function apply(ctx, rawConfig = {}) {
     disposers.push(
       ctx.on('agent/disposed', ({ agent }) => {
         const sessionId = String(agent?.session?.id ?? '');
+        biliReply.onAgentDisposed(sessionId);
         close(turns.get(agent),'cancelled',agent.session)
         elevatedSessions.delete(sessionId);
         const chatId = parseChatIdFromSessionId(sessionId);
@@ -491,6 +501,9 @@ export function apply(ctx, rawConfig = {}) {
           if(prev && prev.traceId!==info.traceId)close(prev,'superseded',agent.session)
           if(agent)turns.set(agent,info)
           live.set(sessionId,info)
+          if (data.delivery?.enabled === true) {
+            biliReply.bindTurn(sessionId, turn, data.delivery);
+          }
           meter?.bind(sessionId,data,()=>{
             if(live.get(sessionId)!==info || agent?.session?.id!==sessionId || signal?.aborted)return
             agent.cancel?.({kind:'hook',reason:'whale-qq-idle'},{keepInbox:true})

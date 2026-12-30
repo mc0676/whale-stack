@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { persist } from './poll-runtime.js'
 
-export const videoReminder = '给主人分享或推荐视频时，发送 dm 或 notify 前检查正文：每个视频都要附上能直接打开的完整链接。用 https://www.bilibili.com/video/ 加实际 BV 号，分 P 保留 ?p=。不要只发标题、BV 号或截图，不编造链接，不为补链接重复推送。'
+export const videoReminder = '给主人分享或推荐视频时，回复前检查正文：每个视频都要附上能直接打开的完整链接。用 https://www.bilibili.com/video/ 加实际 BV 号，分 P 保留 ?p=。不要只发标题、BV 号或截图，不编造链接，不为补链接重复发送。'
 
 export function ownerHistory(rows) {
   const lines=[]
