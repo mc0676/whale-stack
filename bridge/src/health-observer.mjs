@@ -30,7 +30,18 @@ export function openHealth(bridge, now=Date.now) {
       at:t.at,endedAt:t.endedAt??null,status:t.status,
       replyCount:Array.isArray(t.replies)?t.replies.length:null}));
   }
-  let putCheck, readChecks;
+  let putCheck, readChecks, getTurnById;
+  function resolveTurn(traceId){
+    const mem=bridge.control?.recent?.get?.(traceId);
+    if(mem)return mem;
+    if(typeof traceId!=='string'||!traceId||traceId.length>256||!getTurnById)return null;
+    try{
+      const row=getTurnById.get(id('turn',traceId));
+      return row?{trace:traceId,at:row.at,endedAt:row.ended_at??null}:null;
+    }catch{
+      return null;
+    }
+  }
   function reconcile(t,rows){
     if(!Array.isArray(rows)||rows.length>1024)return false;
     const ids=new Set();
@@ -57,17 +68,20 @@ export function openHealth(bridge, now=Date.now) {
     }
   }
   function tool(b){
-    const t=bridge.control.recent.get(b?.traceId);
+    const t=resolveTurn(b?.traceId);
     if(t && b.traceId && Object.hasOwn(b,'checks'))return reconcile(t,b.checks);
+    const hasRetry=b?.retryOf!==undefined && b?.retryOf!==null;
+    if(hasRetry && (typeof b.retryOf!=='string'||!/^[a-f0-9-]{36}$/.test(b.retryOf)||b.retryOf===b.call))return false;
     if(!t || !b.traceId || typeof b.call!=='string' || !/^[a-f0-9-]{36}$/.test(b.call) ||
         !OBSERVED_NAMES.includes(b.name) || !Object.values(TOOL_STATES).includes(b.state) ||
         !Number.isSafeInteger(b.startedAt) || b.startedAt<t.at-2000 ||
         b.startedAt>now()+1000 || b.startedAt<now()-3600000 ||
         (t.endedAt && b.startedAt>t.endedAt+1000) ||
-        !(b.finishedAt===null && ['timeout','unobservable'].includes(b.state)) &&
+        !(b.finishedAt===null && ['timeout','unobservable','cancelled'].includes(b.state)) &&
         (!Number.isSafeInteger(b.finishedAt)||b.finishedAt<b.startedAt||b.finishedAt>now()+1000))return false;
     return track(history.recordTool({id:id('call',b.call),turnId:id('turn',t.trace),
-      name:b.name,state:b.state,startedAt:b.startedAt,finishedAt:b.finishedAt,retryOf:null}));
+      name:b.name,state:b.state,startedAt:b.startedAt,finishedAt:b.finishedAt,
+      retryOf:hasRetry?id('call',b.retryOf):null}));
   }
   try{
     db.exec('PRAGMA busy_timeout=25; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
@@ -79,9 +93,10 @@ export function openHealth(bridge, now=Date.now) {
         DELETE FROM hh_tool_checks WHERE turn_id=OLD.id;
       END;`);
     putCheck=db.prepare('INSERT INTO hh_tool_checks VALUES(?,?,?,?)');
+    getTurnById=db.prepare('SELECT at,ended_at FROM hh_turns WHERE id=? LIMIT 1');
     // Join on both IDs at read time: a result may have arrived after its audit.
     readChecks=db.prepare(`SELECT c.turn_id AS tid,
-      sum(c.flags>0) AS expected, count(s.id) AS matched,
+      sum(c.flags>0) AS expected, count(CASE WHEN c.flags>0 AND s.id IS NOT NULL THEN 1 END) AS matched,
       sum(c.flags=1) AS noResult, sum(c.flags=2) AS resultOnly,
       sum(c.flags>0 AND c.call_id IS NULL) AS notObserved
       FROM hh_turns t JOIN hh_tool_checks c ON c.turn_id=t.id

@@ -127,10 +127,31 @@ export function wrapToolCall(trace, fn, options = {}) {
       }
     }
 
-    const markOk = () => {
+    const notifyUnobservable = (kind) => {
+      if (!onUnobservable) return;
+      try {
+        onUnobservable({
+          id: activeId,
+          name: started && started.name ? started.name : UNKNOWN_TOOL_NAME,
+          kind,
+        });
+      } catch {
+        // 回调错误不得中断业务
+      }
+    };
+
+    const markOk = (value) => {
       if (settled) return;
       settled = true;
       cleanupSignal();
+      const resolvedUnobs = detectUnobservableReturn(value);
+      if (resolvedUnobs) {
+        if (activeId) {
+          safeFinish(trace, { id: activeId, state: TOOL_STATES.UNOBSERVABLE, finishedAt: null });
+        }
+        notifyUnobservable(resolvedUnobs);
+        return;
+      }
       if (activeId) {
         safeFinish(trace, { id: activeId, state: TOOL_STATES.OK });
       }
@@ -154,7 +175,7 @@ export function wrapToolCall(trace, fn, options = {}) {
     // 自定义非 Promise thenable：透明透传返回值与异常
     return result.then(
       (value) => {
-        markOk();
+        markOk(value);
         return value;
       },
       (err) => {
