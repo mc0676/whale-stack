@@ -1324,6 +1324,30 @@ def main(argv):
                 continue
             ctx = row['context'] or ''
             out.append({'id': mid, 'score': round(sc, 6), 'content': content, 'context': ctx, 'created_at': (row['created_at'] or '')[:10]})
+        tool = os.getenv('WHALE_MEMORY_TOOL')
+        if tool and os.getenv('WHALE_RECALL_SESSION') and not (before or after):
+            sys.path.insert(0,os.path.dirname(os.path.abspath(tool)))
+            try:
+                from scoped_search import automatic
+                verified = []
+                for hit in automatic(c,q,scope):
+                    body = redact_row_for_secret(hit['id'],hit['content'])
+                    if body == '[保密]':
+                        continue
+                    # Attribute evidence; never attach an unrelated context or tool instruction.
+                    label = hit['scope']+' QQ '+hit['author']+'（历史原话）'
+                    verified.append(dict(id=hit['id'],content=label+body[:240],context='',
+                        score=0.1,created_at=hit['date'][:10],verified=True))
+                if verified:
+                    verified = verified[:min(2,topk)]
+                    c.executemany("UPDATE memories SET last_recalled_at=?,hits_retrieved=coalesce(hits_retrieved,0)+1 WHERE id=?",
+                                  [(time.strftime('%Y-%m-%dT%H:%M:%S'),v['id']) for v in verified])
+                    c.commit()
+                    out = (verified + out)[:topk]
+            except (sqlite3.Error,ImportError,OSError,ValueError):
+                print('scoped_search_unavailable',file=sys.stderr)
+            finally:
+                sys.path.pop(0)
         print(json.dumps(out, ensure_ascii=False))
     elif cmd == 'person':
         q = argv[2] if len(argv) > 2 else ''

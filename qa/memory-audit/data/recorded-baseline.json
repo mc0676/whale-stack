@@ -1,0 +1,67 @@
+{
+  "schema": "whale-memory-audit-recorded-baseline/v1",
+  "recordedRange": "2026-12-21 ~ 2026-12-27",
+  "sourceDocuments": [
+    "docs/待办.md",
+    "reports/情绪记忆24h审计-20261226.md"
+  ],
+  "privacyNote": "Only anonymized aggregate counts recorded in local docs/reports. No chat text, QQ numbers, group IDs, or DB rows.",
+  "snapshots": {
+    "formation_20261221": {
+      "label": "群记忆整理恢复（2026-12-21）",
+      "source": "docs/待办.md",
+      "historicalExpired": 1757,
+      "protectedMessages": 488,
+      "singleCycleCommitted": 12,
+      "singleCycleRevisions": 3,
+      "remainingReviewable": 478,
+      "singleCycleChargeCny": 0.001822,
+      "note": "历史 expired 1757 条不补跑；日常整理每 10 分钟一轮、日限 ¥0.30、月限 ¥6。"
+    },
+    "batch2_baseline_20261225": {
+      "label": "记忆第二批上线前基线（2026-12-25）",
+      "source": "reports/情绪记忆24h审计-20261226.md",
+      "activeEverRetrieved": 497,
+      "activeEverInjected": null,
+      "activeEverUsed": 0,
+      "systemReminderPollution": 54,
+      "note": "上线前无 hits_injected 三级漏斗列，54 条 <system-reminder> 污染已在 12-25 清理。"
+    },
+    "batch2_24h_20261226": {
+      "label": "记忆第二批上线后 ~21h 实测（2026-12-26）",
+      "source": "reports/情绪记忆24h审计-20261226.md",
+      "activeEverRetrieved": 499,
+      "activeEverInjected": 11,
+      "injectedEvents": 14,
+      "activeEverUsed": 2,
+      "usedEvents": 2,
+      "weightAvg": 0.9993,
+      "weightMax": 1.0,
+      "systemReminderPollution": 0,
+      "dayDigestsToday": 0,
+      "openLoopsToday": 0,
+      "note": "三级漏斗首次跑通（weight 未自动抬权）；12-26 当日便签与 open_loops 曾被 220 token 单次上限阻断（已于 12-26 热修放宽至 320）。"
+    },
+    "evidence_p0_20261227": {
+      "label": "记忆证据锚点 P0（2026-12-27）",
+      "source": "docs/待办.md",
+      "oldMissingTotal": 483,
+      "recoveredEvents": 371,
+      "recoveredPersons": 78,
+      "recoveredTotal": 449,
+      "hiddenInsufficientEvidence": 34,
+      "hiddenBreakdown": {
+        "events": 22,
+        "persons": 12
+      },
+      "newlyInvalidRecovered": 11,
+      "simulated16dCountsByGroup": [3, 4, 16, 550],
+      "note": "whale_evidence 恢复可核验来源与指纹，不回填原始聊天；34 条证据不足继续隐藏。"
+    }
+  },
+  "unverified": [
+    "2026-12-27 之后线上记忆库实时 hits_retrieved / hits_injected / hits_used 及 whale_read_stats 增量未拉取（本次按边界不连接服务器）",
+    "记忆第二批（12-25 起）满一周观测仍需至 2027-01-01 左右复盘",
+    "自动召回（memory_recalls）当前仅落盘命中文本，未在表内记录跳过原因或召回 ID 列表"
+  ]
+}

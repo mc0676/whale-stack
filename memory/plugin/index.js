@@ -160,7 +160,7 @@ function filterRelevantHits(hits, query, sessionKey, now) {
   const kept = []
   for (const m of hits) {
     if (!m || typeof m.content !== 'string') continue
-    if (m.id != null && seen.has(m.id)) continue
+    if (m.id != null && seen.has(m.id) && !(m.verified && /记得|记忆|查一下|之前|说过/.test(query))) continue
     const hay = (m.content + ' ' + (m.context || '')).toLowerCase()
     const tokenHit = toks.size === 0 || [...toks].some(t => hay.includes(t))
     const highScore = Number(m.score) >= 0.08
@@ -211,22 +211,29 @@ function glyph(text) {
   return t.length <= 90 ? t : t.slice(0, 90) + '…'
 }
 
-async function recallMemory(query, scope = 'group') {
+async function recallMemory(query, scope = 'group', session = '', mid = '') {
   try {
     const trustedPriv = /^private:[1-9]\d+$/.test(scope) ? scope.slice(8)
       : scope === 'bili:owner' && TRUSTED.size ? [...TRUSTED][0] : ''
-    const { stdout } = await run(
+    const { stdout, stderr } = await run(
       'python3',
       [RECALL_SCRIPT, 'recall', query, '--topk', String(RECALL_TOPK), '--scope', scope, '--json'],
       { timeout: 8_000, maxBuffer: 1 << 20,
-        env: {...process.env, WHALE_VERIFIED_PRIVATE_QQ: trustedPriv, WHALE_RECALL_LONG_ONLY: '1'} }
+        env: {...process.env, WHALE_VERIFIED_PRIVATE_QQ: trustedPriv, WHALE_RECALL_LONG_ONLY: '1',
+          WHALE_RECALL_SESSION: session, WHALE_RECALL_MID: mid,
+          WHALE_GATEWAY_DB: process.env.WHALE_GATEWAY_DB || path.join(HOME,'whale-gateway','data','gateway.db')} }
     )
     const list = JSON.parse(stdout || '[]')
     if (!Array.isArray(list)) return []
     // score 是 PPR 概率质量，随图规模稀释（节点越多值越小），不做固定阈值过滤；
     // recall 内部已在无种子/PPR 全零时返回空，这里只要 content 合法即可。
-    return list.filter(m => m && typeof m.content === 'string')
-  } catch { return [] }
+    const hits = list.filter(m => m && typeof m.content === 'string')
+    if (stderr?.includes('scoped_search_unavailable')) {
+      hits.degraded = true
+      console.warn('[whale-memory] scoped_search_unavailable')
+    }
+    return hits
+  } catch { return Object.assign([], { degraded: true }) }
 }
 
 function formatRecall(hits) {
@@ -333,7 +340,7 @@ export function apply(ctx, rawConfig = {}) {
 
     const now = Date.now()
     const prev = lastRecall.get(key)
-    if (prev && now - prev.ts < RECALL_COOLDOWN_MS && prev.text === query) {
+    if (prev && now - prev.ts < RECALL_COOLDOWN_MS && prev.text === query && !prev.scoped) {
       recallBySession.set(key, prev.recallText || '')
       if(mid)reportRecall(chatIdOfKey(key),key,prev.recallText,mid)
       return decision
@@ -346,11 +353,11 @@ export function apply(ctx, rawConfig = {}) {
       return decision
     }
     const scope = (chat?.startsWith('private:') && TRUSTED.has(chat.slice(8))) || (chat === 'bili:owner' && TRUSTED.size) ? chat : 'group'
-    const rawHits = await recallMemory(cleanedQuery, scope)
+    const rawHits = await recallMemory(cleanedQuery, scope, key, mid)
     const hits = filterRelevantHits(rawHits, cleanedQuery, key, now)
     const recallText = formatRecall(hits)
     recallBySession.set(key, recallText)
-    lastRecall.set(key, { text: query, recallText, ts: now })
+    lastRecall.set(key, { text: query, recallText, ts: now, scoped: rawHits.degraded || hits.some(h => h.verified) })
     if (hits.length > 0) {
       markMemoryIds('mark-injected', hits.map(h => h.id))
       pendingUsedBySession.set(key, { turn, queryTokens: extractRecallTokens(cleanedQuery), hits, ts: now })
@@ -361,7 +368,7 @@ export function apply(ctx, rawConfig = {}) {
 
     // 上报召回文本或跳过原因到桥（注入检视器展示；fire-and-forget）
     if (chat) {
-      const skipWhy = hits.length ? '' : (rawHits.length ? '相关性过滤未命中' : '图谱无命中')
+      const skipWhy = hits.length ? '' : rawHits.degraded ? '记忆检索降级' : (rawHits.length ? '相关性过滤未命中' : '图谱无命中')
       try { reportRecall(chat, key, recallText, mid, skipWhy) } catch { /* ignore */ }
     }
     if (lastRecall.size > 200) lastRecall.delete(lastRecall.keys().next().value)

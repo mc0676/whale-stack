@@ -31,6 +31,7 @@ export class InboundQueue {
     this.now = opts.now ?? Date.now;
     this.slots = new Map();
     this.chains = new Map();
+    this.inFlightByChat = new Map();
     this.pending = 0;
   }
 
@@ -79,6 +80,7 @@ export class InboundQueue {
       return Promise.resolve();
     }
     this.pending += 1;
+    this.inFlightByChat.set(chatId, (this.inFlightByChat.get(chatId) ?? 0) + 1);
     const prev = this.chains.get(chatId) ?? Promise.resolve();
     const next = prev
       .catch(() => undefined)
@@ -87,7 +89,10 @@ export class InboundQueue {
         this.onWarn(`inbound deliver error (${chatId}): ${err?.message ?? err}`);
       })
       .finally(() => {
-        this.pending -= 1;
+        this.pending = Math.max(0, this.pending - 1);
+        const left = (this.inFlightByChat.get(chatId) ?? 1) - 1;
+        if (left <= 0) this.inFlightByChat.delete(chatId);
+        else this.inFlightByChat.set(chatId, left);
         if (this.chains.get(chatId) === next) this.chains.delete(chatId);
       });
     this.chains.set(chatId, next);
@@ -119,6 +124,7 @@ export class InboundQueue {
         ?? list.findLast(x => x.meta?.triggered && x.meta.triggerReason?.startsWith('keyword:'));
       const allFlags = [...new Set(list.flatMap((x) => x.meta?.flags ?? []))];
       if (list.length > 1) allFlags.push('merged_batch');
+      const mergedMessageIds = list.map((x) => String(x.event?.message_id ?? x.meta?.messageId ?? '')).filter(Boolean);
       batches.push({
         event: mergedEvent,
         meta: {
@@ -126,6 +132,7 @@ export class InboundQueue {
           ...(priority ? {triggerReason: priority.meta.triggerReason, sceneTag: priority.meta.sceneTag} : {}),
           flags: allFlags,
           mergedCount: list.length,
+          mergedMessageIds,
         },
       });
     }
@@ -138,6 +145,19 @@ export class InboundQueue {
     void task.then(() => {
       for (const resolve of waiters) resolve();
     });
+  }
+
+  hasPending(chatId) {
+    const slot = this.slots.get(chatId);
+    return Boolean(slot && slot.items.length > 0);
+  }
+
+  hasInFlight(chatId) {
+    return this.chains.has(chatId) || (this.inFlightByChat.get(chatId) ?? 0) > 0;
+  }
+
+  hasActiveWork(chatId) {
+    return this.hasPending(chatId) || this.hasInFlight(chatId);
   }
 
   depth() {

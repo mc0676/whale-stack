@@ -421,6 +421,70 @@ function timing(t,requests){
  return box
 }
 const detailCache=new Map()
+async function openFullDay(targetChat){
+ const label=targets.find(x=>x.id===targetChat)?.name||targetChat
+ const panel=dialog('完整当天数据 · '+label)
+ const body=el('div');body.style.cssText='flex:1;min-height:0;overflow:auto;padding-right:4px'
+ const bar=add(el('div','','row'),el('small','加载中…'),btn('刷新',()=>openFullDay(targetChat),'subtle push'))
+ body.append(bar);panel.append(body)
+ const data=await post('day-full',{chat:targetChat})
+ body.replaceChildren()
+ const startText=new Date(toMs(data.dayStartSec)).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})
+ body.append(add(el('div','','row'),el('small','统计起点：'+startText+'（04:00 日切）'),btn('刷新',()=>openFullDay(targetChat),'subtle push')))
+ stats(body,[
+  ['今日消息',fmt(data.totalTodayMessages)],
+  ['便签条数',fmt((data.digests||[]).length)],
+  ['未完事项',fmt((data.openLoops||[]).length)],
+  ['同步窗口',fmt((data.windowStates||[]).length)],
+ ])
+ body.append(el('h3','今日 / 昨日便签','line'))
+ if(!(data.digests||[]).length){
+  body.append(el('p','暂无便签记录','hint'))
+ }else{
+  for(const d of data.digests){
+   const card=el('div','','inj-card')
+   const tag=(d.isYesterday?'[昨日] ':'[今日] ')+(d.chatId===targetChat?'本会话':(d.label||d.chatId))
+   const head=el('div','','inj-head');head.append(el('span',tag),el('small',fmt(d.msgCount)+' 条 · '+time(d.updatedAt)))
+   card.append(head,el('pre',d.summary||'（无摘要）'))
+   if(d.publicSummary&&d.chatId!==targetChat)card.append(el('small','公开版：'+d.publicSummary))
+   body.append(card)
+  }
+ }
+ body.append(el('h3','未完事项','line'))
+ if(!(data.openLoops||[]).length){
+  body.append(el('p','暂无活跃未完事项','hint'))
+ }else{
+  for(const lp of data.openLoops){
+   const row=el('div','','inj-card')
+   row.append(el('div','[未完事项] '+lp.topic),el('small','已提及 '+fmt(lp.mentionedCount)+' 次 · 更新 '+time(lp.updatedAt)))
+   body.append(row)
+  }
+ }
+ if((data.windowStates||[]).length){
+  body.append(el('h3','跨窗口同步状态','line'))
+  const tbl=el('div')
+  for(const w of data.windowStates){
+   const card=el('div','','inj-card')
+   const head=el('div','','inj-head');head.append(el('span',w.sid),el('small','gen='+fmt(w.generation)+' · 已读 '+fmt(w.seenCount)+' · '+time(w.lastAckAt)))
+   card.append(head,el('small','floorSeq '+fmt(w.createdSeq)+' · lastAckSeq '+fmt(w.lastAckSeq)+(w.pendingCompact?' · 待压缩恢复':'')))
+   tbl.append(card)
+  }
+  body.append(tbl)
+ }
+ body.append(el('h3','今日完整对话原文（时间正序）'+(data.truncated?' · 已展示前 400 条':''),'line'))
+ if(!(data.messages||[]).length){
+  body.append(el('p','今日 04:00 以来暂无消息记录','hint'))
+ }else{
+  const lines=data.messages.map(m=>{
+   const hm=new Date(toMs(m.ts)).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})
+   const ch=m.chatId!==targetChat?(m.chatId==='bili:owner'?'[B站私信] ':m.chatId.startsWith('private:')?'[QQ私聊] ':''):''
+   return '['+hm+' '+ch+m.speaker+'] '+m.text
+  }).join('\n')
+  const pre=el('pre',lines)
+  pre.style.cssText='max-height:420px;background:#0f1722;border:1px solid var(--line);border-radius:7px;padding:10px;white-space:pre-wrap;overflow-wrap:break-word;overflow:auto'
+  body.append(pre)
+ }
+}
 function renderInjected(box,t,v){
  box.replaceChildren()
  const defs=[['sceneProfile','群/私聊档案'],['annotationText','场景与发言人'],['direct','引用原文'],['dayText','当天记忆'],['background','群聊背景'],['recall','长期记忆召回'],['mood','心情槽'],['judge','内省与判定']]
@@ -445,14 +509,17 @@ function renderInjected(box,t,v){
    }
   }else{text=v.sections?.[k]||''}
   const meta=t.layers?.[k]
+  const dayBtn=k==='dayText'?(()=>{const b=btn('查看完整当天数据',()=>openFullDay(chat),'subtle');b.style.cssText='padding:2px 7px;font-size:11px;margin-left:6px';return b})():null
   if(!text){
    const card=el('div','','inj-card inj-empty')
    const head=el('div','','inj-head');head.append(el('span',label),el('small',emptyWhy[k]||'本轮未注入'))
+   if(dayBtn)head.append(dayBtn)
    card.append(head);box.append(card)
    continue
   }
   const card=el('div','','inj-card')
   const head=el('div','','inj-head');head.append(el('span',label),el('small',badge||(meta?fmt(meta.bytes)+' B'+(meta.changed?' · 已变':''):fmt(text.length)+' 字')))
+  if(dayBtn)head.append(dayBtn)
   card.append(head,el('pre',text))
   box.append(card)
  }
@@ -479,12 +546,20 @@ function turnDiagnostics(t,requests){
  box.append(el('h3','状态诊断'),stages)
  const z=t.diagnostics||{},a=t.attention
  const bits=[]
+ if(z.participation){
+  const p=z.participation
+  bits.push('本群连续沉默 '+fmt(p.streak)+' 次 · '+(p.shown?['自由参与','鼓励接话','寻找切入点','鼓励主动参与'][p.level]:p.skip==='budget'?'空间不足，省略提示':'定向消息，省略提示'))
+ }
  if(z.omitted!=null)bits.push('省略背景 '+fmt(z.omitted)+' 条')
  if(z.beforeWindow>0)bits.push('窗口前 '+fmt(z.beforeWindow)+' 条')
  if(z.day){
   const q=z.day
   bits.push((q.fresh?'新窗口 · ':'延续窗口 · ')+'当天候选 '+fmt(q.candidates)+' · 选中 '+fmt(q.selected)+' · 注入 '+fmt(q.inserted)+(q.excerpts?' · 节选 '+fmt(q.excerpts):'')+(q.yesterdayCount?' · 昨日便签 '+fmt(q.yesterdayCount)+' 条':'')+(q.openLoopCount?' · 未完事项 '+fmt(q.openLoopCount)+' 条':'')+'（'+fmt(q.used)+'/'+fmt(q.cap)+' B）')
   if(q.detail!=null)bits.push('重点 '+fmt(q.detail)+' · 简略 '+fmt(q.brief)+' · 重点未入回顾 '+fmt(q.detailMissing))
+ }
+ if(z.windowSync){
+  const w=z.windowSync
+  bits.push('跨窗口同步 '+w.mode+' · 选中 '+fmt(w.selectedExchanges)+'/'+fmt(w.candidateExchanges)+' 组 · 遗漏 '+fmt(w.omittedExchanges)+' 组 · '+fmt(w.usedBytes)+'/'+fmt(w.capBytes)+' B'+(w.degradeReason?' · '+w.degradeReason:''))
  }
  if(z.participationSkipped>0)bits.push('过滤旁路 '+fmt(z.participationSkipped)+' 条')
  for(const [label,counts] of [['当前媒体',z.media],['引用媒体',z.quoteMedia]]){

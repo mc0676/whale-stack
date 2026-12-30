@@ -50,6 +50,7 @@ export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJs
       counters: bridge.counters,
       smallLlm: bridge.smallLlm?.stats?.(bridge.now()) ?? null,
       wake: bridge.wakePipeline?.stats?.() ?? null,
+      privateWindow: bridge.privateWindow?.status?.(bridge, bridge.now()) ?? null,
       memoryMb: {
         rss: Math.round(mem.rss / 1048576),
         heapUsed: Math.round(mem.heapUsed / 1048576),
@@ -63,6 +64,20 @@ export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJs
       ok: true,
       smallLlm: bridge.smallLlm?.stats?.(bridge.now()) ?? null,
       wake: bridge.wakePipeline?.stats?.() ?? null,
+    });
+    return true;
+  }
+
+  if (sub === '/private-window' && req.method === 'GET') {
+    send(200, {
+      ok: true,
+      ...(bridge.privateWindow?.status?.(bridge, bridge.now()) ?? {
+        config: { enabled: false, mode: 'off' },
+        stats: { evaluated: 0, rotated: 0, observed: 0, blockedByReason: {} },
+        rotatedSidCount: 0,
+        chats: [],
+        recentDecisions: [],
+      }),
     });
     return true;
   }

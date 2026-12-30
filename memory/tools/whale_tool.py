@@ -98,9 +98,48 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
     scope,_,seq,sender = context
     src = db if rehearsal is None else rehearsal
     mid = str(args.get('mid',''))
-    if args.keys()-{'action','mid','qq','offset','phrase'}:
+    if args.keys()-{'action','mid','qq','offset','phrase','groupId'}:
         return ''
     op = args.get('action')
+    target = args.get('groupId')
+    if 'groupId' in args and not target:
+        return ''
+    if target is not None and (not isinstance(target,str) or not re.fullmatch(r'[1-9][0-9]{3,18}',target)
+                               or op not in ('history','scroll','timeline','event','background')):
+        return ''
+    # Explicit owner history never falls back to another conversation.
+    if rehearsal is None and (target or op in ('timeline','event','background','scroll','person','profile')):
+        from scoped_search import search,owner,group_history
+        primary=owner(context)
+        if target and not primary:
+            return ''
+        phrase=args.get('phrase','')
+        actor=str(args.get('qq',''))
+        offset=args.get('offset',0)
+        if not isinstance(phrase,str) or len(phrase)>40 or type(offset)!=int or offset<0:
+            return ''
+        if primary and (target or phrase.strip() or actor):
+            if target and op in ('history','scroll'):
+                matches=group_history(db,context,'group:'+target,phrase,actor,offset,allowed)
+            else:
+                matches=search(db,context,phrase,actor,'group:'+target if target else '',
+                               offset,limit=20,allowed=allowed)
+            items=[]
+            answer=''
+            for row in matches:
+                text=row['content'].replace('\n',' ')[:160]
+                item=dict(time=row['date'],source=row['scope'],qq=row['author'],text=text,id=row['id'])
+                candidate=encode(dict(rows=items+[item],next=row['seq']))
+                if size(candidate)>budget:
+                    break
+                items.append(item)
+                if row['id'] is not None:
+                    refs['m:'+str(row['id'])]=text
+                answer=candidate
+            if answer or target or op in ('background','scroll'):
+                return answer
+    elif target:
+        return ''
     if op=='scroll':
         if not re.fullmatch(r'group:[1-9][0-9]*', scope):
             return ''
@@ -253,6 +292,8 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
             if offset>0:
                 sql+=" AND id<?"
                 params.append(offset)
+            if _is_trusted_private(scope) and db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_scoped'").fetchone():
+                sql+=" AND NOT EXISTS(SELECT 1 FROM whale_scoped WHERE legacy=memories.id)"
             # Apply user filters before the result cap, including Unicode casefold.
             sql+=" ORDER BY id DESC"
             matched=[]
@@ -324,11 +365,14 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
         if actor and not re.fullmatch('[1-9][0-9]{3,19}',actor):
             return ''
         out=[]
+        exclusion=''
+        if _is_trusted_private(scope) and db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_scoped'").fetchone():
+            exclusion=" AND NOT EXISTS(SELECT 1 FROM whale_scoped WHERE legacy=memories.id)"
         for mid,dt,cnt,cxt in db.execute("""SELECT id, substr(coalesce(created_at,''),1,10), content, coalesce(context,'')
             FROM memories
             WHERE privacy IN (0,1) AND is_active=1 AND retired=0
               AND kind IN ('fact','preference','rule','note')
-            ORDER BY id DESC"""):
+            """+exclusion+" ORDER BY id DESC"):
             hay=(cnt or '')+' '+(cxt or '')
             if phrase and phrase.casefold() not in hay.casefold():
                 continue

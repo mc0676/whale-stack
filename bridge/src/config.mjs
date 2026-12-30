@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
+import { normalizePrivateWindowConfig } from './private-window.mjs';
 
 const DSH_HOME = process.env.DSH_HOME
   || path.join(process.env.HOME || process.env.USERPROFILE || homedir(), '.dsh');
@@ -35,8 +36,18 @@ export const DEFAULT_CONFIG = {
     maxMessagesPerChat: 1000,
     maxMessageAgeDays: 14,
     contextDefaultLimit: 15,
+    // Bridge-injected context byte limits (NOT full LLM model input token limits)
     contextMaxBytes: 4800,
     todayMaxBytes: 2000,
+    windowSync: {
+      // Default false: keep existing 2000/4800 bridge ceiling unless explicitly opted in
+      enabled: false,
+      baseBudgetBytes: 2000,
+      maxBudgetBytes: 8192,
+      maxContextBytes: 12288,
+      digestReserveBytes: 1200,
+      clockSkewGraceSec: 5,
+    },
     participationContext: false,
     sharedEvents: [],
     contextBootstrapLimit: 12,
@@ -199,6 +210,19 @@ export const DEFAULT_CONFIG = {
       stripBoundaryLeakage: true,
       dropExactPrefixes: ['✅ 已开启新会话'],
     },
+    privateWindow: {
+      enabled: true,
+      mode: 'observe',
+      mediumTokens: 25_000,
+      mediumIdleMs: 30 * 60_000,
+      highTokens: 40_000,
+      highIdleMs: 10 * 60_000,
+      hardTokens: 60_000,
+      postTurnSettleMs: 1_500,
+      checkIntervalMs: 30_000,
+      preInboundWaitMs: 600,
+      cooldownMs: 60_000,
+    },
     mood: {
       enabled: true,
       llmPath: dshPath('llm.mjs'),
@@ -207,7 +231,12 @@ export const DEFAULT_CONFIG = {
       groupThrottle: true,
       couplingFloorRatio: 0.5,
       reasonMaxAgeMs: 2 * 3600_000,
-      residualThresholds: { afterglow: 8, knot: 8, burnout: 12 },
+      residualThresholds: { afterglow: 5, knot: 8, burnout: 12 },
+      emotionOverflowThreshold: 82,
+      bondOverflowThreshold: 95,
+      bondReboundTo: 80,
+      bondOverflowCooldownMs: 24 * 3600_000,
+      bondOverflowDisplayMs: 2 * 3600_000,
     },
   },
 };
@@ -268,6 +297,7 @@ export function normalizeConfig(raw = {}, rootDir = process.cwd(), opts = {}) {
   cfg.personaPath=runtime.personaPath;
   cfg.groupsPath=runtime.groupsPath;
   cfg.behavior.mood={...cfg.behavior.mood,llmPath:runtime.llmPath,inboxPath:runtime.inboxPath};
+  b.privateWindow = normalizePrivateWindowConfig(b.privateWindow);
   cfg.storage.dbPath = path.resolve(rootDir, cfg.storage.dbPath);
   cfg.logging.dir = path.resolve(rootDir, cfg.logging.dir);
   if (Array.isArray(b.commands?.verbs) && b.commands.verbs.includes('reset')) {

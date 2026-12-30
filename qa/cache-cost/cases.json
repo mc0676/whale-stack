@@ -1,0 +1,14 @@
+{
+  "rates": {"input": 1.5, "cached": 0.075, "output": 7.5},
+  "before": {"input": 100000, "cached": 90000, "output": 1000},
+  "cases": [
+    {
+      "after": {"input": 60000, "cached": 0, "output": 1000},
+      "expected": {"beforeUsd": 0.02925, "afterUsd": 0.0975, "savedUsd": -0.06825}
+    },
+    {
+      "after": {"input": 60000, "cached": 54000, "output": 1000},
+      "expected": {"beforeUsd": 0.02925, "afterUsd": 0.02055, "savedUsd": 0.0087}
+    }
+  ]
+}

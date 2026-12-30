@@ -35,11 +35,11 @@ export function registerMemory(ctx, home, gateway, transport, bridge={}, onEvide
   const dispose = ctx.tools.register({
     name: 'whale_memory',
     description: '仅查授权会话记忆。empty 表示本次未命中，其他错误不代表没有记忆。查人物/事件/旧话题用此工具，拉近期原话优先用 whale_recent_chat。today今天，history历史，person人物，event事件，profile人物印象分页，timeline按phrase或qq追溯事件[时间,主题,来源mid]。remember记原话，quote取原文，均传mid。翻页offset用next。'
-      + 'scroll向前查本群消息，可筛qq或phrase。'
+      + 'scroll向前查本群消息。主人私聊跨群找原话用timeline+phrase，查指定群用history+groupId(纯数字字符串)，可筛qq或phrase，限可核验记录，不用qq_group_history。'
       + (background ? 'background按phrase单个主题查本群旧话题，无署名。' : ''),
     parameters: { type:'object', required:['action'], additionalProperties:false, properties:{
       action: {type:'string',enum:['today','history','scroll','person','event','timeline','profile','remember','quote',...(background?['background']:[])]},
-      qq:str, phrase:str, mid:str, offset:{ type:'integer' }
+      qq:str, phrase:str, groupId:str, mid:str, offset:{ type:'integer' }
     }},
     output: {
       schema: {type:'object',properties:{text:str},required:['text'],additionalProperties:false},
@@ -49,7 +49,7 @@ export function registerMemory(ctx, home, gateway, transport, bridge={}, onEvide
       const entry = bound.get(exec?.agent)
       const status = code => ({text:JSON.stringify({status:code})})
       if (!entry || exec.signal?.aborted || entry.session !== exec.agent.session?.id) return status('forbidden')
-      if (['scroll','background'].includes(args?.action) && !entry.session.startsWith('onebot-group-'))
+      if (['scroll','background'].includes(args?.action) && !/^onebot-(?:group|private)-/.test(entry.session))
         return status('group_required')
       try {
         const mid=await anchorFor(entry,exec.signal)

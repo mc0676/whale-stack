@@ -589,12 +589,23 @@ export class GatewayStorage {
   }
 
   revokeEvidence(scope,mid) {
-    if(!/^group:[1-9]\d*$/.test(scope)||!/^[-]?\d+$/.test(String(mid)))return;
+    const s=String(scope??''), m=String(mid??'');
+    const isQQ=/^(?:group|private):[1-9]\d*$/.test(s);
+    const isBiliOwner=s==='bili:owner';
+    if(!isQQ && !isBiliOwner)return;
+    if(isQQ ? !/^-?\d+$/.test(m) : !/^[A-Za-z0-9:_-]{1,64}$/.test(m))return;
     this.db.exec('BEGIN IMMEDIATE');
     try{
-      this.db.prepare('INSERT OR IGNORE INTO whale_revoked VALUES(?,?)').run(scope,String(mid));
-      this.db.prepare('DELETE FROM whale_evidence WHERE scope=? AND mid=?').run(scope,String(mid));
-      this.db.prepare('DELETE FROM messages WHERE chat_id=? AND message_id=?').run(scope,String(mid));
+      const existing=this.db.prepare('SELECT seq FROM messages WHERE chat_id=? AND message_id=? LIMIT 1').get(s,m);
+      this.db.prepare('INSERT OR IGNORE INTO whale_revoked VALUES(?,?)').run(s,m);
+      if(s.startsWith('group:'))this.db.prepare('DELETE FROM whale_evidence WHERE scope=? AND mid=?').run(s,m);
+      if(existing?.seq){
+        const hasSeen=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whale_window_seen'").get();
+        const hasTurns=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whale_window_turns'").get();
+        if(hasSeen)this.db.prepare('DELETE FROM whale_window_seen WHERE seq=?').run(existing.seq);
+        if(hasTurns)this.db.prepare('DELETE FROM whale_window_turns WHERE chat_id=? AND seq=?').run(s,existing.seq);
+      }
+      this.db.prepare('DELETE FROM messages WHERE chat_id=? AND message_id=?').run(s,m);
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e}
   }

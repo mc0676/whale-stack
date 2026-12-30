@@ -1,7 +1,8 @@
 import { pilotOwner, trustedQQs } from './day-memory.mjs'
 import { formatSpeaker } from './turn-context.mjs'
 import { logicalDayKey as day, logicalDayStart, isCommandText } from './shared-utils.mjs'
-export { isCommandText }
+import { WindowSync, SYNC_HEADER, DEFAULT_WINDOW_SYNC_MAX_BYTES, primaryOwnerQQ } from './window-sync.mjs'
+export { isCommandText, SYNC_HEADER }
 // The gateway keeps references only. Never copy a transcript into a second prompt store.
 const number=x=>/^[1-9]\d*$/.test(String(x))
 const bytes=s=>Buffer.byteLength(s,'utf8')
@@ -55,7 +56,7 @@ export function extractTerms(s) {
 const terms = extractTerms
 
 export class ConversationDay {
-  constructor(store,{memory,grants=[]}={}){
+  constructor(store,{memory,grants=[],windowSync={}}={}){
     this.db=store.db
     this.memory=memory
     this.grants=Array.isArray(grants)?grants.slice(0,32):[]
@@ -68,9 +69,18 @@ export class ConversationDay {
       PRIMARY KEY(bot,chat,seq));
       CREATE TABLE IF NOT EXISTS whale_seen(
       bot TEXT,chat TEXT,session TEXT,seq INTEGER,stamp INTEGER,
-      PRIMARY KEY(bot,chat,session,seq));`)
+      PRIMARY KEY(bot,chat,session,seq));
+      CREATE TABLE IF NOT EXISTS whale_revoked(
+      scope TEXT NOT NULL,mid TEXT NOT NULL,PRIMARY KEY(scope,mid));`)
+    this.windowSync=new WindowSync(this.db,{
+      ...windowSync,
+      maxBytes:windowSync.maxBytes??windowSync.maxBudgetBytes??DEFAULT_WINDOW_SYNC_MAX_BYTES,
+    })
   }
-  note(bot,row,relation={},sent=false){
+  classifyWindow(args){return this.windowSync.classifyWindow(args)}
+  markCompacted(args){return this.windowSync.markCompacted(args)}
+  revokeMessage(scope,mid){return this.windowSync.revokeMessage(scope,mid)}
+  note(bot,row,relation={},sent=false,meta={}){
     if(!row || !number(bot) || !row.message_id || !row.seq)return
     const direct=row.chat_type==='private'||row.chat_type==='bili'||relation.targets?.includes(String(bot))
     const parent=relation.reply?this.db.prepare('SELECT sent FROM whale_participation p JOIN messages m ON p.seq=m.seq WHERE p.bot=? AND p.chat=? AND m.message_id=?').get(String(bot),row.chat_id,String(relation.reply)):null
@@ -81,6 +91,14 @@ export class ConversationDay {
       if(ids.length)this.db.prepare('INSERT OR IGNORE INTO whale_day_targets VALUES(?,?,?,?,?)')
         .run(String(bot),row.chat_id,row.seq,row.ts,JSON.stringify(ids))
     }
+    this.windowSync.noteMessage({
+      bot,
+      row,
+      ownerQQs:meta.ownerQQs??trustedQQs(),
+      confirmed:Boolean(sent||!row.is_bot),
+      sourceSid:meta.sid||'',
+      turnId:meta.traceId||'',
+    })
     if(this.lastDay!==day(row.ts)){
       const start=logicalDayStart(day(row.ts))
       this.db.prepare('DELETE FROM whale_seen WHERE stamp<?').run(start)
@@ -89,11 +107,12 @@ export class ConversationDay {
       this.lastDay=day(row.ts)
     }
   }
-  markSeen(bot,chat,sid,seq,stamp){
+  markSeen(bot,chat,sid,seq,stamp,meta={}){
     const n=Number(seq)
     if(!number(bot)||!chat||!sid||!Number.isSafeInteger(n))return
     this.db.prepare('INSERT OR IGNORE INTO whale_seen VALUES(?,?,?,?,?)')
       .run(String(bot),String(chat),String(sid),n,Number(stamp)||Math.floor(Date.now()/1000))
+    this.windowSync.markSeen({bot,chatId:chat,sid,seq:n,stamp,ownerQQs:meta.ownerQQs??trustedQQs()})
   }
   summaries(current,bot,sid,fresh){
     if(current.chat_type!=='group')return []
@@ -148,25 +167,107 @@ export class ConversationDay {
     }catch{return []}
     return results
   }
-  prepare({current,bot,sid,fresh,reply,approved,now,maxBytes=1000,delta=[],ownerQQs=trustedQQs()}){
+  prepare({current,bot,sid,fresh,reply,approved=[],now,maxBytes=1000,delta=[],ownerQQs=trustedQQs(),
+    windowGen=null,compacted=false,mergedSeqs=[],digestAvailable=false,syntheticAnchor=false}){
     const chat=current.chat_id
     const empty={today:[],delta:[],skipped:delta.length}
-    if(!sid||!number(bot)||day(current.ts)!==day(Math.floor(now/1000)))return empty
+    const nowSec=Math.floor(now/1000)
+    if(!sid||!number(bot))return empty
     const group=current.chat_type==='group'
     const isBili=chat.startsWith('bili:')
     if(!group && !isBili && chat!=='private:'+current.user_id)return empty
     const ownerSet=new Set((ownerQQs||[]).map(String).filter(Boolean))
     const isOwnerPriv=(current.chat_type==='private'&&ownerSet.has(String(current.user_id)))||chat==='bili:owner'
+    if(isOwnerPriv ? Math.abs(nowSec-Number(current.ts))>86400 : day(current.ts)!==day(nowSec))return empty
+    const cap=Math.max(0,Math.min(16384,Number(maxBytes)||0))
+    const query=terms(current.raw_text)
+    const mentionsGroup=/群里|群聊|刚才群|那边群|群友|刚刚在群/.test(String(current.raw_text||''))
     const start=logicalDayStart(day(current.ts))
+
+    if(isOwnerPriv){
+      const ws=this.windowSync.prepare({
+        current,bot,sid,ownerQQs,reply,now,
+        maxBytes:Math.min(this.windowSync.maxBytes||DEFAULT_WINDOW_SYNC_MAX_BYTES,cap),
+        windowGen,compacted,mergedSeqs,digestAvailable,
+        callerFresh:typeof fresh==='boolean'?fresh:null,
+        syntheticAnchor,
+      })
+      if(ws){
+        const today=[...ws.items]
+        let left=Math.max(0,cap-ws.stats.usedBytes)
+        const groupRows=this.db.prepare(`SELECT m.seq,m.chat_id,m.chat_type,m.user_id,m.nick,m.title,m.message_id,m.ts,m.raw_text,
+          m.is_admin,m.is_bot,p.sent,p.direct,p.reply,v.seq AS seen
+          FROM whale_participation p JOIN messages m ON p.seq=m.seq AND p.chat=m.chat_id
+          LEFT JOIN whale_seen v ON v.bot=p.bot AND v.chat=? AND v.session=? AND v.seq=p.seq
+          WHERE p.bot=? AND m.chat_type='group' AND (p.sent=1 OR p.direct=1) AND m.seq<? AND m.ts BETWEEN ? AND ?
+            AND NOT EXISTS(SELECT 1 FROM whale_revoked rv WHERE rv.scope=m.chat_id AND rv.mid=m.message_id)
+          ORDER BY m.seq DESC`).all(chat,sid,String(bot),current.seq,start,current.ts)
+        const groupCandidates=[]
+        for(const r of groupRows){
+          if(r.is_bot && !r.sent)continue
+          if(String(r.message_id)===String(reply)||!r.raw_text||isCommandText(r.raw_text)||(!fresh&&r.seen))continue
+          if(!r.sent && !r.direct)continue
+          if(!r.sent && r.is_admin!==0 && !ownerSet.has(String(r.user_id)) && String(r.user_id)!==pilotOwner(r.chat_id))continue
+          const rNick=String(r.nick||'').trim()
+          const nickHit=Boolean(rNick && rNick.length<=4 && !/^\d+$/.test(rNick) && String(current.raw_text||'').includes(rNick))
+          const overlapCount=[...terms(r.raw_text)].filter(t=>query.has(t)).length+(nickHit?1:0)
+          const overlap=overlapCount>0
+          if(!fresh && !(overlapCount>=2||(overlapCount>=1&&(mentionsGroup||nickHit))))continue
+          const recent=current.ts-r.ts<=300
+          if(!fresh&&!recent&&!overlap)continue
+          const hhmm=new Date((r.ts+28800)*1000).toISOString().slice(11,16)
+          const baseSpeaker=formatSpeaker({title:r.title,nick:r.nick,qq:r.user_id,isBot:Boolean(r.sent)})
+          const fields=[hhmm,'[群] '+baseSpeaker,r.raw_text]
+          const rank=4*Number(overlap)+2*Number(recent)+Number(r.sent===1)
+          groupCandidates.push({seq:r.seq,fields,rank})
+        }
+        const selected=new Set(today.filter(t=>t.seq!==null).map(t=>t.seq))
+        const crossGroupMax=fresh?3:2
+        let crossGroupCount=0
+        for(const r of groupCandidates.sort((a,b)=>b.rank-a.rank||b.seq-a.seq)){
+          if(selected.has(r.seq)||crossGroupCount>=crossGroupMax)continue
+          const full=`[${r.fields[0]} ${r.fields[1]}] ${r.fields[2]}`
+          const allowance=Math.min(left,260)
+          const text=bytes(full)+1>allowance?fitDayRow(r.fields,allowance-1):full
+          if(!text)continue
+          const n=bytes(text)+1
+          if(n>left)continue
+          today.push({seq:r.seq,text,refs:undefined,detail:false,brief:false,excerpt:text!==full,sync:false,ackable:true})
+          selected.add(r.seq)
+          crossGroupCount++
+          left-=n
+        }
+        return {
+          today,
+          delta:[],
+          skipped:delta.length,
+          stats:{
+            cap,
+            used:cap-left,
+            candidates:ws.stats.candidateExchanges+groupCandidates.length,
+            selected:today.length,
+            detailCandidates:ws.items.filter(r=>r.detail).length,
+            excerpts:today.filter(r=>r.excerpt).length,
+          },
+          windowSync:ws.stats,
+          windowInfo:ws.windowInfo,
+          syncHeader:ws.header,
+        }
+      }
+    }
+
     let data
     if(isOwnerPriv){
-      const privChats=[...new Set(['bili:owner',...[...ownerSet].map(q=>`private:${q}`)])]
+      const primary=primaryOwnerQQ(ownerQQs)
+      const isPrimaryDomain=chat==='bili:owner'||(Boolean(primary)&&chat===`private:${primary}`)
+      const privChats=isPrimaryDomain?['bili:owner',...(primary?[`private:${primary}`]:[])]:[chat]
       const ph=privChats.map(()=>'?').join(',')
       data=this.db.prepare(`SELECT m.seq,m.chat_id,m.chat_type,m.user_id,m.nick,m.title,m.message_id,m.ts,m.raw_text,m.text_summary,
         m.is_admin,m.is_bot,p.sent,p.direct,p.reply,v.seq AS seen
         FROM whale_participation p JOIN messages m ON p.seq=m.seq AND p.chat=m.chat_id
         LEFT JOIN whale_seen v ON v.bot=p.bot AND v.chat=? AND v.session=? AND v.seq=p.seq
         WHERE p.bot=? AND (p.chat IN (${ph}) OR (m.chat_type='group' AND (p.sent=1 OR p.direct=1))) AND m.seq<? AND m.ts BETWEEN ? AND ?
+          AND NOT EXISTS(SELECT 1 FROM whale_revoked rv WHERE rv.scope=m.chat_id AND rv.mid=m.message_id)
         ORDER BY m.seq DESC`).all(chat,sid,String(bot),...privChats,current.seq,start,current.ts)
     }else{
       data=this.db.prepare(`SELECT m.seq,m.chat_id,m.chat_type,m.user_id,m.nick,m.title,m.message_id,m.ts,m.raw_text,m.text_summary,
@@ -176,13 +277,12 @@ export class ConversationDay {
         LEFT JOIN whale_day_targets t ON t.bot=p.bot AND t.chat=p.chat AND t.seq=p.seq
         LEFT JOIN whale_seen v ON v.bot=p.bot AND v.chat=p.chat AND v.session=? AND v.seq=p.seq
         WHERE p.bot=? AND p.chat=? AND m.seq<? AND m.ts BETWEEN ? AND ?
+          AND NOT EXISTS(SELECT 1 FROM whale_revoked rv WHERE rv.scope=m.chat_id AND rv.mid=m.message_id)
         ORDER BY m.seq DESC`).all(sid,String(bot),chat,current.seq,start,current.ts)
     }
     const accepted=new Set(approved.map(x=>x.seq))
     const latest=delta.length?delta[0].seq:current.seq
     const candidates=this.summaries(current,bot,sid,fresh)
-    const query=terms(current.raw_text)
-    const mentionsGroup=/群里|群聊|刚才群|那边群|群友|刚刚在群/.test(String(current.raw_text||''))
     const groupMeta=new Map()
     for(const r of data){
       const cross=r.chat_id!==chat
@@ -215,8 +315,7 @@ export class ConversationDay {
       const rank=detail?(r.sent?19:20):brief?Number(overlap)+Number(recent):4*Number(overlap)+2*Number(recent)+Number(r.sent===1)+Number(crossPriv)
       candidates.push({seq:r.seq,fields,detail,brief,crossGroup:cross&&r.chat_type==='group',rank})
     }
-    let left=Math.max(0,Math.min(2800,Number(maxBytes)||0))
-    const cap=left
+    let left=cap
     const today=[]
     const selected=new Set()
     const crossGroupMax=fresh?3:2
@@ -249,18 +348,48 @@ export class ConversationDay {
       stats:{cap,used:cap-left,candidates:candidates.length,selected:today.length,
         detailCandidates:candidates.filter(r=>r.detail).length,excerpts:today.filter(r=>r.excerpt).length}}
   }
-  stage(trace,bot,current,sid,seqs,today=[]){
+  stage(trace,bot,current,sid,seqs,today=[],meta={}){
     if(!trace||!sid||!number(bot))return
-    const seen=new Set([...seqs,current.seq])
+    const nonAckable=new Set(today.filter(t=>t.ackable===false||t.seq===null||t.seq===undefined).map(t=>t.seq))
+    const ackableSeqs=(seqs||[]).filter(s=>s!==null&&s!==undefined&&!nonAckable.has(s))
+    const q=Number(meta.windowInfo?.directQuoteSeq)
+    const ackDirectQuote=Number.isSafeInteger(q)&&q>0&&meta.quoteClipped!==true&&meta.quoteMissing!==true
+    const seen=new Set(meta.syntheticAnchor?ackableSeqs:[...ackableSeqs,current.seq])
+    if(ackDirectQuote)seen.add(q)
     for(const item of today)if(seen.has(item.seq))for(const ref of item.refs??[])seen.add(ref)
     this.pending.set(trace,{bot:String(bot),chat:current.chat_id,sid,seqs:[...seen],stamp:current.ts})
     if(this.pending.size>128)this.pending.delete(this.pending.keys().next().value)
+    if(meta.windowInfo){
+      const ackSet=new Set(ackableSeqs)
+      const ackableSyncSeqs=today.filter(t=>t.sync&&t.ackable!==false&&t.seq!==null&&ackSet.has(t.seq)).map(t=>t.seq)
+      const earliestSelectedSeq=ackableSyncSeqs.length?Math.min(...ackableSyncSeqs):0
+      this.windowSync.stage({
+        traceId:trace,
+        bot,
+        current,
+        sid,
+        windowInfo:meta.windowInfo,
+        ackSeqs:ackDirectQuote?[...ackableSyncSeqs,q]:ackableSyncSeqs,
+        mergedSeqs:meta.mergedSeqs||[],
+        stamp:current.ts,
+        omittedExchanges:meta.windowSync?.omittedExchanges||0,
+        earliestSelectedSeq,
+        syntheticAnchor:Boolean(meta.syntheticAnchor),
+      })
+    }
   }
-  ack(trace){
+  ack(trace,verify={}){
+    let wsRes=null
+    if(this.windowSync.hasPending(trace)||this.windowSync.isAcked(trace)){
+      wsRes=this.windowSync.ack(trace,verify)
+      if(wsRes.mismatch||wsRes.staleGeneration)return wsRes
+    }
     const p=this.pending.get(trace)
-    if(!p)return
-    for(const seq of p.seqs)this.db.prepare('INSERT OR IGNORE INTO whale_seen VALUES(?,?,?,?,?)')
-      .run(p.bot,p.chat,p.sid,seq,p.stamp)
-    this.pending.delete(trace)
+    if(p){
+      for(const seq of p.seqs)this.db.prepare('INSERT OR IGNORE INTO whale_seen VALUES(?,?,?,?,?)')
+        .run(p.bot,p.chat,p.sid,seq,p.stamp)
+      this.pending.delete(trace)
+    }
+    return {ok:true,idempotent:Boolean(wsRes?.idempotent),staleGeneration:Boolean(wsRes?.staleGeneration)}
   }
 }

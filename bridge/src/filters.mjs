@@ -385,30 +385,175 @@ export class RepeatDetector {
   }
 }
 
+const BOUNDARY_RESIDUAL_RE = /<\/?user_message(?=$|[\s/>])/i;
+const BOUNDARY_META_RE = /^[ \t]*(?:Time sampled while preparing turn|Browser time zone for this request:|Elapsed since the preceding model-visible message:).*\r?\n?/gm;
+const BOUNDARY_USER_LINE_RE = /^[ \t]*<\/?user>[ \t]*\r?\n?/gm;
+const BOUNDARY_USER_TAIL_RE = /(\S)(<\/user>[ \t]*)$/gm;
+const BOUNDARY_TRANSCRIPT_PREFIX_RE = /(?:^[ \t]*|[ \t]+)(?:user|assistant|system)\[\d{1,2}:\d{2}(?::\d{2})?\][^<\n]*$/i;
+
+function mergeHiddenRanges(ranges, len) {
+  const clipped = [];
+  for (const [rawA, rawB] of ranges) {
+    const a = Math.max(0, Math.min(len, rawA));
+    const b = Math.max(0, Math.min(len, rawB));
+    if (b > a) clipped.push([a, b]);
+  }
+  if (clipped.length <= 1) return clipped;
+  clipped.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const merged = [clipped[0]];
+  for (let i = 1; i < clipped.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = clipped[i];
+    if (cur[0] <= prev[1]) {
+      prev[1] = Math.max(prev[1], cur[1]);
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+function expandBoundarySpaces(text, merged) {
+  if (!merged.length) return merged;
+  const len = text.length;
+  const pass1 = merged.map(([origA, origB]) => {
+    let a = origA;
+    let b = origB;
+    const prevNl = text.lastIndexOf('\n', a - 1);
+    const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+    const beforeOnLine = text.slice(lineStart, a);
+    const afterRest = text.slice(b);
+    const trailingNl = /^[ \t]*\r?\n/.exec(afterRest);
+    if (/^[ \t]*$/.test(beforeOnLine) && trailingNl) {
+      a = lineStart;
+      b += trailingNl[0].length;
+    } else if (b === len) {
+      const trailWs = /(?:[ \t]*\r?\n[ \t]*)+$/.exec(text.slice(0, a));
+      if (trailWs) {
+        a -= trailWs[0].length;
+      } else {
+        const hWs = /[ \t]+$/.exec(text.slice(0, a));
+        if (hWs) a -= hWs[0].length;
+      }
+    } else if (trailingNl) {
+      const hWs = /[ \t]+$/.exec(text.slice(0, a));
+      if (hWs) a -= hWs[0].length;
+    } else if (a === 0) {
+      const leadWs = /^[ \t]+/.exec(afterRest);
+      if (leadWs) b += leadWs[0].length;
+    } else if (a > 0 && /[ \t]/.test(text[a - 1]) && b < len && /[ \t]/.test(text[b])) {
+      const hWs = /[ \t]+$/.exec(text.slice(0, a));
+      if (hWs) a -= hWs[0].length;
+    }
+    return [a, b];
+  });
+  const m1 = mergeHiddenRanges(pass1, len);
+  if (!m1.length) return m1;
+  if (m1[0][0] === 0 && m1[0][1] < len) {
+    const leadWs = /^[ \t]+/.exec(text.slice(m1[0][1]));
+    if (leadWs) m1[0][1] += leadWs[0].length;
+  }
+  const last = m1[m1.length - 1];
+  if (last[1] === len && last[0] > 0) {
+    const beforeLast = text.slice(0, last[0]);
+    const trailWs = /(?:[ \t]*\r?\n[ \t]*)+$/.exec(beforeLast);
+    if (trailWs) {
+      last[0] -= trailWs[0].length;
+    } else {
+      const hWs = /[ \t]+$/.exec(beforeLast);
+      if (hWs) last[0] -= hWs[0].length;
+    }
+  }
+  return mergeHiddenRanges(m1, len);
+}
+
+function extendTranscriptPrefix(text, start) {
+  const prevNl = text.lastIndexOf('\n', start - 1);
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  const prefix = text.slice(lineStart, start);
+  const m = BOUNDARY_TRANSCRIPT_PREFIX_RE.exec(prefix);
+  return m ? lineStart + m.index : start;
+}
+
+function findBoundaryLeakRanges(text) {
+  if (typeof text !== 'string' || !text) return [];
+  const ranges = [];
+  const tagRe = /<user_message(?:\s[^>]*?)?(\/?)>|<\/user_message\s*>/gi;
+  let depth = 0;
+  let openStart = 0;
+  for (const m of text.matchAll(tagRe)) {
+    const end = m.index + m[0].length;
+    if (m[0].startsWith('</')) {
+      if (depth === 0) {
+        ranges.push([0, end]);
+      } else if (--depth === 0) {
+        ranges.push([extendTranscriptPrefix(text, openStart), end]);
+      }
+    } else if (m[1] === '/') {
+      if (depth === 0) {
+        ranges.push([extendTranscriptPrefix(text, m.index), end]);
+      }
+    } else {
+      if (depth++ === 0) openStart = m.index;
+    }
+  }
+  if (depth > 0) {
+    ranges.push([extendTranscriptPrefix(text, openStart), text.length]);
+  }
+  const brokenRe = /<\/?user_message(?=$|[\s/])(?![^>]*>)/gi;
+  for (const m of text.matchAll(brokenRe)) {
+    const idx = m.index;
+    if (ranges.some(([a, e]) => a <= idx && idx < e)) continue;
+    if (m[0].startsWith('</')) {
+      ranges.push([0, text.length]);
+    } else {
+      ranges.push([extendTranscriptPrefix(text, idx), text.length]);
+    }
+    break;
+  }
+  for (const m of text.matchAll(BOUNDARY_META_RE)) {
+    ranges.push([m.index, m.index + m[0].length]);
+  }
+  for (const m of text.matchAll(BOUNDARY_USER_LINE_RE)) {
+    ranges.push([m.index, m.index + m[0].length]);
+  }
+  for (const m of text.matchAll(BOUNDARY_USER_TAIL_RE)) {
+    ranges.push([m.index + m[1].length, m.index + m[0].length]);
+  }
+  return ranges.length ? expandBoundarySpaces(text, mergeHiddenRanges(ranges, text.length)) : [];
+}
+
+function applyHiddenRanges(text, ranges) {
+  let out = '';
+  let cursor = 0;
+  for (const [a, b] of ranges) {
+    if (a > cursor) out += text.slice(cursor, a);
+    cursor = Math.max(cursor, b);
+  }
+  if (cursor < text.length) out += text.slice(cursor);
+  return out;
+}
+
 export function stripBoundaryLeakage(text) {
   if (typeof text !== 'string' || !text) return text;
-  let base = text
-    .replace(/^[ \t]*(?:user|assistant|system)\[\d{1,2}:\d{2}(?::\d{2})?\][^\n]*?<user_message\s[^>]*>[\s\S]*?<\/user_message\s*>[ \t]*\r?\n?/gmi, '')
-    .replace(/\s+(?:user|assistant|system)\[\d{1,2}:\d{2}(?::\d{2})?\][^\n]*?<user_message\s[^>]*>[\s\S]*?<\/user_message\s*>/gi, '')
-    .replace(/^[ \t]*(?:Time sampled while preparing turn|Browser time zone for this request:|Elapsed since the preceding model-visible message:).*\r?\n?/gm, '')
-    .replace(/(\S)<\/user>[ \t]*$/gm, '$1')
-    .replace(/^[ \t]*<\/?user>[ \t]*\r?\n?/gm, '');
-  if (base !== text) base = base.replace(/\n{3,}/g, '\n\n').trim();
-  if (!/<\/?user_message[\s/>]/i.test(base)) return base;
-
-  let cleaned = base;
-  let prev;
-  do {
-    prev = cleaned;
-    cleaned = prev.replace(/^([\s\S]*\S)\s*<user_message\s[^>]*>[\s\S]*<\/user_message\s*>\s*$/i, '$1');
-  } while (cleaned !== prev);
-
-  return cleaned
-    .replace(/<user_message\s[^>]*?>([\s\S]*?)<\/user_message\s*>/gi, (_m, inner) => inner.trim())
-    .replace(/<\/?user_message(?:\s[^>]*?)?\/?>/gi, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  let cur = text;
+  let changed = false;
+  for (let pass = 0; pass < 8; pass++) {
+    const ranges = findBoundaryLeakRanges(cur);
+    if (!ranges.length) break;
+    cur = applyHiddenRanges(cur, ranges);
+    changed = true;
+  }
+  if (BOUNDARY_RESIDUAL_RE.test(cur)) {
+    cur = '';
+    changed = true;
+  }
+  if (!changed) return text;
+  return cur.replace(/\n{3,}/g, '\n\n').trim();
 }
+
+stripBoundaryLeakage.findHiddenRanges = findBoundaryLeakRanges;
+stripBoundaryLeakage.hasResidual = (s) => BOUNDARY_RESIDUAL_RE.test(String(s ?? ''));
 
 function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

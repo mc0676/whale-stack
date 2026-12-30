@@ -5,6 +5,16 @@ export { logicalDayKey as dayKeyOf };
 
 const bytes = (s) => Buffer.byteLength(String(s || ''), 'utf8');
 
+const NUMERIC_QQ_RE = /^[1-9]\d{3,19}$/;
+
+function primaryOwnerOf(ownerQQs = []) {
+  for (const raw of Array.isArray(ownerQQs) ? ownerQQs : []) {
+    const q = String(raw ?? '').trim();
+    if (NUMERIC_QQ_RE.test(q)) return q;
+  }
+  return '';
+}
+
 function bigrams(str) {
   const s = String(str || '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
   const out = new Set();
@@ -368,7 +378,7 @@ export class DayDigest {
     return { ok: true, dayKey: dk, count: results.length, results };
   }
 
-  selectForTurn({ chatId, sid, fresh = false, now = Date.now(), ownerQQs = [], maxBytes = 1200 } = {}) {
+  selectForTurn({ chatId, sid, fresh = false, now = Date.now(), ownerQQs = [], maxBytes = 1200, skipOwnTodaySummary = false } = {}) {
     if (!chatId || !sid) return { text: '', items: [], bytes: 0, yesterdayCount: 0, openLoopCount: 0 };
     const nowSec = Math.floor(now / 1000);
     const dk = dayKeyOf(nowSec);
@@ -383,10 +393,18 @@ export class DayDigest {
     const seen = new Map(seenRows.map((r) => [`${r.day_key}|${r.chat_id}`, Number(r.updated_at)]));
 
     const ownerSet = new Set((ownerQQs || []).map(String).filter(Boolean));
+    const primaryOwner = primaryOwnerOf(ownerQQs);
     const isOwnerPrivChat = (cid) => cid === 'bili:owner'
       || cid === 'bili:chat'
-      || (String(cid).startsWith('private:') && ownerSet.has(String(cid).slice(8)));
+      || (Boolean(primaryOwner) && cid === `private:${primaryOwner}`);
+    const isSecondaryChat = (cid) => {
+      const s = String(cid || '');
+      if (!s.startsWith('private:')) return false;
+      const qq = s.slice(8);
+      return ownerSet.has(qq) && qq !== primaryOwner;
+    };
     const isOwnerPriv = isOwnerPrivChat(chatId);
+    const isSecondary = isSecondaryChat(chatId);
     const isGroup = chatId.startsWith('group:');
 
     const candidates = [];
@@ -434,6 +452,8 @@ export class DayDigest {
       if (rDay !== dk) continue;
       // 群与群之间严格隔离
       if (isGroup && r.chat_type === 'group' && r.chat_id !== chatId) continue;
+      // 跨窗口增量已完整覆盖本私聊未读原文时，跳过本会话当日重复摘要
+      if (skipOwnTodaySummary && r.chat_id === chatId) continue;
       // 非新窗口里不再重复塞入本对话已经见过的同源摘要
       if (!fresh && r.chat_id === chatId && seen.has(seenKey)) continue;
       // 非新窗口仅注入本窗口还没见过的新增/更新便签
@@ -467,6 +487,7 @@ export class DayDigest {
           hasPrivacyOverlay = true;
         }
       } else {
+        if (isSecondary && (isOwnerPrivChat(r.chat_id) || (isSecondaryChat(r.chat_id) && r.chat_id !== chatId))) continue;
         if (r.chat_id === chatId) {
           text = String(r.summary || '').trim();
           priority = 0;
@@ -498,7 +519,7 @@ export class DayDigest {
 
     // 同域未完事项（openLoops）：最多 2 条、mentioned_count < 2、本窗口未注入过
     const domains = isOwnerPriv
-      ? ['bili:owner', 'bili:chat', ...Array.from(ownerSet, id => 'private:' + id)]
+      ? ['bili:owner', 'bili:chat', ...(primaryOwner ? [`private:${primaryOwner}`] : [])]
       : [chatId];
     const allOpen = this.db.prepare(
       `SELECT * FROM open_loops WHERE chat_id IN (${domains.map(() => '?').join(',')})

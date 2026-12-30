@@ -1,0 +1,95 @@
+{
+  "schema": "whale-memory-audit-fixture/v1",
+  "note": "Pure abstract structural fixture for offline testing and report demo. Zero chat prose, zero real IDs.",
+  "nowMs": "2026-12-28T16:00:00Z",
+  "memories": [
+    { "id": "m1", "kind": "fact", "originDomain": "group_a", "createdAt": "2026-12-10T02:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 6, "hitsInjected": 6, "hitsUsed": 0, "weight": 1.0 },
+    { "id": "m2", "kind": "preference", "originDomain": "group_a", "createdAt": "2026-12-26T04:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 4, "hitsInjected": 3, "hitsUsed": 2, "weight": 1.0 },
+    { "id": "m3", "kind": "rule", "originDomain": "group_a", "createdAt": "2026-12-26T06:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 2, "hitsInjected": 2, "hitsUsed": 1, "weight": 1.0 },
+    { "id": "m4", "kind": "pitfall", "originDomain": "group_a", "createdAt": "2026-12-18T02:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 0, "hitsInjected": 0, "hitsUsed": 0, "weight": 1.0 },
+    { "id": "m5", "kind": "fact", "originDomain": "group_b", "createdAt": "2026-12-27T01:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 3, "hitsInjected": 2, "hitsUsed": 1, "weight": 1.0 },
+    { "id": "m6", "kind": "note", "originDomain": "group_b", "originSeq": 201, "createdAt": "2026-12-27T03:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 0, "hitsInjected": 0, "hitsUsed": 0, "weight": 1.0 },
+    { "id": "m7", "kind": "ephemeral", "originDomain": "group_a", "originSeq": 101, "createdAt": "2026-12-27T05:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 0, "hitsInjected": 0, "hitsUsed": 0, "weight": 1.0 },
+    { "id": "m8", "kind": "ephemeral", "originDomain": "group_b", "originSeq": 202, "createdAt": "2026-12-27T06:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 0, "hitsInjected": 0, "hitsUsed": 0, "weight": 1.0 },
+    { "id": "m9", "kind": "fact", "originDomain": "group_a", "createdAt": "2026-12-20T01:00:00Z", "privacy": 0, "isActive": 0, "retired": 1, "supersededBy": "m99", "hitsRetrieved": 1, "hitsInjected": 0, "hitsUsed": 0, "weight": 1.0 },
+    { "id": "m10", "kind": "fact", "originDomain": "private_owner", "createdAt": "2026-12-26T08:00:00Z", "privacy": 1, "isActive": 1, "retired": 0, "hitsRetrieved": 2, "hitsInjected": 2, "hitsUsed": 1, "weight": 1.0 },
+    { "id": "m11", "kind": "preference", "originDomain": "bili_owner", "createdAt": "2026-12-27T09:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 1, "hitsInjected": 1, "hitsUsed": 0, "weight": 1.0 },
+    { "id": "m12", "kind": "fact", "originDomain": "group_a", "createdAt": "2026-12-28T02:00:00Z", "privacy": 0, "isActive": 1, "retired": 0, "hitsRetrieved": 1, "hitsInjected": 1, "hitsUsed": 1, "weight": 1.0 }
+  ],
+  "edges": [
+    { "srcKind": "memory", "srcId": "m1", "relation": "about", "dstKind": "entity", "dstId": "e1" },
+    { "srcKind": "memory", "srcId": "m2", "relation": "about", "dstKind": "entity", "dstId": "e2" },
+    { "srcKind": "memory", "srcId": "m3", "relation": "about", "dstKind": "entity", "dstId": "e3" },
+    { "srcKind": "memory", "srcId": "m5", "relation": "about", "dstKind": "entity", "dstId": "e4" },
+    { "srcKind": "memory", "srcId": "m12", "relation": "about", "dstKind": "entity", "dstId": "e5" }
+  ],
+  "scoped": [
+    { "legacy": "m7", "domain": "group_a", "seq": 101 }
+  ],
+  "quotes": [
+    { "domain": "group_a", "mid": "q101", "seq": 101, "stamp": 1796500000, "legacy": "m7", "fingerprint": "fp_aaa" },
+    { "domain": "group_b", "mid": "q201", "seq": 201, "stamp": 1796600000, "legacy": "m6", "fingerprint": "fp_bbb" }
+  ],
+  "evidence": [
+    { "domain": "group_a", "mid": "q101", "seq": 101, "stamp": 1796500000, "admin": 0, "fingerprint": "fp_aaa" },
+    { "domain": "group_b", "mid": "q201", "seq": 201, "stamp": 1796600000, "admin": 0, "fingerprint": "fp_mismatch" }
+  ],
+  "revoked": [
+    { "domain": "group_a", "mid": "q109" }
+  ],
+  "messageKeys": [
+    "group_a|q101"
+  ],
+  "revisions": [
+    { "domain": "group_a", "key": "rev_event_1", "version": 1, "kind": "event", "active": 1, "evidence": [{ "domain": "group_a", "mid": "q101", "ts": "2026-12-27T05:00:00Z" }] },
+    { "domain": "group_a", "key": "rev_event_2", "version": 1, "kind": "event", "active": 1, "evidence": [{ "domain": "group_a", "mid": "q109", "ts": "2026-12-26T05:00:00Z" }] },
+    { "domain": "group_a", "key": "rev_person_1", "version": 1, "kind": "person", "active": 1, "evidence": [{ "domain": "group_b", "mid": "q299", "ts": "2026-12-01T01:00:00Z" }] },
+    { "domain": "group_b", "key": "rev_impression_1", "version": 1, "kind": "impression", "active": 1, "evidence": [{ "domain": "group_b", "mid": "q201", "ts": "2026-12-27T03:00:00Z" }] }
+  ],
+  "historyRows": [
+    { "revision": 1, "mid": "m10", "action": "UPDATE" }
+  ],
+  "formationQueue": [
+    { "domain": "group_a", "seq": 10, "stamp": "2026-12-26T02:00:00Z", "state": "committed" },
+    { "domain": "group_a", "seq": 11, "stamp": "2026-12-26T02:05:00Z", "state": "committed" },
+    { "domain": "group_a", "seq": 12, "stamp": "2026-12-27T03:00:00Z", "state": "excluded" },
+    { "domain": "group_b", "seq": 20, "stamp": "2026-12-10T01:00:00Z", "state": "waiting" },
+    { "domain": "group_b", "seq": 21, "stamp": "2026-12-05T01:00:00Z", "state": "expired" },
+    { "domain": "group_a", "seq": 13, "stamp": "2026-12-28T08:00:00Z", "state": "review" }
+  ],
+  "readReceipts": [
+    { "expires": "2026-12-28T10:00:00Z", "count": 2 }
+  ],
+  "openLoops": [
+    { "domain": "group_a", "status": "open", "expiresAt": "2026-12-27T12:00:00Z" }
+  ],
+  "toolReadStats": [
+    { "ref": "v:aaaa111122223333", "returned": 6, "used": 0 },
+    { "ref": "v:bbbb444455556666", "returned": 3, "used": 2 }
+  ],
+  "autoRecallEvents": [
+    { "ts": "2026-12-26T04:10:00Z", "domain": "group_a", "hitIds": ["m2"], "usedIds": ["m2"], "injected": true },
+    { "ts": "2026-12-26T04:15:00Z", "domain": "group_a", "hitIds": ["m2"], "usedIds": [], "injected": true },
+    { "ts": "2026-12-26T06:00:00Z", "domain": "group_a", "hitIds": [], "skippedReason": "查询过短(<4字)", "intentionalSkip": true },
+    { "ts": "2026-12-27T01:00:00Z", "domain": "group_a", "hitIds": [], "skippedReason": "图谱无命中" },
+    { "ts": "2026-12-27T01:10:00Z", "domain": "group_a", "hitIds": [], "skippedReason": "图谱无命中" },
+    { "ts": "2026-12-27T01:20:00Z", "domain": "group_a", "hitIds": [], "skippedReason": "图谱无命中" },
+    { "ts": "2026-12-27T01:30:00Z", "domain": "group_a", "hitIds": [], "skippedReason": "记忆检索降级", "degraded": true },
+    { "ts": "2026-12-27T01:40:00Z", "domain": "group_a", "hitIds": [], "skippedReason": "记忆检索降级", "degraded": true },
+    { "ts": "2026-12-27T05:00:00Z", "domain": "group_b", "hitIds": ["m10"], "usedIds": [], "injected": true },
+    { "ts": "2026-12-28T03:00:00Z", "domain": "private_stranger", "hitIds": [], "skippedReason": "陌生私聊跳过群记忆", "intentionalSkip": true },
+    { "ts": "2026-12-28T04:00:00Z", "domain": "group_a", "hitIds": ["m5"], "usedIds": [], "injected": true },
+    { "ts": "2026-12-28T08:00:00Z", "domain": "private_owner", "hitIds": ["m10"], "usedIds": ["m10"], "injected": true },
+    { "ts": "2026-12-28T10:00:00Z", "domain": "group_a", "hitIds": ["m12"], "usedIds": ["m12"], "injected": true }
+  ],
+  "toolQueryEvents": [
+    { "ts": "2026-12-26T05:00:00Z", "domain": "group_a", "action": "event", "status": "ok", "returnedCount": 2, "usedCount": 1, "memoryIds": ["m3"] },
+    { "ts": "2026-12-27T02:00:00Z", "domain": "group_b", "action": "person", "status": "empty", "returnedCount": 0, "usedCount": 0 },
+    { "ts": "2026-12-27T02:05:00Z", "domain": "group_b", "action": "history", "status": "empty", "returnedCount": 0, "usedCount": 0 },
+    { "ts": "2026-12-27T02:10:00Z", "domain": "group_b", "action": "timeline", "status": "empty", "returnedCount": 0, "usedCount": 0 },
+    { "ts": "2026-12-27T02:15:00Z", "domain": "group_b", "action": "event", "status": "empty", "returnedCount": 0, "usedCount": 0 },
+    { "ts": "2026-12-27T02:20:00Z", "domain": "group_b", "action": "profile", "status": "empty", "returnedCount": 0, "usedCount": 0 },
+    { "ts": "2026-12-28T09:00:00Z", "domain": "private_owner", "action": "timeline", "status": "ok", "returnedCount": 1, "usedCount": 1, "memoryIds": ["m10"] },
+    { "ts": "2026-12-28T11:00:00Z", "domain": "group_a", "action": "scroll", "status": "backend_error", "returnedCount": 0, "usedCount": 0 }
+  ]
+}

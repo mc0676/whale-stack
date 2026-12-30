@@ -157,6 +157,8 @@ export function apply(ctx, rawConfig = {}) {
   const moodBySession = new Map();
   const sceneProfileBySession = new Map();
   const elevatedSessions = new Set();
+  const windowGenBySession = new Map();
+  const compactedPending = new Set();
   const isGroupSandbox = (chatId, sid, agent) => {
     if (elevatedSessions.has(sid)) return false;
     const presets = ctx.get?.('permissionPresets') ?? agent?.ctx?.get?.('permissionPresets') ?? ctx.permissionPresets;
@@ -210,6 +212,12 @@ export function apply(ctx, rawConfig = {}) {
       try{observer?.event(live.get(session?.id),event)}catch{}
       return
     }
+    if(session?.id && typeof event?.type==='string' && /^compaction\b|\/compact\b|session\/compact/i.test(event.type)){
+      const sid=String(session.id)
+      windowGenBySession.set(sid,(windowGenBySession.get(sid)||0)+1)
+      compactedPending.add(sid)
+      return
+    }
     if(event?.type!=='turn/end')return
     const info=live.get(session?.id)
     if(!info || info.turn!==event.data?.turn)return
@@ -244,7 +252,11 @@ export function apply(ctx, rawConfig = {}) {
       format: cfg.bridgeSections===false ? '1' : '2',
     });
     if (mid) qs.set('mid', mid);
-    if (sessionId) qs.set('sessionId', sessionId);
+    if (sessionId) {
+      qs.set('sessionId', sessionId);
+      if (windowGenBySession.has(sessionId)) qs.set('windowGen', String(windowGenBySession.get(sessionId)));
+      if (compactedPending.has(sessionId)) qs.set('compacted', '1');
+    }
     const headers = {};
     if (cfg.accessToken) headers.Authorization = `Bearer ${cfg.accessToken}`;
     const res = await fetch(`${base}/turn-context?${qs.toString()}`, {
@@ -469,7 +481,7 @@ export function apply(ctx, rawConfig = {}) {
         } catch {
           return decision; // Fail-open: bridge downtime never blocks replies
         }
-        if (!data) return decision;
+        if (!data || signal?.aborted) return decision;
 
         const effMid = incoming.mid || String(data.mid || '');
         const prepared = data.sections?.version===2;
@@ -485,13 +497,19 @@ export function apply(ctx, rawConfig = {}) {
           });
         }
         const { annotationText, deltaText } = prepared ? data.sections : splitRenderedSections(data, cfg.annotations, sceneCfg);
+        const ackGen = windowGenBySession.has(sessionId) ? windowGenBySession.get(sessionId) : undefined;
         const confirm = () => {
-          if (!prepared || !data.traceId || !effMid || String(data.mid)!==String(effMid)) return;
+          if (signal?.aborted || !prepared || !data.traceId || !effMid || String(data.mid)!==String(effMid)) return;
           const headers={'Content-Type':'application/json'};
           if (cfg.accessToken) headers.Authorization='Bearer '+cfg.accessToken;
+          const body = {chatId,sessionId,mid:effMid,seq:data.nextSeq,traceId:data.traceId,
+            moodText:String(mood?.text||''),moodChars:String(mood?.text||'').length};
+          if (ackGen !== undefined) body.windowGen = ackGen;
+          if (compactedPending.has(sessionId)) body.compacted = true;
           void fetch(base+'/turn-ack',{method:'POST',headers,signal:AbortSignal.timeout(1500),
-            body:JSON.stringify({chatId,mid:effMid,seq:data.nextSeq,traceId:data.traceId,
-              moodText:String(mood?.text||''),moodChars:String(mood?.text||'').length})}).catch(()=>{});
+            body:JSON.stringify(body)}).then((res)=>{
+              if (res?.ok && compactedPending.has(sessionId) && body.compacted) compactedPending.delete(sessionId);
+            }).catch(()=>{});
         };
         if (data.sections?.sceneProfile) {
           sceneProfileBySession.set(sessionId, data.sections.sceneProfile);
@@ -508,6 +526,8 @@ export function apply(ctx, rawConfig = {}) {
             moodBySession.set(sessionId, mood.text);
           }
         } catch { /* ignore */ }
+
+        if (signal?.aborted) return decision;
 
         // 注入分块字数上报（fire-and-forget，不影响回复）
         try {

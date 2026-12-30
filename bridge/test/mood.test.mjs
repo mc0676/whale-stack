@@ -6,12 +6,17 @@ import {
   naturalDecay,
   quantize,
   circadianFatigueBaseline,
+  fatigueTickNext,
   repetitionDamping,
   renderMoodContext,
   EMOTIONS,
   BASELINES,
+  BOND_AFTERMATH,
   MoodStore,
 } from '../src/mood.mjs';
+import { Control } from '../src/control.mjs';
+import { WhaleBridge } from '../src/bridge.mjs';
+import { DEFAULT_CONFIG } from '../src/config.mjs';
 
 test('growthEfficiency: 80→50%, 99→1%, linear between, 100→0', () => {
   assert.equal(growthEfficiency(0), 1.0);
@@ -156,5 +161,205 @@ test('applyCoupling protects positive baseline floor and getLastJudgeReasons iso
   store.applyDelta('peer:100', 'happy', 10, { reason: '对对方:私聊秘密开心', source: 'judge', sourceChat: 'private:100', now: t0 });
   assert.equal(Boolean(store.getLastJudgeReasons('peer:100', ['happy'], 3600_000, { sourceChat: 'private:100', now: t0 }).happy), true);
   assert.equal(Boolean(store.getLastJudgeReasons('peer:100', ['happy'], 3600_000, { sourceChat: 'group:1', now: t0 }).happy), false);
+  store.close();
+});
+
+test('peer emotion overflow triggers at 82 after 2 consecutive turns and resets on drop', () => {
+  const store = new MoodStore(':memory:');
+  const dims = [
+    { id: 'happy', name: '开心', description: '开心余韵', template: 'A1', baseline: 30, speed: 1, threshold: 90 },
+  ];
+  store.defs = Object.fromEntries(dims.map((d) => [d.id, d]));
+  const inbox = [];
+  const bridge = {
+    now: () => 1_700_000_000_000,
+    cfg: { behavior: { mood: DEFAULT_CONFIG.behavior.mood } },
+    mood: store,
+    emotionOverflowCount: new Map(),
+    control: { ids: (g) => dims.filter((d) => d.template[0] === g).map((d) => d.id) },
+    logger: { info() {}, warn() {} },
+    writeOverflowToInbox(entry) { inbox.push(entry); },
+  };
+
+  store.setValue('peer:10001', 'happy', 82);
+  WhaleBridge.prototype.checkEmotionOverflow.call(bridge, 'peer:10001', 'private:10001', 1_700_000_000_000);
+  assert.equal(store.getRecentOverflows('peer:10001', 3, 1_700_000_000_000).length, 0);
+
+  // Drop below 82 resets consecutive counter
+  store.setValue('peer:10001', 'happy', 80);
+  WhaleBridge.prototype.checkEmotionOverflow.call(bridge, 'peer:10001', 'private:10001', 1_700_000_010_000);
+  store.setValue('peer:10001', 'happy', 83);
+  WhaleBridge.prototype.checkEmotionOverflow.call(bridge, 'peer:10001', 'private:10001', 1_700_000_020_000);
+  assert.equal(store.getRecentOverflows('peer:10001', 3, 1_700_000_020_000).length, 0);
+
+  // Second consecutive turn >= 82 triggers overflow
+  store.setValue('peer:10001', 'happy', 84);
+  WhaleBridge.prototype.checkEmotionOverflow.call(bridge, 'peer:10001', 'private:10001', 1_700_000_030_000);
+  const ov = store.getRecentOverflows('peer:10001', 3, 1_700_000_030_000);
+  assert.equal(ov.length, 1);
+  assert.equal(ov[0].kind, 'emotion');
+  assert.equal(ov[0].dim, 'happy');
+  assert.equal(inbox.length, 1);
+  store.close();
+});
+
+test('bond overflow triggers at >=95 in owner private chat, rebounds to 80 with 24h cooldown, and ignores groups', () => {
+  const store = new MoodStore(':memory:');
+  const dims = [
+    { id: 'companionship', name: '陪伴满足度', description: '', template: 'C1', baseline: 0, speed: 0, threshold: 90 },
+    { id: 'intimacy', name: '亲密', description: '', template: 'C1', baseline: 0, speed: 0, threshold: 90 },
+  ];
+  store.defs = Object.fromEntries(dims.map((d) => [d.id, d]));
+  const inbox = [];
+  const t0 = 1_700_000_000_000;
+  const bridge = {
+    now: () => t0,
+    cfg: { behavior: { mood: DEFAULT_CONFIG.behavior.mood } },
+    mood: store,
+    control: { ids: (g) => dims.filter((d) => d.template[0] === g).map((d) => d.id) },
+    logger: { info() {}, warn() {} },
+    writeBondOverflowToInbox(entry) { inbox.push(entry); },
+  };
+
+  store.setValue('bond:100000001', 'companionship', 99.1);
+  // Group chat must NOT trigger bond overflow
+  WhaleBridge.prototype.checkBondOverflow.call(bridge, 'bond:100000001', '100000001', 'group:200000001', t0);
+  assert.equal(Number(store.get('bond:100000001', 'companionship').value), 99.1);
+  assert.equal(store.getRecentOverflows('bond:100000001', 3, t0).length, 0);
+
+  // Owner private chat triggers overflow + rebound to 80
+  WhaleBridge.prototype.checkBondOverflow.call(bridge, 'bond:100000001', '100000001', 'private:100000001', t0);
+  assert.equal(Number(store.get('bond:100000001', 'companionship').value), 80);
+  const ov = store.getRecentOverflows('bond:100000001', 3, t0);
+  assert.equal(ov.length, 1);
+  assert.equal(ov[0].kind, 'bond');
+  assert.equal(inbox.length, 1);
+  const ledger = store.getLedger('bond:100000001', 5);
+  assert.equal(ledger[0].source, 'bond_overflow_rebound');
+  assert.equal(ledger[0].after, 80);
+
+  // Cooldown blocks second trigger within 24h
+  store.setValue('bond:100000001', 'companionship', 96);
+  WhaleBridge.prototype.checkBondOverflow.call(bridge, 'bond:100000001', '100000001', 'private:100000001', t0 + 3600_000);
+  assert.equal(Number(store.get('bond:100000001', 'companionship').value), 96);
+  store.close();
+});
+
+test('renderMoodContext renders bond resonance only for owner without digits', () => {
+  const bondOv = [{ dim: 'companionship', kind: 'bond', aftermath: BOND_AFTERMATH.companionship }];
+  const ownerText = renderMoodContext({
+    slots: [{ dim: 'calm', value: 50, baseline: 50 }],
+    overflows: bondOv,
+    isOwner: true,
+  });
+  assert.match(ownerText, /\[羁绊共鸣\]/);
+  assert.match(ownerText, /陪伴满足度/);
+  assert.doesNotMatch(ownerText, /\d/);
+
+  const guestText = renderMoodContext({
+    slots: [{ dim: 'calm', value: 50, baseline: 50 }],
+    overflows: bondOv,
+    isOwner: false,
+  });
+  assert.match(guestText, /平常心/);
+  assert.doesNotMatch(guestText, /羁绊共鸣/);
+});
+
+test('light happy boosts afterglow when happy>=55 and owner attachment when companionship>=60', async () => {
+  const store = new MoodStore(':memory:');
+  const dims = [
+    { id: 'calm', name: '平静', description: '', template: 'A1', baseline: 50, speed: 1, threshold: 90 },
+    { id: 'happy', name: '开心', description: '', template: 'A1', baseline: 30, speed: 1, threshold: 90 },
+    { id: 'afterglow', name: '余温', description: '', template: 'D1', baseline: 0, speed: 1, threshold: 90 },
+    { id: 'companionship', name: '陪伴满足度', description: '', template: 'C1', baseline: 0, speed: 0, threshold: 90 },
+    { id: 'attachment', name: '依恋', description: '', template: 'C1', baseline: 0, speed: 0, threshold: 90 },
+  ];
+  store.defs = Object.fromEntries(dims.map((d) => [d.id, d]));
+  const t0 = 1_700_000_000_000;
+  store.setValue('peer:100000001', 'happy', 58);
+  store.setValue('bond:100000001', 'companionship', 65);
+
+  const bridge = {
+    now: () => t0,
+    cfg: { behavior: { adminUsers: ['100000001'], mood: DEFAULT_CONFIG.behavior.mood } },
+    lastInboundByChat: new Map([
+      ['private:100000001', { userId: '100000001', nick: 'Owner', isAdmin: true, text: '搞定啦', ts: t0 }],
+    ]),
+    lastBotReplyAt: new Map(),
+    control: { recent: new Map(), saveTurn() {}, version: 0, dims, ids: (g) => dims.filter((d) => d.template[0] === g).map((d) => d.id) },
+    mood: store,
+    emotionOverflowCount: new Map(),
+    storage: { getHistory: () => [], recordJudgeLog() {} },
+    resolveMoodActor: WhaleBridge.prototype.resolveMoodActor,
+    checkEmotionOverflow() {},
+    checkBondOverflow() {},
+    async runLlm() {
+      return { ok: true, json: { changes: [{ dim: 'happy', direction: 1, level: 'light' }], event: '顺利搞定' } };
+    },
+    logger: { debug() {}, warn(m) { assert.fail(m); } },
+  };
+
+  await WhaleBridge.prototype.judgeMood.call(bridge, {
+    chatId: 'private:100000001', replyText: '好耶', introspect: '挺开心',
+  });
+  assert.equal(Number(store.get('global', 'afterglow').value), 2.5);
+  assert.equal(Number(store.get('bond:100000001', 'attachment').value), 0.5);
+
+  // Second light happy within 60m adds afterglow (now 5.0 >= threshold 5), attachment stays cooled at 0.5
+  bridge.now = () => t0 + 60_000;
+  await WhaleBridge.prototype.judgeMood.call(bridge, {
+    chatId: 'private:100000001', replyText: '不错', introspect: '又顺利一步',
+  });
+  assert.equal(Number(store.get('global', 'afterglow').value), 5);
+  assert.equal(Number(store.get('bond:100000001', 'attachment').value), 0.5);
+  const rendered = renderMoodContext({
+    slots: [{ dim: 'calm', value: 50, baseline: 50 }],
+    residuals: { afterglow: Number(store.get('global', 'afterglow').value) },
+    isOwner: true,
+  });
+  assert.match(rendered, /余温/);
+  store.close();
+});
+
+test('fatigueTickNext and Control.tick implement idle (-10/h) and undisturbed night-sleep (-22/h) recovery', () => {
+  // 2026-12-29 15:00 CST = 07:00 UTC
+  const dayMs = Date.UTC(2026, 11, 29, 7, 0, 0);
+  // 2026-12-29 22:30 CST = 14:30 UTC
+  const eveMs = Date.UTC(2026, 11, 29, 14, 30, 0);
+  // 2026-12-30 03:00 CST = 2026-12-29 19:00 UTC
+  const nightMs = Date.UTC(2026, 11, 29, 19, 0, 0);
+
+  // Daytime idle (>=15m): -10/h down to baseline 20
+  assert.deepEqual(fatigueTickNext({ value: 62, baseline: 20, speed: 1, now: dayMs, lastActiveAt: dayMs - 20 * 60_000 }), { next: 52, reason: '静默恢复' });
+  assert.deepEqual(fatigueTickNext({ value: 25, baseline: 20, speed: 1, now: dayMs, lastActiveAt: dayMs - 20 * 60_000 }), { next: 20, reason: '静默恢复' });
+  // Evening idle: stops at evening baseline 32
+  assert.deepEqual(fatigueTickNext({ value: 38, baseline: 20, speed: 1, now: eveMs, lastActiveAt: eveMs - 20 * 60_000 }), { next: 32, reason: '静默恢复' });
+  // Active chat (<15m): gentle 5% decay
+  assert.deepEqual(fatigueTickNext({ value: 62, baseline: 20, speed: 1, now: dayMs, lastActiveAt: dayMs - 5 * 60_000 }), { next: 58, reason: '定时变化' });
+  // Undisturbed night sleep (01:30-07:30 CST, idle >=30m): -22/h down to daytime baseline 20 (never pulled up to 45)
+  assert.deepEqual(fatigueTickNext({ value: 62, baseline: 20, speed: 1, now: nightMs, lastActiveAt: nightMs - 45 * 60_000 }), { next: 40, reason: '夜间休眠恢复' });
+  assert.deepEqual(fatigueTickNext({ value: 30, baseline: 20, speed: 1, now: nightMs, lastActiveAt: nightMs - 60 * 60_000 }), { next: 20, reason: '夜间休眠恢复' });
+  // Active late-night chat (<15m idle): no sleep drop, respects 45 baseline
+  assert.deepEqual(fatigueTickNext({ value: 62, baseline: 20, speed: 1, now: nightMs, lastActiveAt: nightMs - 5 * 60_000 }), { next: 58, reason: '定时变化' });
+  assert.deepEqual(fatigueTickNext({ value: 35, baseline: 20, speed: 1, now: nightMs, lastActiveAt: nightMs - 5 * 60_000 }), { next: 37, reason: '定时变化' });
+
+  // Integration with Control.tick
+  const store = new MoodStore(':memory:');
+  store.setValue('global', 'fatigue', 62);
+  const ctrl = new Control({
+    storage: { db: null },
+    runtimePaths: {},
+    mood: store,
+    lastBotReplyAt: new Map([['private:1', dayMs - 20 * 60_000]]),
+    cfg: { storage: { dbPath: ':memory:' }, behavior: { scenes: {}, commands: {}, trigger: {} } },
+  });
+  ctrl.tick(dayMs);
+  assert.equal(Number(store.get('global', 'fatigue').value), 52);
+  assert.equal(store.getLedger('global', 1)[0].reason, '静默恢复');
+
+  ctrl.b.lastBotReplyAt.set('private:1', nightMs - 45 * 60_000);
+  ctrl.tick(nightMs);
+  assert.equal(Number(store.get('global', 'fatigue').value), 30);
+  assert.equal(store.getLedger('global', 1)[0].reason, '夜间休眠恢复');
   store.close();
 });

@@ -38,6 +38,13 @@ export const AFTERMATH = {
   tsundere: '嘴硬心软，别扭反驳一下',
 };
 
+// 关系羁绊满溢后的后续倾向（仅主人私聊注入）
+export const BOND_AFTERMATH = {
+  companionship: '很珍视一路一起聊下来的陪伴感，可以自然提起共同经历或老梗',
+  intimacy: '心里特别踏实亲近，愿意卸下防备、说话更柔和直白一点',
+  attachment: '很在意对方在不在身边，流露出一点真切的惦记',
+};
+
 // 维度中文名
 export const DIM_CN = {
   calm: '平静', happy: '开心', excited: '兴奋', gloomy: '闷', wronged: '委屈', angry: '生气', tsundere: '傲娇',
@@ -77,6 +84,32 @@ export function circadianFatigueBaseline(now = Date.now(), base = BASELINES.fati
   if (cstHour < 6) return Math.max(base, 45);
   if (cstHour >= 22) return Math.max(base, 32);
   return base;
+}
+
+// 疲惫恢复：静默 >=15m 每小时 -10；夜间休眠 01:30-07:30 CST 且静默 >=30m 每小时 -22（可恢复到白天基线）；活跃时按 5% 缓降
+export function fatigueTickNext({ value, baseline = BASELINES.fatigue ?? 20, speed = 1, now = Date.now(), lastActiveAt = 0 } = {}) {
+  const v = Number(value) || 0;
+  const base = Number(baseline) || 0;
+  const sp = Number(speed);
+  if (!(sp > 0)) return { next: v, reason: '定时变化' };
+  const cst = new Date(Number(now) + 8 * 3600_000);
+  const mins = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+  const inNightSleep = mins >= 90 && mins < 450; // 01:30 - 07:30 CST
+  const idleMs = Number(lastActiveAt) > 0 ? Math.max(0, Number(now) - Number(lastActiveAt)) : Infinity;
+
+  if (inNightSleep && idleMs >= 30 * 60_000) {
+    if (v > base) return { next: Math.max(base, v - Math.ceil(22 * sp)), reason: '夜间休眠恢复' };
+    return { next: v, reason: '夜间休眠恢复' };
+  }
+  const effBase = circadianFatigueBaseline(now, base);
+  if (idleMs >= 15 * 60_000) {
+    if (v > effBase) return { next: Math.max(effBase, v - Math.ceil(10 * sp)), reason: '静默恢复' };
+    if (v < effBase) return { next: Math.min(effBase, v + Math.max(1, Math.ceil((effBase - v) * 0.15 * sp))), reason: '昼夜节律回补' };
+    return { next: v, reason: '静默恢复' };
+  }
+  if (v > effBase) return { next: Math.max(effBase, v - Math.ceil(v * 0.05 * sp)), reason: '定时变化' };
+  if (v < effBase) return { next: Math.min(effBase, v + Math.max(1, Math.ceil((effBase - v) * 0.15 * sp))), reason: '定时变化' };
+  return { next: v, reason: '定时变化' };
 }
 
 export function repetitionDamping(recentCount = 0) {
@@ -122,7 +155,7 @@ export function renderMoodContext({
   reasons = {},
   defs = {},
   isOwner = false,
-  residualThresholds = { afterglow: 8, knot: 8, burnout: 12 },
+  residualThresholds = { afterglow: 5, knot: 8, burnout: 12 },
 } = {}) {
   const baseOf = (dim, s) => Number(s?.baseline ?? defs[dim]?.baseline ?? BASELINES[dim] ?? 0);
   const nameOf = (dim) => defs[dim]?.name ?? DIM_CN[dim] ?? dim;
@@ -207,7 +240,7 @@ export function renderMoodContext({
     if (parts.length >= 2) break;
   }
 
-  const rThr = { afterglow: 8, knot: 8, burnout: 12, ...(residualThresholds || {}) };
+  const rThr = { afterglow: 5, knot: 8, burnout: 12, ...(residualThresholds || {}) };
   if (Number(drives.fatigue) >= 52) parts.push('有点犯困、精力偏低');
   if (!isOwner && Number(drives.guard) >= 65) parts.push('对这边还有点防备');
   if (isOwner && Number(drives.desire) >= 25) parts.push('有点想粘着被哄一下');
@@ -215,15 +248,20 @@ export function renderMoodContext({
   if (Number(residuals.knot) >= rThr.knot) parts.push(`心里还挂着点没完全散的小疙瘩${pickReason(reasons, 'knot')}`);
   if (Number(residuals.burnout) >= rThr.burnout) parts.push('状态偏倦，说话不想太费劲');
 
-  if (parts.length === 0 && overflows.length === 0) {
+  const visibleOverflows = (Array.isArray(overflows) ? overflows : []).filter((o) => o && (o.kind !== 'bond' || isOwner));
+  if (parts.length === 0 && visibleOverflows.length === 0) {
     return '[此刻心境] 平常心，按平时习惯轻松自然地聊就好。';
   }
 
   let overflowText = '';
-  const o = overflows[0];
+  const o = visibleOverflows[0];
   if (o) {
     const note = o.aftermath || nameOf(o.dim);
-    overflowText = `\n[情绪余波] 刚才${nameOf(o.dim)}有些满溢${note ? `（${note}）` : ''}，这阵余韵还在`;
+    if (o.kind === 'bond') {
+      overflowText = `\n[羁绊共鸣] 刚才对这位积累的${nameOf(o.dim)}满出来了${note ? `（${note}）` : ''}，顺着当下自然表达就好，不必刻意`;
+    } else {
+      overflowText = `\n[情绪余波] 刚才${nameOf(o.dim)}有些满溢${note ? `（${note}）` : ''}，这阵余韵还在`;
+    }
   }
   const head = parts.length > 0 ? parts.join('；') : '整体偏平静';
   return `[此刻心境] ${head}。${overflowText}`;
@@ -405,6 +443,17 @@ export class MoodStore {
     const b = baseline === undefined ? cur.baseline : baseline;
     this.stmts.upsert.run(scope, dim, value, b, now, cur.last_decay_at ?? now);
     return value;
+  }
+
+  // 满溢回弹并写入事件流水（供关系羁绊满溢循环审计）
+  reboundValue(scope, dim, targetValue, { reason = '', targetUid = '', source = 'bond_overflow_rebound', sourceChat = '', now = Date.now() } = {}) {
+    const cur = this.get(scope, dim);
+    const before = Number(cur.value);
+    const next = Math.max(0, Math.min(100, Number(targetValue)));
+    this.stmts.upsert.run(scope, dim, next, cur.baseline, now, cur.last_decay_at ?? now);
+    this.stmts.insertEvent.run(now, scope, dim, before, next, next - before, reason || null, targetUid || null, null, source, sourceChat || null);
+    this.onDelta?.(dim, before, next, reason, scope);
+    return next;
   }
 
   recentBoosts(scope, dim, windowMs = 1_800_000, now = Date.now()) {

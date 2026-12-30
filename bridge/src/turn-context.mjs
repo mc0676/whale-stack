@@ -72,6 +72,31 @@ export class SceneFacts {
   }
 }
 
+const optionalGroupTriggers = new Set(['attention','random_poke','wake_gate']);
+
+// Derive from final outcomes, including late receipts and restored turns.
+export function groupSilenceStreak(turns, chat, reason, now) {
+  if (!chat?.startsWith('group:') || !optionalGroupTriggers.has(reason)) return 0;
+  const recent = [];
+  let lastReply = 0;
+  for (const t of turns) {
+    if (t.chat !== chat || !(t.at > now - 86400000 && t.at <= now)) continue;
+    if (t.confirmedAt || t.status === '已回复') {
+      lastReply = Math.max(lastReply, t.confirmedAt || t.sentAt || t.at);
+    } else if (optionalGroupTriggers.has(t.reason) && t.status === '主动沉默' && t.ended && !t.replies?.length) {
+      recent.push(t.at);
+    }
+  }
+  return recent.filter(at => at > lastReply).length;
+}
+
+function participationHint(reason, streak) {
+  const level = streak >= 7 ? 3 : streak >= 5 ? 2 : streak >= 3 ? 1 : 0;
+  const opening = reason === 'random_poke' ? '有趣就接个梗或随口聊一句' : '话题感兴趣就说说自己的看法';
+  const cue = ['','没人点名也可以自然接话。','先看看有没有你感兴趣的切入点。','遇到想聊的话题，可以主动加入，不用等人邀请。'][level];
+  return {level,text:cue+opening+'。争吵、刷屏、敏感或私人对话别打扰。想不想说由你决定。'};
+}
+
 export function groupReplyHint(reason, kind) {
   if (reason==='reply_bot' || (reason==='at' && kind==='群聊·直接提及我'))
     return '明确点名，请给一条可见回复，连发合并答；明确要求不回复时尊重';
@@ -175,7 +200,7 @@ function clip(text,cap) {
   return result+suffix;
 }
 
-export function composeTurn(data,{current,quote,today=[],digestText='',botQQ,profiles={},maxBytes=4800}={}) {
+export function composeTurn(data,{current,quote,today=[],digestText='',todayHeader='',botQQ,profiles={},maxBytes=4800}={}) {
   const metadata=data.annotations?.meta ?? {};
   const relation=metadata.relation ?? {targets:[],reply:''};
   const own=data.chatId.startsWith('group:');
@@ -197,21 +222,33 @@ export function composeTurn(data,{current,quote,today=[],digestText='',botQQ,pro
   if (flags.includes('merged_batch') && metadata.mergedCount>1) notices.push('合并 '+metadata.mergedCount+' 条');
   if (flags.includes('probe_bait_rewrite')) notices.push('探测消息已改写');
   if (flags.includes('admin_id_wake')) notices.push('管理员账号触发');
+  const reason=data.annotations?.triggerReason;
+  const optional=own && optionalGroupTriggers.has(reason);
+  const eligible=optional && !relation.reply && !relation.targets?.length;
+  const hint=eligible ? participationHint(reason,data.groupSilenceStreak ?? 0) : null;
   const fullScene=[scene,...notices].join('\n');
   let annotationText=bytes(fullScene)+bytes(direct)+2<=cap ? fullScene :
     bytes(scene)+bytes(direct)+2<=cap ? scene : required;
+  const sceneReduced=annotationText!==fullScene;
+  // Keep direct quotes and existing notices ahead of the optional participation cue.
+  const showHint=Boolean(hint && bytes(annotationText)+bytes(hint.text)+bytes(direct)+bytes('[群聊背景]\n')+4+128<=cap);
+  if (showHint) annotationText+='\n'+hint.text;
   const lines=[];
   const history=own ? data.deltaMessages ?? [] : [];
   const title='[群聊背景]\n';
-  let left=cap-bytes(direct)-bytes(annotationText)-bytes(title)-2;
+  let left=cap-bytes(direct)-bytes(annotationText)-(own?bytes(title):0)-2;
   const labelToday='[今日回顾]';
+  const syncLabel=todayHeader||labelToday;
+  const syncItems=today.filter(item=>item.sync===true);
+  const regularItems=today.filter(item=>item.sync!==true);
   const digestPrefix=String(digestText||'').trim();
   const digestBytes=digestPrefix?bytes(digestPrefix)+1:0;
-  const dayCapacity=Math.max(0,left-bytes(labelToday)-2);
-  const wantTodayBytes=today.length?today.reduce((sum,item)=>sum+bytes(item.text)+1,bytes(labelToday)+2):0;
+  const headerReserve=(syncItems.length?bytes(syncLabel)+1:0)+(regularItems.length?bytes(labelToday)+1:0)||bytes(labelToday)+2;
+  const dayCapacity=Math.max(0,left-(syncItems.length?bytes(syncLabel)+2:bytes(labelToday)+2));
+  const wantTodayBytes=today.length?today.reduce((sum,item)=>sum+bytes(item.text)+1,headerReserve):0;
   const wantDayTotal=digestBytes+wantTodayBytes;
   const detailed=today.filter(item=>item.detail);
-  const priorityBytes=detailed.length?digestBytes+bytes(labelToday)+2+
+  const priorityBytes=detailed.length?digestBytes+headerReserve+
     detailed.reduce((sum,item)=>sum+bytes(item.text)+1,0):0;
   const dayReserve=Math.max(0,Math.min(left,wantDayTotal,Math.max(priorityBytes,Math.floor(left*0.55))));
   left-=dayReserve;
@@ -230,24 +267,66 @@ export function composeTurn(data,{current,quote,today=[],digestText='',botQQ,pro
   }
   lines.reverse();
   const background=lines.length ? title+lines.map(x=>x.line).join('\n') : '';
-  const saved=[],usedDaySeqs=[];
+  const usedDaySeqs=[];
   left+=dayReserve;
+  const syncSaved=[];
+  if (syncItems.length && left>bytes(syncLabel)+1) {
+    const syncHeaderCost=bytes(syncLabel)+1;
+    const syncAvail=left-syncHeaderCost;
+    const chosenSync=new Set();
+    let syncUsed=0;
+    // Group items sharing an exchangeId so a Q&A pair is kept or dropped atomically.
+    const groups=[];
+    const byEx=new Map();
+    for (const item of syncItems) {
+      if (item.exchangeId) {
+        let g=byEx.get(item.exchangeId);
+        if (!g) { g={id:item.exchangeId,items:[],bytes:0,ackable:true,order:groups.length}; byEx.set(item.exchangeId,g); groups.push(g); }
+        g.items.push(item);
+        g.bytes+=bytes(item.text)+1;
+        if (item.ackable===false) g.ackable=false;
+      } else {
+        groups.push({id:null,items:[item],bytes:bytes(item.text)+1,ackable:item.ackable!==false,order:groups.length});
+      }
+    }
+    const orderedGroups=groups.slice().sort((a,b)=>Number(Boolean(b.id))-Number(Boolean(a.id))||b.order-a.order);
+    for (const g of orderedGroups) {
+      if (syncUsed+g.bytes<=syncAvail) {
+        syncUsed+=g.bytes;
+        for (const it of g.items) {
+          chosenSync.add(it);
+          if (g.ackable && it.ackable!==false && it.seq!==null && it.seq!==undefined) usedDaySeqs.push(it.seq);
+        }
+      }
+    }
+    for (const it of syncItems) if (chosenSync.has(it)) syncSaved.push(it.text);
+    if (syncSaved.length) left-=syncHeaderCost+syncUsed;
+  }
+  const regularSaved=[];
+  if (regularItems.length && left>bytes(labelToday)+1) {
+    const regHeaderCost=bytes(labelToday)+1;
+    let regLeft=left-regHeaderCost;
+    const ordered=regularItems.slice().reverse().sort((a,b)=>Number(!!b.detail)-Number(!!a.detail));
+    const chosenReg=new Set();
+    for(const item of ordered){
+      const n=bytes(item.text)+1;
+      if(n<=regLeft){
+        chosenReg.add(item);
+        if(item.ackable!==false && item.seq!==null && item.seq!==undefined) usedDaySeqs.push(item.seq);
+        regLeft-=n;
+      }
+    }
+    for(const item of regularItems) if(chosenReg.has(item)) regularSaved.push(item.text);
+    if (regularSaved.length) left=regLeft;
+  }
   let keptDigest='';
   if (digestPrefix && bytes(digestPrefix)<=left) {
     keptDigest=digestPrefix;
     left-=bytes(digestPrefix)+1;
   }
-  if (today.length && left>bytes(labelToday)+2) {
-    left-=bytes(labelToday)+2;
-    const ordered=today.slice().reverse().sort((a,b)=>Number(!!b.detail)-Number(!!a.detail));
-    for(const item of ordered){
-      const n=bytes(item.text)+1;
-      if(n<=left){usedDaySeqs.push(item.seq);left-=n;}
-    }
-    for(const item of today)if(usedDaySeqs.includes(item.seq))saved.push(item.text);
-  }
-  const todayBlock=saved.length?[labelToday,...saved].join('\n'):'';
-  const dayText=[keptDigest,todayBlock].filter(Boolean).join('\n');
+  const syncBlock=syncSaved.length?[syncLabel,...syncSaved].join('\n'):'';
+  const todayBlock=regularSaved.length?[labelToday,...regularSaved].join('\n'):'';
+  const dayText=[keptDigest,syncBlock,todayBlock].filter(Boolean).join('\n');
   const deltaText=[dayText,background,direct].filter(Boolean).join('\n');
   const videoHint='本轮涉及视频时，可直接用看视频工具查看当前消息或上下文中的相关视频，无需等人点名。已看过的复用结果。';
   if (/\bBV[0-9A-Za-z]{10}\b|b23\.tv\/|bilibili\.com\/video\/|\[CQ:video[，,\]]/.test(
@@ -258,7 +337,9 @@ export function composeTurn(data,{current,quote,today=[],digestText='',botQQ,pro
   return {version:2,sceneProfile,annotationText,deltaText,background,direct,dayText,usedDaySeqs,
     dayCapacity,
     diagnostics:{omitted:history.length-lines.length,firstSeq:lines[0]?.seq??null,
-      sceneReduced:annotationText!==fullScene,media:metadata.media??{},quoteMedia:quote?.media??{},
+      sceneReduced,media:metadata.media??{},quoteMedia:quote?.media??{},
+      ...(optional?{participation:{streak:data.groupSilenceStreak??0,level:showHint?hint.level:0,
+        shown:showHint,skip:showHint?'':eligible?'budget':'directed'}}:{}),
       quoteMissing:Boolean(label && !quote?.text),quoteClipped:Boolean(label && direct!==label+original),
       overBudget:bytes(annotationText)+bytes(deltaText)>cap}};
 }

@@ -1,0 +1,123 @@
+{
+  "schema": "whale-wake-audit-recorded-stats/v1",
+  "recordedDate": "2026-12-28",
+  "sourceDocuments": [
+    "docs/待办.md",
+    "docs/维护交接.md"
+  ],
+  "privacyNote": "Only anonymized aggregate counts, score histograms, and latency/token medians recorded from prior read-only checks. No raw chat text, QQ numbers, group IDs, or DB rows.",
+  "productionConfig": {
+    "enabled": true,
+    "shadow": true,
+    "observeKeywords": true,
+    "minMessages": 6,
+    "minMessagesOnWindow": 2,
+    "windowMs": 20000,
+    "cooldownMs": 180000,
+    "hourlyLimit": 6,
+    "contextLimit": 12,
+    "maxContextChars": 1200,
+    "maxTokens": 100,
+    "timeoutSec": 8,
+    "minConfidence": 0.5,
+    "defaultMinConfidenceInCode": 0.6
+  },
+  "baseline_20261228": {
+    "label": "2026-12-28 群聊基线（截至 20:23 CST）",
+    "source": "历史记录（docs/待办.md、交接记录 12-28 20:23）",
+    "meteredTurns": 27,
+    "atTurns": {
+      "total": 5,
+      "replied": 5,
+      "silent": 0,
+      "medianInputTokens": 13800
+    },
+    "ambientTurns": {
+      "total": 22,
+      "byReason": {
+        "attention": 9,
+        "random_poke": 13
+      },
+      "replied": 3,
+      "silent": 19,
+      "silentRate": 0.8636363636363636,
+      "replyRate": 0.13636363636363635,
+      "medianInputTokensRange": [18500, 21100]
+    },
+    "messageGapSec": {
+      "p25": 3,
+      "p50": 8,
+      "p75": 22,
+      "within20sRatio": 0.736
+    }
+  },
+  "replay_v1_20261228": {
+    "label": "隔离回放 v1（负向示例提示词）",
+    "source": "历史记录（deepseek-flash 隔离回放，共 22 条旁听回合）",
+    "callsTotal": 22,
+    "callsOk": 22,
+    "callsErrors": 0,
+    "collapsedDecision": {
+      "speak": false,
+      "confidence": 0.15
+    },
+    "total": 22,
+    "silentTotal": 19,
+    "repliedTotal": 3,
+    "blockedSilent": 19,
+    "missedReply": 3,
+    "silentBlockRate": 1.0,
+    "replyMissRate": 1.0
+  },
+  "replay_v2_20261228": {
+    "label": "隔离回放 v2（无偏 0–10 评分，commit 8a1f8e1）",
+    "source": "历史记录（deepseek-flash 隔离回放，p50=863ms）",
+    "commit": "8a1f8e1",
+    "callsTotal": 22,
+    "callsOk": 22,
+    "callsErrors": 0,
+    "latencyP50Ms": 863,
+    "spendCnyNote": "v1+v2 两轮共 44 次调用约 ¥0.0532（隔离 /tmp 账本，已清理）",
+    "histogram": {
+      "silent": { "3": 3, "4": 6, "5": 6, "6": 3, "7": 1 },
+      "replied": { "5": 2, "7": 1 }
+    }
+  },
+  "live_shadow_window1_20261228": {
+    "label": "线上 shadow 窗口 1（20:58–21:33 CST，热修前）",
+    "source": "docs/待办.md（commit 8a1f8e1，minConfidence=0.5）",
+    "commit": "8a1f8e1",
+    "window": "2026-12-28 20:58–21:33 CST",
+    "minConfidence": 0.5,
+    "callsTotal": 7,
+    "callsOk": 7,
+    "callsErrors": 0,
+    "histogram": {
+      "silent": { "5": 3 },
+      "replied": { "6": 1 }
+    },
+    "note": "仅含 4 次已收尾旁听对照；21:36 发现回执晚于 control.stop() 可能导致回复样本被先记为沉默并已热修为 8e6e7a4。"
+  },
+  "live_shadow_window2_20261228": {
+    "label": "线上 shadow 窗口 2（21:36–23:16 CST，热修后）",
+    "source": "docs/待办.md（commit 8e6e7a4，minConfidence=0.5）",
+    "commit": "8e6e7a4",
+    "window": "2026-12-28 21:36–23:16 CST",
+    "minConfidence": 0.5,
+    "callsTotal": 31,
+    "callsOk": 31,
+    "callsErrors": 0,
+    "gateCounters": {
+      "shadowChecks": 7,
+      "shadowMatchedCore": 3,
+      "shadowWouldBlockSilent": 3,
+      "shadowWouldMissReply": 0
+    },
+    "note": "不含逐分直方图；可通过 reconstructShadowMatrix 代数反推 2×2 混淆矩阵。"
+  },
+  "unverified": [
+    "2026-12-28 23:16 CST 之后的线上 shadow 新增样本未拉取（本次按边界不连接服务器）",
+    "Window 2 未记录逐分直方图，无法单独做阈值扫描",
+    "自然流量下的 L2 关键词（含「洄」）与跨发送人连发样本尚待累积"
+  ]
+}

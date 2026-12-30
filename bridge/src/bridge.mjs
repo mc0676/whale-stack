@@ -14,14 +14,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { readFileSync as readConsoleFile } from 'node:fs';
 import { Attention } from './attention.mjs';
-import { composeTurn, relations, TurnTrace, SceneFacts } from './turn-context.mjs';
+import { composeTurn, groupSilenceStreak, relations, TurnTrace, SceneFacts, formatSpeaker } from './turn-context.mjs';
+import { logicalDayStart } from './shared-utils.mjs';
 import { fetchRecentMessages } from './fetch-recent.mjs';
 import { cacheInboundImages, pruneMediaCache, mediaCacheStats } from './media-cache.mjs';
 import { resolveQuote, segmentCounts } from './quoted-media.mjs';
 import { DayMemory, pilotOwner, trustedQQs } from './day-memory.mjs';
-import { ConversationDay } from './conversation-day.mjs';
+import { ConversationDay, SYNC_HEADER } from './conversation-day.mjs';
+import { isForeignOrSubagentSid } from './window-sync.mjs';
 import { DayDigest, dayKeyOf } from './day-digest.mjs';
 import { groupWindowDecision } from './group-window.mjs';
+import { PrivateWindowController, isOwnerPrivateChat } from './private-window.mjs';
 import { archive, readArchive } from './private-replay.mjs';
 import { STATIC_CONTEXT_SECTIONS } from '../adapters/dsh-bridge-context/index.js';
 import { memoryAdmin } from './memory-admin.mjs';
@@ -41,7 +44,7 @@ import {
 import { InboundQueue } from './queue.mjs';
 import { GatewayStorage } from './storage.mjs';
 import { GatewayLogger } from './logger.mjs';
-import { MoodStore, EMOTIONS, DRIVES, BONDS, RESIDUALS, AFTERMATH, DIM_CN, BOND_CEILING, renderMoodContext, repetitionDamping } from './mood.mjs';
+import { MoodStore, EMOTIONS, DRIVES, BONDS, RESIDUALS, AFTERMATH, BOND_AFTERMATH, DIM_CN, BOND_CEILING, renderMoodContext, repetitionDamping } from './mood.mjs';
 
 import { resolveRuntimePaths } from './config.mjs';
 import { judgeInput, shouldSkipGroupJudge } from './mood-input.mjs';
@@ -158,7 +161,8 @@ export class WhaleBridge {
     }
     this.dayMemory = new DayMemory(process.env.WHALE_MEMORY_DB || cfg.memoryDbPath, deps.logger);
     this.conversationDay = cfg.storage.participationContext===true ? new ConversationDay(this.storage,
-      {memory:this.dayMemory,grants:cfg.storage.sharedEvents}) : null;
+      {memory:this.dayMemory,grants:cfg.storage.sharedEvents,windowSync:{...(cfg.storage.windowSync??{}),maxBudgetBytes:Math.max(8192,Number(cfg.storage.windowSync?.maxBudgetBytes)||8192)}}) : null;
+    this.privateWindow = new PrivateWindowController(cfg.behavior.privateWindow ?? {});
     this.dayDigest = cfg.storage.participationContext===true ? new DayDigest(this.storage, {
       runLlm: (inObj, tid) => this.runLlm(inObj, tid),
       labelOf: (cid) => this.resolveDigestLabel(cid),
@@ -189,6 +193,14 @@ export class WhaleBridge {
       repeatEchoed: 0,
       probeCaught: 0,
       outboundCleaned: 0,
+      outboundBoundaryCleaned: 0,
+      outboundThinkFiltered: 0,
+      outboundAtAdjusted: 0,
+      outboundAtThrottled: 0,
+      outboundLeakDropped: 0,
+      outboundIntrospectStripped: 0,
+      outboundSilentDropped: 0,
+      outboundPrefixDropped: 0,
     };
 
     const qCfg = cfg.behavior.inboundQueue;
@@ -268,6 +280,19 @@ export class WhaleBridge {
       this.refreshGroupScenes().catch((e) => this.logger.warn(`group scene refresh failed: ${e.message}`));
     }, 3_600_000);
     this.sceneRefreshTimer.unref?.();
+
+    // 主人私聊动态自动换窗巡检（独立于群聊换窗策略）
+    const pwInterval = Math.max(1_000, Number(this.privateWindow?.cfg?.checkIntervalMs ?? 30_000));
+    this.privateWindowTimer = setInterval(() => {
+      if (this.closed || !this.privateWindow?.cfg?.enabled || this.privateWindow.cfg.mode === 'off') return;
+      for (const q of this.ownerQQs()) {
+        const chatId = `private:${q}`;
+        void this.privateWindow.maybeRotate(this, chatId, { trigger: 'timer' }).catch((e) => {
+          this.logger.warn(`[private-window] timer check failed: ${e?.message ?? e}`);
+        });
+      }
+    }, pwInterval);
+    this.privateWindowTimer.unref?.();
   }
 
   async refreshGroupScenes() {
@@ -337,6 +362,8 @@ export class WhaleBridge {
     if (this.moodDecayTimer) clearInterval(this.moodDecayTimer);
     if (this.sceneRefreshTimer) clearInterval(this.sceneRefreshTimer);
     if (this.sceneWarmupTimer) clearTimeout(this.sceneWarmupTimer);
+    if (this.privateWindowTimer) clearInterval(this.privateWindowTimer);
+    this.privateWindow?.dispose();
     this.queue.stop();
     this.wakePipeline?.stop();
 
@@ -533,6 +560,13 @@ export class WhaleBridge {
           if(body.action==='names')return send(200,await this.control.namesFromQQ())
           if(body.action==='adjust')return send(200,this.control.adjust(body))
           if(body.action==='balance')return send(200,await this.control.balance(body))
+          if(body.action==='day-full'){
+            const chatId=String(body.chat||'')
+            if(!/^(?:(?:group|private):[1-9]\d*|bili:(?:owner|chat|public|comment|live|peer:[1-9]\d*))$/.test(chatId)){
+              return send(400,{error:'valid chat required'})
+            }
+            return send(200,this.getFullDayData(chatId))
+          }
           if(body.action==='detail'){
             const t=this.control.recent.get(body.trace)
             if(!t||t.chat!==body.chat||Date.now()-t.at>86400000)return send(404,{error:'expired'})
@@ -566,7 +600,11 @@ export class WhaleBridge {
           return send(200,{ok:true})
         }
         if(body.stage==='ended' && !isLoopback)delete body.outcome
-        if(body.stage==='ended'){this.control.stop(body);return send(200,{ok:true})}
+        if(body.stage==='ended'){
+          this.control.stop(body);
+          this.privateWindow?.schedulePostTurn(this, body.chatId);
+          return send(200,{ok:true});
+        }
         const ok=this.turnTrace.report(body);
         if(ok&&body.traceId)this.control.recordRequest(body.traceId,this.turnTrace.find(body.chatId,body.mid));
         return send(200,{ok});
@@ -587,24 +625,51 @@ export class WhaleBridge {
         const chatId = url.searchParams.get('chatId') || '';
         if (!chatId) return send(400, { error: 'chatId required' });
         const midParam = url.searchParams.get('mid') || '';
-        const mid = midParam || (chatId.startsWith('bili:')
+        const rawSid = String(url.searchParams.get('sessionId') || '').trim();
+        const isBiliChat = chatId.startsWith('bili:');
+        const validBiliSid = !isBiliChat || (
+          this.isValidChannelSid(chatId, rawSid)
+          && !/(?:^|[-_:])(?:subagent|sub-agent|worker)(?:[-_:]|$)/i.test(rawSid)
+        );
+        const now = this.now();
+        const syntheticAnchor = Boolean(!midParam && isBiliChat);
+        const histMid = midParam || (isBiliChat
           ? (this.storage.db.prepare("SELECT message_id FROM messages WHERE chat_id=? AND is_bot=0 AND message_id IS NOT NULL AND message_id!='' ORDER BY seq DESC LIMIT 1").get(chatId)?.message_id || '')
           : '');
+        const coldSynthetic = Boolean(syntheticAnchor && !histMid && url.searchParams.get('format') === '2' && rawSid && validBiliSid);
+        const mid = histMid || (coldSynthetic ? `proactive-${now}-${randomUUID().slice(0, 6)}` : '');
         const limit = Number(url.searchParams.get('limit') || this.cfg.storage.contextDefaultLimit);
         const consume = url.searchParams.get('consume') === '1' || url.searchParams.get('consume') === 'true';
         const v2 = url.searchParams.get('format')==='2' && Boolean(mid);
         const data = this.storage.getTurnContext({
           chatId,
-          mid,
+          mid: coldSynthetic ? '' : mid,
           limit,
           bootstrapLimit: this.cfg.storage.contextBootstrapLimit,
           consume: consume && !v2,
-          now: this.now(),
+          now,
         });
         if (v2) {
-          const current=this.storage.stmts.getMsgByMid.get(chatId,String(mid));
+          const current = coldSynthetic
+            ? {
+              seq: Number(this.storage.db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages').get()?.max_seq || 0),
+              chat_type: 'bili',
+              chat_id: chatId,
+              user_id: '',
+              nick: '',
+              title: '',
+              is_admin: chatId === 'bili:owner' ? 1 : 0,
+              is_bot: 0,
+              triggered: 0,
+              message_id: mid,
+              ts: Math.floor(now / 1000),
+              text_summary: '',
+              raw_text: '',
+            }
+            : this.storage.stmts.getMsgByMid.get(chatId, String(mid));
           if (!current) return send(404,{error:'unknown message'});
-          const meta=data.annotations.meta;
+          data.groupSilenceStreak = groupSilenceStreak(this.control.recent.values(),chatId,data.annotations?.triggerReason,now);
+          const meta = coldSynthetic ? {} : data.annotations.meta;
           const reply=meta.relation?.reply;
           let quote=null;
           if (reply) {
@@ -613,39 +678,105 @@ export class WhaleBridge {
               call:(...args)=>this.callUpstream(...args),
               allowForward:(this.cfg.behavior.expandQuotedForward??this.inPilot(chatId))===true});
           }
-          const sid=url.searchParams.get('sessionId') || '';
+          const sid = isBiliChat ? (validBiliSid ? rawSid : '') : rawSid;
           if (sid) this.resolveSessionPermission(chatId, sid, this.now());
+          const rawWinGen = url.searchParams.get('windowGen');
+          const windowGen = rawWinGen !== null && /^\d+$/.test(rawWinGen) ? Number(rawWinGen) : null;
+          const compacted = url.searchParams.get('compacted') === '1' || url.searchParams.get('compacted') === 'true';
+          const mergedMids = Array.isArray(meta.mergedMessageIds) ? meta.mergedMessageIds.map(String).filter(Boolean) : [];
+          const mergedSeqs = mergedMids.length
+            ? mergedMids.map(m => this.storage.stmts.getMsgByMid.get(chatId, m)?.seq).filter(s => Number.isSafeInteger(Number(s))).map(Number)
+            : [];
           const last=sid && this.storage.db.prepare('SELECT session_id,ts,mid FROM turn_injections WHERE chat_id=? AND mid<>? ORDER BY id DESC LIMIT 1').get(chatId,String(mid));
           const adaptive=this.inPilot(chatId)?this.conversationDay:null;
-          const fresh=sid && (!last || last.session_id!==sid || (!adaptive && this.now()-last.ts>=10800000));
-          let today=fresh || adaptive ? this.dayMemory.select(this.storage,current,{
-            exclude:adaptive?[]:data.deltaMessages.map(r=>r.messageId),reply,now:this.now(),
-            candidatesOnly:!!adaptive,
-            maxBytes:this.cfg.storage.todayMaxBytes??1000
-          }) : [];
+          let fresh=sid && (!last || last.session_id!==sid || (!adaptive && this.now()-last.ts>=10800000));
           const profiles=this.sceneFacts.profiles(chatId,this.cfg.behavior.scenes??{},this.now());
-          const ownerQQs=[...new Set([...trustedQQs(),...(this.cfg.behavior.adminUsers||[])])];
-          let omitted=0,dayStats,digestRes={text:'',items:[],bytes:0};
-          if(adaptive){
-            // Give the scene and direct quote first claim on the bridge budget.
+          const ownerQQs=this.ownerQQs();
+          const windowInfo = adaptive ? adaptive.classifyWindow({ bot: this.botQQ, current, sid, ownerQQs, windowGen, compacted }) : null;
+          let today=[];
+          let omitted=0,dayStats,windowSyncStats,syncHeader='',digestRes={text:'',items:[],bytes:0};
+          const baseContextMax=Number(this.cfg.storage.contextMaxBytes??4800);
+          let effectiveContextMaxBytes=baseContextMax;
+          if(adaptive && windowInfo){
+            fresh = windowInfo.mode==='new_window' || windowInfo.mode==='compacted_window';
+            const wsCfg=this.cfg.storage.windowSync??{};
+            // Strict opt-in: default remains legacy 2000/4800 bridge context ceiling
+            const expandEnabled=wsCfg.enabled===true;
+            const baseTodayMax=Number(this.cfg.storage.todayMaxBytes??wsCfg.baseBudgetBytes??2000);
+            const contextCeiling=expandEnabled?Math.max(256,Number(wsCfg.maxContextBytes)||baseContextMax):baseContextMax;
+            const maxSyncBudget=expandEnabled?Math.max(0,Number(wsCfg.maxBudgetBytes)||baseTodayMax):baseTodayMax;
+            const rawDigestReserve=expandEnabled?Math.max(0,Math.min(2000,Number(wsCfg.digestReserveBytes??1200))):0;
             const fixed=composeTurn({...data,deltaMessages:[]},{current,quote,botQQ:this.botQQ,
-              profiles,maxBytes:this.cfg.storage.contextMaxBytes});
-            const totalDayBudget=Math.max(0,Math.min((this.cfg.storage.todayMaxBytes??2000)-Buffer.byteLength('[今日回顾]\n')-1,fixed.dayCapacity));
-            if(this.dayDigest){
-              const ownerDialog=chatId==='bili:owner'||ownerQQs.some(id=>chatId==='private:'+id);
-              const digestCap=Math.min(1600,Math.floor(totalDayBudget*(ownerDialog||chatId.startsWith('group:')?0.28:0.72)));
-              digestRes=this.dayDigest.selectForTurn({chatId,sid,fresh:!!fresh,now:this.now(),ownerQQs,maxBytes:digestCap});
-            }
-            const maxBytes=Math.max(0,totalDayBudget-(digestRes.bytes?digestRes.bytes+2:0));
-            const filtered=adaptive.prepare({current,bot:this.botQQ,sid,fresh,reply,approved:today,
-              now:this.now(),maxBytes,delta:data.deltaMessages,ownerQQs});
+              profiles,maxBytes:contextCeiling});
+            const digestReserve=expandEnabled?Math.min(rawDigestReserve,Math.floor(fixed.dayCapacity*0.4)):0;
+            const syncHeaderBytes=Buffer.byteLength(SYNC_HEADER+'\n')+1;
+            const totalDayBudget=Math.max(0,Math.min(Math.max(0,maxSyncBudget-syncHeaderBytes),Math.max(0,fixed.dayCapacity-digestReserve)));
+            const filtered=adaptive.prepare({current,bot:this.botQQ,sid,fresh,reply,approved:[],
+              now:this.now(),maxBytes:totalDayBudget,delta:data.deltaMessages,ownerQQs,
+              windowGen,compacted,mergedSeqs,digestAvailable:Boolean(this.dayDigest),syntheticAnchor});
             today=filtered.today;
             omitted=filtered.skipped;
             dayStats=filtered.stats;
+            windowSyncStats=filtered.windowSync;
+            syncHeader=filtered.syncHeader||'';
             data.deltaMessages=filtered.delta;
+            if(this.dayDigest){
+              const remBudget=expandEnabled
+                ? Math.min(1600,Math.max(digestReserve,fixed.dayCapacity-(filtered.stats?.used||0)-syncHeaderBytes-2))
+                : Math.max(0,totalDayBudget-(filtered.stats?.used||0)-2);
+              const skipOwnTodaySummary=!fresh && !(windowSyncStats?.omittedExchanges>0);
+              digestRes=this.dayDigest.selectForTurn({chatId,sid,fresh:!!fresh,now:this.now(),ownerQQs,
+                maxBytes:remBudget,skipOwnTodaySummary});
+              if(windowSyncStats && digestRes.items.length>0 && windowSyncStats.omittedExchanges>0){
+                windowSyncStats.digestReused=true;
+              }
+            }
+            if(!expandEnabled){
+              effectiveContextMaxBytes=baseContextMax;
+            }else if(today.length===0 && !digestRes.text){
+              effectiveContextMaxBytes=Math.min(baseContextMax,contextCeiling);
+            }else{
+              effectiveContextMaxBytes=Math.min(
+                contextCeiling,
+                Math.max(Math.min(baseContextMax,contextCeiling),(contextCeiling-fixed.dayCapacity)+(filtered.stats?.used||0)+syncHeaderBytes+(digestRes.bytes||0)+64)
+              );
+            }
+            if(windowSyncStats){
+              windowSyncStats.budgetMode=today.length===0?'idle':(expandEnabled?'expanded':'default_base');
+              windowSyncStats.baseBudgetBytes=baseTodayMax;
+              windowSyncStats.effectiveBudgetBytes=totalDayBudget;
+              windowSyncStats.contextCeilingBytes=contextCeiling;
+              windowSyncStats.effectiveContextMaxBytes=effectiveContextMaxBytes;
+              windowSyncStats.digestBytes=digestRes.bytes||0;
+              windowSyncStats.openLoopCount=digestRes.openLoopCount||0;
+            }
+          }else{
+            today=fresh || adaptive ? this.dayMemory.select(this.storage,current,{
+              exclude:adaptive?[]:data.deltaMessages.map(r=>r.messageId),reply,now:this.now(),
+              candidatesOnly:!!adaptive,
+              maxBytes:this.cfg.storage.todayMaxBytes??1000
+            }) : [];
+            if(adaptive){
+              // Give the scene and direct quote first claim on the bridge budget.
+              const fixed=composeTurn({...data,deltaMessages:[]},{current,quote,botQQ:this.botQQ,
+                profiles,maxBytes:this.cfg.storage.contextMaxBytes});
+              const totalDayBudget=Math.max(0,Math.min((this.cfg.storage.todayMaxBytes??2000)-Buffer.byteLength('[今日回顾]\n')-1,fixed.dayCapacity));
+              if(this.dayDigest){
+                const ownerDialog=chatId==='bili:owner'||ownerQQs.some(id=>chatId==='private:'+id);
+                const digestCap=Math.min(1600,Math.floor(totalDayBudget*(ownerDialog||chatId.startsWith('group:')?0.28:0.72)));
+                digestRes=this.dayDigest.selectForTurn({chatId,sid,fresh:!!fresh,now:this.now(),ownerQQs,maxBytes:digestCap});
+              }
+              const maxBytes=Math.max(0,totalDayBudget-(digestRes.bytes?digestRes.bytes+2:0));
+              const filtered=adaptive.prepare({current,bot:this.botQQ,sid,fresh,reply,approved:today,
+                now:this.now(),maxBytes,delta:data.deltaMessages,ownerQQs});
+              today=filtered.today;
+              omitted=filtered.skipped;
+              dayStats=filtered.stats;
+              data.deltaMessages=filtered.delta;
+            }
           }
-          const sections=composeTurn(data,{current,quote,today,digestText:digestRes.text,botQQ:this.botQQ,
-            profiles,maxBytes:this.cfg.storage.contextMaxBytes});
+          const sections=composeTurn(data,{current,quote,today,digestText:digestRes.text,todayHeader:syncHeader,botQQ:this.botQQ,
+            profiles,maxBytes:effectiveContextMaxBytes});
           if(chatId.startsWith('group:')){
             const first=data.deltaMessages[0]?.seq ?? current.seq;
             const bounds=this.storage.db.prepare(`SELECT count(*) AS amount,min(seq) AS earliest,
@@ -655,7 +786,10 @@ export class WhaleBridge {
             sections.diagnostics.earliestOmitted=bounds.earliest;
             sections.diagnostics.latestOmitted=bounds.latest;
           }
-          const traceId=meta.turnTrace || chatId+'/'+mid;
+          const baseTraceId=(coldSynthetic ? '' : meta.turnTrace) || chatId+'/'+mid;
+          const traceId=isBiliChat && (syntheticAnchor || this.control.recent.has(baseTraceId))
+            ? `${chatId}/${mid}#${sid ? sid.slice(-12) : 'turn'}-${now}-${randomUUID().slice(0,4)}`
+            : baseTraceId;
           if(adaptive){
             sections.diagnostics.participationSkipped=omitted;
             const inserted=today.filter(r=>sections.usedDaySeqs.includes(r.seq));
@@ -665,14 +799,19 @@ export class WhaleBridge {
               detailMissing:dayStats.detailCandidates-detail,
               digestCount:digestRes.items.length,digestBytes:digestRes.bytes,
               yesterdayCount:digestRes.yesterdayCount||0,openLoopCount:digestRes.openLoopCount||0,fresh:!!fresh};
-            adaptive.stage(traceId,this.botQQ,current,sid,sections.usedDaySeqs,today);
+            if(windowSyncStats)sections.diagnostics.windowSync=windowSyncStats;
+            adaptive.stage(traceId,this.botQQ,current,sid,sections.usedDaySeqs,today,{
+              windowInfo,mergedSeqs,windowSync:windowSyncStats,syntheticAnchor,
+              quoteClipped:sections.diagnostics.quoteClipped,
+              quoteMissing:sections.diagnostics.quoteMissing,
+            });
             if(this.dayDigest && digestRes.items.length){
               this.dayDigest.stage(traceId,sid,dayKeyOf(Math.floor(current.ts)),digestRes.items);
             }
           }
           delete sections.usedDaySeqs;
           delete sections.dayCapacity;
-          this.control.start(chatId,mid,traceId,sections,sid,data.annotations?.triggerReason,current.user_id);
+          this.control.start(chatId,mid,traceId,sections,sid,data.annotations?.triggerReason || (coldSynthetic ? 'bili_proactive' : ''),current.user_id);
           const tracked=this.control.recent.get(traceId);
           if(tracked?.chat===chatId && tracked.mid===String(mid))tracked.inboundAt=Number(current.ts)*1000;
           this.turnTrace.start(chatId,mid,traceId,sections,meta.attention);
@@ -691,6 +830,16 @@ export class WhaleBridge {
           const row=this.storage.stmts.getMsgByMid.get(String(body.chatId),String(body.mid));
           if (!t || t.traceId!==body.traceId || !row || Number(body.seq)!==Number(row.seq))
             return send(409,{ok:false});
+          if (this.conversationDay) {
+            const ackRes = this.conversationDay.ack(body.traceId, {
+              chatId: String(body.chatId ?? ''),
+              sid: String(body.sessionId ?? ''),
+              seq: Number(body.seq ?? 0),
+              windowGen: body.windowGen,
+            });
+            if (ackRes?.mismatch) return send(409, { ok: false, reason: ackRes.reason });
+            if (ackRes?.staleGeneration) return send(409, { ok: false, reason: 'window_generation_mismatch' });
+          }
         }
         const r = this.storage.ackTurn({
           chatId: String(body.chatId ?? ''),
@@ -700,7 +849,6 @@ export class WhaleBridge {
         });
         if (body.traceId && r?.ok) {
           this.control.adopt(body);
-          this.conversationDay?.ack(body.traceId);
           this.dayDigest?.ack(body.traceId);
           this.turnTrace.report({...body,stage:'adopted'});
           this.control.recordRequest(body.traceId,this.turnTrace.find(body.chatId,body.mid));
@@ -801,7 +949,14 @@ export class WhaleBridge {
         });
         if (this.conversationDay && rec.inserted && rec.seq && this.inPilot(chatId)) {
           const row = this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(rec.seq);
-          this.conversationDay.note(this.botQQ, row, { targets: [], reply: '' }, false);
+          const ownerQQs = this.ownerQQs();
+          const rawSid = String(body.sessionId || '').trim();
+          const validSid = rawSid && this.isValidChannelSid(chatId, rawSid) ? rawSid : '';
+          this.conversationDay.note(this.botQQ, row, { targets: [], reply: '' }, false, {
+            ownerQQs,
+            sid: validSid,
+            traceId: `${chatId}/${messageId}`,
+          });
         }
         this.rememberLastInbound(chatId, { userId, nick, isAdmin, text, ts: now });
         let handled = false;
@@ -872,7 +1027,83 @@ export class WhaleBridge {
         const now = this.now();
         const text = String(body.text || '').trim();
         if (!text) return send(200, { ok: true, skipped: true });
-        const outMid = String(body.messageId || `out-${now}-${randomUUID().slice(0, 6)}`);
+        const rawMid = String(body.messageId || '').trim();
+        const msgKey = String(body.msgKey || '').trim();
+        const dedupKey = String(body.dedupKey || '').trim();
+        const outMid = rawMid || (msgKey ? `bili-${msgKey}` : dedupKey ? `dedup-${dedupKey}` : `out-${now}-${randomUUID().slice(0, 6)}`);
+        const rawSid = String(body.sessionId || '').trim();
+        const sidInvalid = Boolean(rawSid && !this.isValidChannelSid(chatId, rawSid));
+        const validSid = rawSid && !sidInvalid ? rawSid : '';
+        const rawTrace = String(body.traceId || '').trim();
+        const replyTo = String(body.replyTo || '').trim();
+        const attr = sidInvalid
+          ? { trace: null, sid: '', conflict: true, reason: 'invalid_session_id' }
+          : this.control.resolveOutboundAttribution(chatId, { reply: replyTo, sid: validSid, traceId: rawTrace, now });
+        const rejected = Boolean(sidInvalid || attr.conflict);
+        const rejectReason = sidInvalid ? 'invalid_session_id' : (attr.conflict ? attr.reason : '');
+        const finalSid = rejected ? '' : (rawTrace ? (attr.sid || '') : (validSid || attr.sid || ''));
+        const trace = rejected ? '' : (attr.trace || '');
+        if (rejected) {
+          this.logger.warn(`rejected conflicting/invalid attribution on /channel/outbound (${chatId}, reason=${rejectReason})`);
+        }
+        const hasConfirmed = body.confirmed !== undefined && body.confirmed !== null && body.confirmed !== '';
+        const confirmedVal = hasConfirmed
+          ? (body.confirmed === true || body.confirmed === 1 || ['true', '1'].includes(String(body.confirmed).trim().toLowerCase()))
+          : null;
+        const rawStatus = String(body.status ?? '').trim().toLowerCase();
+        const hasStatus = rawStatus !== '';
+        const explicitFail = body.ok === false || body.success === false
+          || ['failed', 'fail', 'error', 'rejected', 'aborted', 'cancelled', 'canceled', 'timeout', 'dropped', 'denied'].includes(rawStatus);
+        const statusOk = !hasStatus || ['ok', 'sent', 'confirmed', 'delivered', 'success', 'succeeded'].includes(rawStatus);
+        const isConfirmed = !explicitFail && statusOk && confirmedVal !== false;
+        const isFailed = explicitFail;
+        const ownerQQs = this.ownerQQs();
+        if (!isConfirmed) {
+          const existingConfirmed = this.storage.stmts.getMsgByMid.get(chatId, outMid);
+          if (existingConfirmed) {
+            return send(200, {
+              ok: true,
+              seq: existingConfirmed.seq,
+              messageId: outMid,
+              duplicate: true,
+              confirmed: true,
+              sourceSid: finalSid,
+              turnId: trace,
+              ...(rejected ? { attributionRejected: true, rejectReason } : {}),
+            });
+          }
+          const auditMid = `${outMid}#${isFailed ? 'failed' : 'unconfirmed'}-${now}-${randomUUID().slice(0, 6)}`;
+          const rec = this.storage.recordMessage({
+            chatType: chatId.startsWith('bili:') ? 'bili' : chatId.startsWith('group:') ? 'group' : 'private',
+            chatId,
+            userId: String(body.botId || this.botQQ || 'bili-whale'),
+            nick: sanitizeNick(body.nick || this.cfg?.behavior?.botNick || 'Bot'),
+            title: '',
+            isAdmin: false,
+            isBot: true,
+            triggered: false,
+            messageId: auditMid,
+            ts: Number(body.ts) || Math.floor(now / 1000),
+            textSummary: text.slice(0, 240),
+            rawText: text,
+          });
+          if (rec.inserted && rec.seq && this.conversationDay && this.inPilot(chatId)) {
+            const row = this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(rec.seq);
+            this.conversationDay.note(this.botQQ, row, { targets: [], reply: replyTo }, false, { ownerQQs, sid: finalSid, traceId: trace });
+          }
+          if (isFailed && !rejected && trace) this.control.result({ trace, chatId, ts: now }, outMid, false);
+          return send(200, {
+            ok: true,
+            seq: rec.seq,
+            messageId: outMid,
+            duplicate: false,
+            confirmed: false,
+            status: rawStatus || (isFailed ? 'failed' : 'unconfirmed'),
+            sourceSid: finalSid,
+            turnId: trace,
+            ...(rejected ? { attributionRejected: true, rejectReason } : {}),
+          });
+        }
         const rec = this.storage.recordMessage({
           chatType: chatId.startsWith('bili:') ? 'bili' : chatId.startsWith('group:') ? 'group' : 'private',
           chatId,
@@ -888,19 +1119,43 @@ export class WhaleBridge {
           rawText: text,
         });
         if (rec.inserted && rec.seq) {
-          const trace = this.control.outgoing(chatId);
           if (this.conversationDay && this.inPilot(chatId)) {
             const row = this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(rec.seq);
-            this.conversationDay.note(this.botQQ, row, { targets: [], reply: '' }, true);
-            const sid = trace ? this.control.recent.get(trace)?.sid : '';
-            if (sid && typeof this.conversationDay.markSeen === 'function') {
-              this.conversationDay.markSeen(this.botQQ, chatId, sid, rec.seq, Math.floor(now / 1000));
+            this.conversationDay.note(this.botQQ, row, { targets: [], reply: replyTo }, true, { ownerQQs, sid: finalSid, traceId: trace });
+            if (!rejected && finalSid && typeof this.conversationDay.markSeen === 'function') {
+              this.conversationDay.markSeen(this.botQQ, chatId, finalSid, rec.seq, Math.floor(now / 1000), { ownerQQs });
             }
           }
           this.dayDigest?.schedule(chatId, { now });
-          if (trace) this.control.result({ trace, chatId, ts: now }, outMid, true);
+          if (!rejected && trace) this.control.result({ trace, chatId, ts: now }, outMid, true);
+          return send(200, {
+            ok: true,
+            seq: rec.seq,
+            messageId: outMid,
+            duplicate: false,
+            confirmed: true,
+            sourceSid: finalSid,
+            turnId: trace,
+            ...(rejected ? { attributionRejected: true, rejectReason } : {}),
+          });
         }
-        return send(200, { ok: true, seq: rec.seq, messageId: outMid });
+        const existing = this.storage.stmts.getMsgByMid.get(chatId, outMid);
+        if (!rejected && existing && (finalSid || trace) && this.conversationDay && this.inPilot(chatId)) {
+          this.conversationDay.note(this.botQQ, existing, { targets: [], reply: replyTo }, true, { ownerQQs, sid: finalSid, traceId: trace });
+          if (finalSid && typeof this.conversationDay.markSeen === 'function') {
+            this.conversationDay.markSeen(this.botQQ, chatId, finalSid, existing.seq, Math.floor(now / 1000), { ownerQQs });
+          }
+        }
+        return send(200, {
+          ok: true,
+          seq: existing?.seq ?? null,
+          messageId: outMid,
+          duplicate: true,
+          confirmed: true,
+          sourceSid: finalSid,
+          turnId: trace,
+          ...(rejected ? { attributionRejected: true, rejectReason } : {}),
+        });
       }
 
       if (sub === '/export' && req.method === 'GET') {
@@ -973,10 +1228,23 @@ export class WhaleBridge {
         const actorInfo = this.resolveMoodActor(chatId, now);
         const emotions = Object.fromEntries(this.control.ids('A').map((d) => [d, Number(this.mood.get(scope, d).value)]));
         const slots = this.mood.topSlots(scope, this.control.ids('A'), 3);
-        const overflows = this.mood.getRecentOverflows(scope, 3).map((r) => ({
-          dim: r.dim, kind: r.kind, peak: r.peak, reason: r.reason, scene: r.scene, aftermath: r.aftermath,
-        }));
         const moodCfg = this.cfg?.behavior?.mood ?? {};
+        const bondDisplayMs = Number(moodCfg.bondOverflowDisplayMs ?? 2 * 3600_000);
+        const globalOverflows = this.mood.getRecentOverflows(scope, 3, now).map((r) => ({
+          dim: r.dim, kind: r.kind, peak: r.peak, reason: r.reason, scene: r.scene, aftermath: r.aftermath, ts: Number(r.ts) || 0,
+        }));
+        const peerOverflows = actorInfo.uid
+          ? this.mood.getRecentOverflows(`peer:${actorInfo.uid}`, 3, now)
+            .filter((r) => r.scene === chatId)
+            .map((r) => ({ dim: r.dim, kind: r.kind, peak: r.peak, reason: r.reason, scene: r.scene, aftermath: r.aftermath, ts: Number(r.ts) || 0 }))
+          : [];
+        const isOwnerPrivChat = actorInfo.isOwner && (chatId === 'bili:owner' || chatId === `private:${actorInfo.uid}`);
+        const bondOverflows = isOwnerPrivChat
+          ? this.mood.getRecentOverflows(`bond:${actorInfo.uid}`, 3, now)
+            .filter((r) => r.kind === 'bond' && now - Number(r.ts) <= bondDisplayMs)
+            .map((r) => ({ dim: r.dim, kind: r.kind, peak: r.peak, reason: r.reason, scene: r.scene, aftermath: r.aftermath, ts: Number(r.ts) || 0 }))
+          : [];
+        const overflows = [...bondOverflows, ...peerOverflows, ...globalOverflows];
         const reasonMaxAgeMs = Number(moodCfg.reasonMaxAgeMs) || 2 * 3600_000;
         const reasons = this.mood.getLastJudgeReasons(scope, [...slots.map((s) => s.dim), 'afterglow', 'knot'], reasonMaxAgeMs, { sourceChat: chatId, now });
         let peerSlots = [];
@@ -1323,13 +1591,19 @@ export class WhaleBridge {
     const params = req?.params ?? {};
 
     if ((action === 'send_group_msg' || action === 'send_private_msg' || action === 'send_msg') && params.message !== undefined) {
-      let cleaned = false;
+      const inc = (k) => { if (this.counters) this.counters[k] = (this.counters[k] ?? 0) + 1; };
+      let boundaryCleaned = false;
+      let introspectStripped = false;
+      let thinkFiltered = false;
+      let atAdjusted = false;
+      let atThrottled = false;
       if (this.cfg.behavior.outbound?.stripBoundaryLeakage !== false) {
         const res = cleanOutboundMessage(params.message);
         if (res.changed) {
           params.message = res.message;
-          cleaned = true;
-          this.counters.outboundCleaned += 1;
+          boundaryCleaned = true;
+          inc('outboundCleaned');
+          inc('outboundBoundaryCleaned');
         }
       }
 
@@ -1337,11 +1611,11 @@ export class WhaleBridge {
       let introspect = '';
       {
         const ir = stripIntrospect(params.message);
-        if (ir.introspect) {
+        if (ir.changed) {
           introspect = ir.introspect;
           params.message = ir.message;
-          req.params = params;
-          raw = JSON.stringify(req);
+          introspectStripped = true;
+          inc('outboundIntrospectStripped');
         }
       }
 
@@ -1355,13 +1629,14 @@ export class WhaleBridge {
       {
         const leak = sanitizeOutboundLeak(params.message, { chatType });
         if (leak.drop) {
+          inc('outboundLeakDropped');
           if (chatId && introspect) {
             this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: '', text: introspect });
             const dropTrace = this.control.outgoing(chatId, extractReplyId({ message: params.message }));
             if (dropTrace) this.control.setIntrospect(dropTrace, introspect);
           }
           this.logger.warn(`dropped outbound ${leak.reason} (${chatId || action})`);
-          this.logger.audit({ chatId, action: 'outbound_drop', dropReason: leak.reason, text: outboundText(params.message).slice(0, 60) });
+          this.logger.audit({ chatId, action: 'outbound_drop', dropReason: leak.reason, textLen: outboundText(params.message).length });
           if (req.echo !== undefined && req.echo !== null && this.primary && this.primary.readyState === WebSocket.OPEN) {
             this.primary.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: 0 }, echo: req.echo }));
           }
@@ -1369,15 +1644,14 @@ export class WhaleBridge {
         }
         if (leak.changed) {
           params.message = leak.message;
-          req.params = params;
-          raw = JSON.stringify(req);
-          cleaned = true;
+          thinkFiltered = true;
+          inc('outboundThinkFiltered');
         }
       }
 
       // 纯沉默/空出站拦截（如仅输出 <内省>...</内省> 剥离后为空），避免触发 OneBot retcode 1400
       {
-        const hasNonText = Array.isArray(params.message) && params.message.some((seg) => seg && seg.type !== 'text');
+        const hasNonText = Array.isArray(params.message) && params.message.some((seg) => seg && !['text','reply'].includes(seg.type));
         const plainAfter = outboundText(params.message).trim();
         const dots=plainAfter==='...' && (!Array.isArray(params.message) ||
           params.message.every(seg=>['text','reply'].includes(seg?.type)));
@@ -1385,8 +1659,17 @@ export class WhaleBridge {
           if (chatId && introspect) {
             this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: '', text: introspect });
           }
+          const dropReason = dots
+            ? 'tool_placeholder'
+            : introspect
+              ? 'silent_introspect'
+              : boundaryCleaned
+                ? 'empty_after_boundary_strip'
+                : 'empty_message';
+          if (dropReason === 'empty_after_boundary_strip') inc('outboundLeakDropped');
+          else inc('outboundSilentDropped');
           this.logger.info(`suppressed empty outbound (${chatId || action})`);
-          this.logger.audit({ chatId, action: 'outbound_drop', dropReason: dots?'tool_placeholder':introspect ? 'silent_introspect' : 'empty_message', text: '' });
+          this.logger.audit({ chatId, action: 'outbound_drop', dropReason, textLen: 0 });
           if (req.echo !== undefined && req.echo !== null && this.primary && this.primary.readyState === WebSocket.OPEN) {
             this.primary.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: 0 }, echo: req.echo }));
           }
@@ -1406,11 +1689,12 @@ export class WhaleBridge {
         });
         if (atRes.changed) {
           params.message = atRes.message;
-          req.params = params;
-          raw = JSON.stringify(req);
-          cleaned = true;
+          atAdjusted = true;
+          inc('outboundAtAdjusted');
         }
         if (atRes.throttled) {
+          atThrottled = true;
+          inc('outboundAtThrottled');
           this.logger.info(`throttled outbound @ (${chatId}, 3m cooldown)`);
         }
       }
@@ -1420,18 +1704,29 @@ export class WhaleBridge {
       if (dropPrefixes.length > 0) {
         const oText = outboundText(params.message);
         if (oText && dropPrefixes.some((p) => p && oText.startsWith(p))) {
+          if (chatId && oText.startsWith('✅ 已开启新会话')) {
+            this.privateWindow?.onResetAck(chatId);
+          }
+          inc('outboundPrefixDropped');
           this.logger.info(`dropped outbound message matching drop-prefix (${chatId || action})`);
-          this.logger.audit({ chatId, action: 'outbound_drop', dropReason: 'drop_prefix', text: oText.slice(0, 40) });
+          this.logger.audit({ chatId, action: 'outbound_drop', dropReason: 'drop_prefix', textLen: oText.length });
           return;
         }
       }
+
+      const cleanReasons = [
+        boundaryCleaned ? 'boundary_leak' : '',
+        introspectStripped ? 'introspect_strip' : '',
+        thinkFiltered ? 'think_filter' : '',
+        atAdjusted ? (atThrottled ? 'at_throttle' : 'at_adjust') : '',
+      ].filter(Boolean);
 
       if (chatId) {
         const { full, summary } = summarizeSegments({ message: params.message });
         const outTrace = this.control.outgoing(chatId, extractReplyId({ message: params.message }));
         if (req.echo !== undefined && req.echo !== null) {
           const candidate=this.attention.groups.get(chatId)?.focus?.candidate;
-          this.trackedOutbound.set(String(req.echo), { chatType, chatId, full, summary, cleaned, ts: this.now(),candidate,trace:outTrace });
+          this.trackedOutbound.set(String(req.echo), { chatType, chatId, full, summary, cleaned: boundaryCleaned, cleanReasons, ts: this.now(),candidate,trace:outTrace });
           if (this.trackedOutbound.size > 300) {
             this.trackedOutbound.delete(this.trackedOutbound.keys().next().value);
           }
@@ -1459,10 +1754,21 @@ export class WhaleBridge {
         }
       }
 
-      if (cleaned) {
+      if (boundaryCleaned || introspectStripped || thinkFiltered || atAdjusted) {
         req.params = params;
         raw = JSON.stringify(req);
-        this.logger.warn(`stripped leaked <user_message> boundary on outbound ${chatId}`);
+      }
+      if (boundaryCleaned) {
+        this.logger.warn(`stripped leaked <user_message> boundary on outbound ${chatId || action}`);
+      }
+      if (introspectStripped) {
+        this.logger.info(`stripped outbound introspect block (${chatId || action})`);
+      }
+      if (thinkFiltered) {
+        this.logger.info(`filtered outbound thinking tags (${chatId || action})`);
+      }
+      if (atAdjusted && !atThrottled) {
+        this.logger.info(`adjusted outbound @ policy (${chatId || action})`);
       }
     }
 
@@ -1721,13 +2027,22 @@ export class WhaleBridge {
             });
           }
           // 依恋：仅主人或已有稳定陪伴对象在正向中等以上互动时慢涨，带 60 分钟冷却
-          if (dir > 0 && ['happy', 'calm'].includes(dim) && ['medium', 'strong'].includes(c.level) && this.mood.defs?.attachment) {
+          if (dir > 0 && ['happy', 'calm'].includes(dim) && this.mood.defs?.attachment) {
             const compVal = Number(this.mood.get(bondScope, 'companionship')?.value ?? 0);
             const cooled = typeof this.mood.recentSourceBoosts === 'function'
               ? this.mood.recentSourceBoosts(bondScope, 'attachment', 'bond', 3_600_000, now) === 0
               : true;
-            if ((isPeerOwner || compVal >= 20) && cooled) {
+            if (['medium', 'strong'].includes(c.level) && (isPeerOwner || compVal >= 20) && cooled) {
               this.mood.applyDelta(bondScope, 'attachment', 0.8, {
+                reason: `依恋:${eventDesc}`,
+                targetUid,
+                source: 'bond',
+                sourceChat: chatId,
+                ceiling: bondCeiling,
+                now,
+              });
+            } else if (c.level === 'light' && isPeerOwner && compVal >= 60 && cooled) {
+              this.mood.applyDelta(bondScope, 'attachment', 0.5, {
                 reason: `依恋:${eventDesc}`,
                 targetUid,
                 source: 'bond',
@@ -1747,6 +2062,14 @@ export class WhaleBridge {
           } else if ((dim === 'angry' || dim === 'wronged') && this.mood.defs?.knot) {
             this.mood.applyDelta(scope, 'knot', c.level === 'strong' ? 6 : 3, {
               reason: `心结:${eventDesc}`, targetUid, source: 'residual', sourceChat: chatId, now,
+            });
+          }
+        } else if (dir > 0 && c.level === 'light' && (dim === 'happy' || dim === 'excited') && this.mood.defs?.afterglow) {
+          const peerHappy = targetUid ? Number(this.mood.get(`peer:${targetUid}`, 'happy')?.value ?? 0) : 0;
+          const globalHappy = Number(this.mood.get(scope, 'happy')?.value ?? 0);
+          if (peerHappy >= 55 || globalHappy >= 55) {
+            this.mood.applyDelta(scope, 'afterglow', 2.5, {
+              reason: `余温:${eventDesc}`, targetUid, source: 'residual', sourceChat: chatId, now,
             });
           }
         }
@@ -1790,6 +2113,12 @@ export class WhaleBridge {
       });
 
       this.checkEmotionOverflow(scope, chatId);
+      for (const uid of touchedTargets) {
+        this.checkEmotionOverflow(`peer:${uid}`, chatId);
+        if (admins.includes(uid) || input.channel === 'bili-owner' || actorInfo.isOwner) {
+          this.checkBondOverflow?.(`bond:${uid}`, uid, chatId, now);
+        }
+      }
       if(turn){turn.judge={event:eventDesc,applied:[...applied]};this.control.saveTurn?.(turn);}
     } catch (e) {
       this.logger.warn(`mood judge failed: ${e.message}`);
@@ -1843,15 +2172,19 @@ export class WhaleBridge {
     }
   }
 
-  // 情绪满溢检测：90-100 持续 ≥2 轮 → 记录创伤（冷却 1h）
-  checkEmotionOverflow(scope, chatId) {
+  // 情绪满溢检测：连续 ≥2 轮达到阈值 → 记录满溢余波（冷却 1h）
+  checkEmotionOverflow(scope, chatId, now = this.now()) {
+    const cfgThr = Number(this.cfg?.behavior?.mood?.emotionOverflowThreshold);
     for (const dim of this.control.ids('A')) {
       const val = Number(this.mood.get(scope, dim).value);
+      const dimThr = Number(this.mood.defs[dim]?.threshold ?? 90);
+      const threshold = Number.isFinite(cfgThr) && cfgThr > 0 ? Math.min(dimThr, cfgThr) : dimThr;
       const key = `${scope}:${dim}`;
-      if (val >= (this.mood.defs[dim]?.threshold??90)) {
+      if (val >= threshold) {
         const count = (this.emotionOverflowCount.get(key) ?? 0) + 1;
         this.emotionOverflowCount.set(key, count);
         if (count >= 2) {
+          const aftermath = this.mood.defs[dim]?.description ?? AFTERMATH[dim] ?? '';
           const recorded = this.mood.recordOverflow({
             scope,
             dim,
@@ -1859,13 +2192,14 @@ export class WhaleBridge {
             peak: val,
             reason: `情绪 ${dim} 连续 ${count} 轮满溢`,
             scene: chatId,
-            aftermath: this.mood.defs[dim]?.description ?? AFTERMATH[dim] ?? '',
+            aftermath,
             cooldownMs: 3600_000,
+            now,
           });
           if (recorded) {
             this.emotionOverflowCount.set(key, 0);
-            this.logger.info(`emotion overflow recorded: ${dim} peak=${val} chat=${chatId}`);
-            this.writeOverflowToInbox({ dim, peak: val, reason: `情绪 ${dim} 连续 ${count} 轮满溢`, scene: chatId, aftermath: this.mood.defs[dim]?.description ?? AFTERMATH[dim] ?? '' });
+            this.logger.info(`emotion overflow recorded: ${dim} scope=${scope} peak=${val} chat=${chatId}`);
+            this.writeOverflowToInbox({ dim, peak: val, reason: `情绪 ${dim} 连续 ${count} 轮满溢`, scene: chatId, aftermath });
           }
         }
       } else {
@@ -1874,9 +2208,242 @@ export class WhaleBridge {
     }
   }
 
+  // 关系羁绊满溢循环：仅限主人私聊触发，记录满溢并回弹到 80（冷却 24h，不自动修改人格卡）
+  checkBondOverflow(bondScope, targetUid, chatId, now = this.now()) {
+    const uid = String(targetUid || '');
+    if (!uid || (chatId !== 'bili:owner' && chatId !== `private:${uid}`)) return;
+    const moodCfg = this.cfg?.behavior?.mood ?? {};
+    const threshold = Number(moodCfg.bondOverflowThreshold ?? 95);
+    const reboundTo = Number(moodCfg.bondReboundTo ?? 80);
+    const cooldownMs = Number(moodCfg.bondOverflowCooldownMs ?? 24 * 3600_000);
+    for (const dim of this.control.ids('C')) {
+      const val = Number(this.mood.get(bondScope, dim).value);
+      if (val < threshold) continue;
+      const aftermath = BOND_AFTERMATH[dim] ?? '';
+      const recorded = this.mood.recordOverflow({
+        scope: bondScope,
+        dim,
+        kind: 'bond',
+        peak: val,
+        reason: `羁绊 ${dim} 满溢回弹`,
+        targetUid: uid,
+        scene: chatId,
+        aftermath,
+        cooldownMs,
+        now,
+      });
+      if (!recorded) continue;
+      this.mood.reboundValue(bondScope, dim, reboundTo, {
+        reason: `羁绊满溢回弹:${DIM_CN[dim] ?? dim}`,
+        targetUid: uid,
+        source: 'bond_overflow_rebound',
+        sourceChat: chatId,
+        now,
+      });
+      this.logger.info(`bond overflow recorded: ${dim} scope=${bondScope} peak=${val} -> ${reboundTo} chat=${chatId}`);
+      this.writeBondOverflowToInbox({ dim, peak: val, reboundTo, scene: chatId, aftermath });
+    }
+  }
+
+  writeBondOverflowToInbox({ dim, peak, reboundTo, scene, aftermath }) {
+    try {
+      const inboxPath = this.runtimePaths.inboxPath;
+      const text = `[羁绊满溢] ${DIM_CN[dim] ?? dim} 达到 ${peak.toFixed(1)}（回弹至 ${reboundTo}），场合 ${scene}，后续倾向 ${aftermath}`;
+      const rec = JSON.stringify({ at: new Date().toISOString(), source: 'bond-overflow', text });
+      fs.appendFileSync(inboxPath, rec + '\n', 'utf8');
+    } catch (e) {
+      this.logger.warn(`write bond overflow to inbox failed: ${e.message}`);
+    }
+  }
+
+  ownerQQs() {
+    return [...new Set([...trustedQQs(), ...(this.cfg?.behavior?.adminUsers || [])].map(String).filter(Boolean))];
+  }
+
+  isValidChannelSid(chatId, sid) {
+    const cid = String(chatId || '');
+    const s = String(sid || '').trim();
+    if (!cid || !s) return false;
+    if (cid === 'bili:owner') {
+      const owners = this.ownerQQs();
+      return /^bili-whale-chat(?:-|$)/.test(s) && (!owners.length || !isForeignOrSubagentSid(s, owners[0], true));
+    }
+    if (cid.startsWith('bili:peer:')) {
+      const uid = cid.slice(10);
+      return new RegExp(`^bili-whale-peer-${uid}(?:-|$)`).test(s);
+    }
+    if (cid.startsWith('private:')) {
+      const qq = cid.slice(8);
+      if (!new RegExp(`^onebot-private-${qq}(?:-|$)`).test(s)) return false;
+      const owners = this.ownerQQs();
+      return !owners.includes(qq) || !isForeignOrSubagentSid(s, qq, false);
+    }
+    if (cid.startsWith('group:')) {
+      const gid = cid.slice(6);
+      return new RegExp(`^onebot-group-${gid}(?:-|$)`).test(s);
+    }
+    return false;
+  }
+
+  sendSyntheticPrivateNew(chatId, sid = '', reason = '') {
+    if (this.cfg?.behavior?.dryRun) return false;
+    if (!isOwnerPrivateChat(chatId, this.ownerQQs())) return false;
+    if (!this.primary || this.primary.readyState !== WebSocket.OPEN) return false;
+    const ownerQQ = String(chatId).slice(8);
+    const now = this.now();
+    this.clearSessionPermission(chatId);
+    const synthetic = {
+      post_type: 'message',
+      message_type: 'private',
+      sub_type: 'friend',
+      self_id: Number(this.botQQ) || this.botQQ || 0,
+      user_id: Number(ownerQQ) || ownerQQ,
+      message_id: `pw-new-${now}-${randomUUID().slice(0, 6)}`,
+      time: Math.floor(now / 1000),
+      sender: { user_id: Number(ownerQQ) || ownerQQ, nickname: 'system-rotate' },
+      message: [{ type: 'text', data: { text: '/new' } }],
+      raw_message: '/new',
+    };
+    this.relayTriggeredToPrimary(chatId, JSON.stringify(synthetic));
+    this.logger?.audit?.({ chatId, action: 'private_window_rotate', reason, sidLen: String(sid || '').length });
+    return true;
+  }
+
   inPilot(chatId) {
     const pilot=process.env.WHALE_PILOT_CHAT;
     return !pilot || pilot===chatId || (process.env.WHALE_ALL_QQ==='1' && (/^(group|private):[1-9][0-9]*$/.test(chatId) || /^bili:(?:owner|chat|public|comment|live|peer:[1-9]\d*)$/.test(chatId)));
+  }
+
+  getFullDayData(chatId) {
+    const db = this.storage.db;
+    const now = this.now();
+    const nowSec = Math.floor(now / 1000);
+    const dk = dayKeyOf(nowSec);
+    const dayStartSec = logicalDayStart(dk);
+    const hasTable = (name) => Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name)
+    );
+
+    const ownerQQs = [...new Set([...trustedQQs(), ...(this.cfg.behavior.adminUsers || [])])];
+    const primaryOwner = ownerQQs[0] || '';
+    const isOwnerPriv = chatId === 'bili:owner'
+      || (chatId.startsWith('private:') && ownerQQs.includes(chatId.slice(8)));
+    const includeBiliPair = isOwnerPriv && (chatId === 'bili:owner' || (primaryOwner && chatId === `private:${primaryOwner}`));
+    const scopeChats = includeBiliPair
+      ? [...new Set([chatId, ...(primaryOwner ? [`private:${primaryOwner}`] : []), 'bili:owner'])]
+      : [chatId];
+    const ph = scopeChats.map(() => '?').join(',');
+
+    let digests = [];
+    if (hasTable('day_digests')) {
+      if (isOwnerPriv) {
+        digests = db.prepare(`
+          SELECT day_key, chat_id, chat_type, label, summary, public_summary, msg_count, updated_at
+          FROM day_digests
+          WHERE (day_key = ?) OR (day_key = ? AND chat_id IN (${ph}))
+          ORDER BY day_key DESC, (chat_id = ?) DESC, updated_at DESC
+        `).all(dk, dk - 1, ...scopeChats, chatId);
+      } else {
+        digests = db.prepare(`
+          SELECT day_key, chat_id, chat_type, label, summary, public_summary, msg_count, updated_at
+          FROM day_digests
+          WHERE day_key BETWEEN ? AND ? AND chat_id IN (${ph})
+          ORDER BY day_key DESC, updated_at DESC
+        `).all(dk - 1, dk, ...scopeChats);
+      }
+      digests = digests.map((r) => ({
+        dayKey: Number(r.day_key),
+        isYesterday: Number(r.day_key) === dk - 1,
+        chatId: r.chat_id,
+        chatType: r.chat_type,
+        label: r.label || r.chat_id,
+        summary: r.summary || '',
+        publicSummary: r.public_summary || '',
+        msgCount: Number(r.msg_count) || 0,
+        updatedAt: Number(r.updated_at) || 0,
+      }));
+    }
+
+    let openLoops = [];
+    if (hasTable('open_loops')) {
+      openLoops = db.prepare(`
+        SELECT id, chat_id, topic, status, mentioned_count, created_at, expires_at, updated_at
+        FROM open_loops
+        WHERE chat_id IN (${ph}) AND status = 'open' AND expires_at > ?
+        ORDER BY updated_at DESC
+      `).all(...scopeChats, now).map((r) => ({
+        id: r.id,
+        chatId: r.chat_id,
+        topic: r.topic,
+        mentionedCount: Number(r.mentioned_count) || 0,
+        updatedAt: Number(r.updated_at) || 0,
+        expiresAt: Number(r.expires_at) || 0,
+      }));
+    }
+
+    let windowStates = [];
+    if (isOwnerPriv && hasTable('whale_window_state')) {
+      const ownerId = chatId === 'bili:owner' ? (primaryOwner ? `owner:${primaryOwner}` : '') : `owner:${chatId.slice(8)}`;
+      const seenCountStmt = hasTable('whale_window_seen')
+        ? db.prepare('SELECT COUNT(*) AS n FROM whale_window_seen WHERE bot = ? AND identity = ? AND sid = ? AND generation = ?')
+        : null;
+      if (ownerId) {
+        windowStates = db.prepare(`
+          SELECT bot, identity, sid, generation, created_seq, first_ack_at, last_ack_at, last_ack_seq, pending_compact
+          FROM whale_window_state
+          WHERE identity = ?
+          ORDER BY last_ack_at DESC LIMIT 20
+        `).all(ownerId).map((r) => ({
+          sid: r.sid,
+          generation: Number(r.generation) || 0,
+          createdSeq: Number(r.created_seq) || 0,
+          lastAckSeq: Number(r.last_ack_seq) || 0,
+          lastAckAt: Number(r.last_ack_at) || 0,
+          pendingCompact: Number(r.pending_compact) === 1,
+          seenCount: seenCountStmt ? Number(seenCountStmt.get(r.bot, r.identity, r.sid, r.generation)?.n || 0) : 0,
+        }));
+      }
+    }
+
+    const useRevoked = hasTable('whale_revoked');
+    const totalTodayMessages = Number(db.prepare(`
+      SELECT COUNT(*) AS n FROM messages m
+      ${useRevoked ? 'LEFT JOIN whale_revoked rv ON rv.scope = m.chat_id AND rv.mid = m.message_id' : ''}
+      WHERE m.chat_id IN (${ph}) AND m.ts >= ? ${useRevoked ? 'AND rv.mid IS NULL' : ''}
+    `).get(...scopeChats, dayStartSec)?.n || 0);
+
+    const msgRows = db.prepare(`
+      SELECT m.seq, m.chat_id, m.chat_type, m.user_id, m.nick, m.title, m.is_bot, m.ts, m.raw_text
+      FROM messages m
+      ${useRevoked ? 'LEFT JOIN whale_revoked rv ON rv.scope = m.chat_id AND rv.mid = m.message_id' : ''}
+      WHERE m.chat_id IN (${ph}) AND m.ts >= ? ${useRevoked ? 'AND rv.mid IS NULL' : ''}
+      ORDER BY m.seq ASC LIMIT 400
+    `).all(...scopeChats, dayStartSec);
+
+    const messages = msgRows.map((r) => ({
+      seq: Number(r.seq),
+      ts: Number(r.ts),
+      chatId: r.chat_id,
+      userId: r.user_id,
+      nick: r.nick,
+      title: r.title || '',
+      isBot: Boolean(r.is_bot),
+      speaker: formatSpeaker({ title: r.title, nick: r.nick, qq: r.chat_type === 'bili' ? '' : r.user_id, isBot: Boolean(r.is_bot) }),
+      text: r.raw_text || '',
+    }));
+
+    return {
+      chatId,
+      dayKey: dk,
+      dayStartSec,
+      now,
+      totalTodayMessages,
+      truncated: totalTodayMessages > messages.length,
+      digests,
+      openLoops,
+      windowStates,
+      messages,
+    };
   }
 
   resolveDigestLabel(chatId) {
@@ -1907,10 +2474,11 @@ export class WhaleBridge {
     });
     if (res.inserted && res.seq) {
       if(confirmed && this.conversationDay && this.inPilot(chatId)){
-        this.conversationDay.note(this.botQQ,this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(res.seq),{},true);
         const sid = trace ? this.control.recent.get(trace)?.sid : '';
+        const ownerQQs = [...new Set([...trustedQQs(), ...(this.cfg.behavior.adminUsers || [])])];
+        this.conversationDay.note(this.botQQ,this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(res.seq),{},true,{ownerQQs,sid,traceId:trace||''});
         if (sid && typeof this.conversationDay.markSeen === 'function') {
-          this.conversationDay.markSeen(this.botQQ, chatId, sid, res.seq, Math.floor(this.now() / 1000));
+          this.conversationDay.markSeen(this.botQQ, chatId, sid, res.seq, Math.floor(this.now() / 1000), { ownerQQs });
         }
       }
       if (confirmed) this.dayDigest?.schedule(chatId, { now: this.now() });
@@ -1975,8 +2543,14 @@ export class WhaleBridge {
     // 2. Non-message events (meta heartbeat, notices, requests) pass straight through,
     //    except poke notices targeting the bot, which merge into a single pseudo-message.
     if (msg.post_type !== 'message') {
-      if(msg.post_type==='notice' && msg.notice_type==='group_recall' && !this.cfg.behavior.dryRun)
+      if(msg.post_type==='notice' && msg.notice_type==='group_recall' && !this.cfg.behavior.dryRun){
         this.storage.revokeEvidence?.('group:'+msg.group_id,msg.message_id);
+        this.conversationDay?.revokeMessage?.('group:'+msg.group_id,msg.message_id);
+      }
+      if(msg.post_type==='notice' && msg.notice_type==='friend_recall' && !this.cfg.behavior.dryRun){
+        this.storage.revokeEvidence?.('private:'+msg.user_id,msg.message_id);
+        this.conversationDay?.revokeMessage?.('private:'+msg.user_id,msg.message_id);
+      }
       if (this.isPokeForBot(msg) && this.handlePokeNotice(msg)) {
         return;
       }
@@ -2092,7 +2666,8 @@ export class WhaleBridge {
     }
 
     if(this.conversationDay && messageId && this.inPilot(chatId)){
-      this.conversationDay.note(this.botQQ,this.storage.stmts.getMsgByMid.get(chatId,String(messageId)),relations(msg));
+      const ownerQQs = [...new Set([...trustedQQs(), ...(this.cfg.behavior.adminUsers || [])])];
+      this.conversationDay.note(this.botQQ,this.storage.stmts.getMsgByMid.get(chatId,String(messageId)),relations(msg),false,{ownerQQs});
     }
     const groupMode = chatType === 'group' ? this.storage.getGroupMode(chatId) : { at: true, keyword: true, random: true };
     const isDiving = chatType === 'group' && !groupMode.at && !groupMode.keyword && !groupMode.random;
@@ -2120,6 +2695,10 @@ export class WhaleBridge {
     const bypassMerge = isAdmin && cmd?.kind === 'slash' && this.cfg.behavior.commands.passthroughSlashCmds !== false;
     if (bypassMerge) {
       if (cmd.name === 'new') this.clearSessionPermission(chatId);
+      if (cmd.name === 'compact' && this.conversationDay && this.inPilot(chatId)) {
+        const ownerQQs = [...new Set([...trustedQQs(), ...(this.cfg.behavior.adminUsers || [])])];
+        this.conversationDay.markCompacted?.({ bot: this.botQQ, chatId, userId, ownerQQs, nowSec: Math.floor(t0 / 1000) });
+      }
       this.storage.markTriggered(chatId, messageId);
       const item = {
         event: msg,
@@ -2289,7 +2868,7 @@ export class WhaleBridge {
         traceId: meta.traceId,
         flags: meta.flags ?? [],
         triggerReason: meta.triggerReason ?? '',
-        meta: { mergedCount, queueWaitMs, sceneTag: meta.sceneTag ?? '',
+        meta: { mergedCount, mergedMessageIds: meta.mergedMessageIds ?? [], queueWaitMs, sceneTag: meta.sceneTag ?? '',
           turnTrace:meta.traceId,relation:relations(event),media:segmentCounts(event),attention:meta.attention },
       }, this.now());
     }
@@ -2311,6 +2890,12 @@ export class WhaleBridge {
       return;
     }
 
+    if (isOwnerPrivateChat(meta.chatId, this.ownerQQs()) && this.privateWindow) {
+      await this.privateWindow.maybeRotate(this, meta.chatId, {
+        trigger: 'pre_inbound',
+        ignoreInboundQueue: true,
+      });
+    }
     const sent = this.relayTriggeredToPrimary(meta.chatId, payload);
     this.logger.audit({
       traceId: meta.traceId,
@@ -2954,20 +3539,67 @@ export function cleanOutboundMessage(message) {
     return { message: cleaned, changed: cleaned !== message };
   }
   if (Array.isArray(message)) {
-    let changed = false;
-    const next = message.map((seg) => {
-      if (seg?.type === 'text' && typeof seg.data?.text === 'string') {
-        const cleaned = stripBoundaryLeakage(seg.data.text);
-        if (cleaned !== seg.data.text) {
-          changed = true;
-          return { ...seg, data: { ...seg.data, text: cleaned } };
-        }
-      }
-      return seg;
-    });
-    return { message: next, changed };
+    return stripTextSegmentsByRanges(
+      message,
+      stripBoundaryLeakage.findHiddenRanges,
+      stripBoundaryLeakage.hasResidual,
+    );
   }
   return { message, changed: false };
+}
+
+function stripTextSegmentsByRanges(segments, findRanges, hasResidual) {
+  let cur = segments;
+  let anyChanged = false;
+  for (let pass = 0; pass < 8; pass++) {
+    const spans = [];
+    let combined = '';
+    for (let i = 0; i < cur.length; i++) {
+      const seg = cur[i];
+      if (seg?.type === 'text' && typeof seg.data?.text === 'string') {
+        const start = combined.length;
+        combined += seg.data.text;
+        spans.push({ idx: i, start, end: combined.length });
+      }
+    }
+    const ranges = findRanges(combined);
+    if (!ranges.length) break;
+    anyChanged = true;
+    const next = cur.slice();
+    let rCursor = 0;
+    for (const sp of spans) {
+      while (rCursor < ranges.length && ranges[rCursor][1] <= sp.start) rCursor++;
+      let out = '';
+      let pos = sp.start;
+      let j = rCursor;
+      while (j < ranges.length && ranges[j][0] < sp.end) {
+        const [a, b] = ranges[j];
+        if (a > pos) out += combined.slice(pos, a);
+        pos = Math.max(pos, b);
+        if (b <= sp.end) j++;
+        else break;
+      }
+      if (pos < sp.end) out += combined.slice(pos, sp.end);
+      const origText = cur[sp.idx].data.text;
+      if (out !== origText) {
+        next[sp.idx] = { ...cur[sp.idx], data: { ...cur[sp.idx].data, text: out } };
+      }
+    }
+    cur = next;
+  }
+  const finalCombined = cur
+    .filter((seg) => seg?.type === 'text' && typeof seg.data?.text === 'string')
+    .map((seg) => seg.data.text)
+    .join('');
+  if (hasResidual(finalCombined)) {
+    anyChanged = true;
+    cur = cur.map((seg) => (
+      seg?.type === 'text' && typeof seg.data?.text === 'string' && seg.data.text !== ''
+        ? { ...seg, data: { ...seg.data, text: '' } }
+        : seg
+    ));
+  }
+  return { message: anyChanged ? cur : segments, changed: anyChanged };
 }
 
 function readJsonBody(req) {
@@ -3177,26 +3809,57 @@ function collectTargetUsage(dir, chatId, days) {
 }
 
 // 抽取鱼回复里的内省块 <内省>...</内省>，并从消息移除（不发给用户）。支持字符串与 segment 数组。
-function stripIntrospect(msg) {
-  const re = /<内省>([\s\S]*?)<\/内省>/;
-  const clean = (s) => s.replace(/<内省>[\s\S]*?<\/内省>/g, '').trim();
-  if (typeof msg === 'string') {
-    const m = msg.match(re);
-    return m ? { introspect: m[1].trim(), message: clean(msg) } : { introspect: '', message: msg };
+export function stripIntrospect(msg) {
+  const array = Array.isArray(msg);
+  const parts = array ? msg : [{type:'text', data:{text:msg}}];
+  const textOf = p => p?.type === 'text' && typeof p.data?.text === 'string' ? p.data.text : '';
+  const text = parts.map(textOf).join('');
+  // Parse the combined stream so even a tag split across OneBot segments is private.
+  const tag = /[<＜]\s*([/／]?)\s*内\s*省\s*[>＞]/gu;
+  const hidden = [];
+  let depth = 0, start = 0, body = 0;
+  const notes = [];
+  for (const m of text.matchAll(tag)) {
+    const end = m.index + m[0].length;
+    if (!m[1]) {
+      if (depth++ === 0) { start = m.index; body = end; }
+    } else if (!depth) {
+      hidden.push([0, end]); // closing tag alone: never expose the ambiguous prefix
+    } else if (--depth === 0) {
+      notes.push(text.slice(body, m.index).trim());
+      hidden.push([start, end]);
+    }
   }
-  if (Array.isArray(msg)) {
-    let introspect = '';
-    const message = msg.map((s) => {
-      if (s && s.type === 'text' && typeof s.data?.text === 'string') {
-        const m = s.data.text.match(re);
-        if (m && !introspect) introspect = m[1].trim();
-        return { ...s, data: { ...s.data, text: clean(s.data.text) } };
+  if (depth) {
+    notes.push(text.slice(body).trim());
+    hidden.push([start, Infinity]);
+  }
+  const broken = /[<＜]\s*[/／]?\s*内\s*省(?!\s*[>＞])/u.exec(text);
+  if (broken) hidden.push([broken.index, Infinity]);
+  if (!hidden.length) return {message:msg, introspect:'', changed:false};
+  hidden.sort((a,b)=>a[0]-b[0]);
+  let offset = 0, cursor = 0, until = 0;
+  const kept = [];
+  for (const p of parts) {
+    const s = textOf(p);
+    if (!s) {
+      if (p?.type !== 'text' && offset >= until) kept.push(p);
+      continue;
+    }
+    let value = '';
+    for (let i=0;i<s.length;i++,offset++) {
+      while (cursor < hidden.length && hidden[cursor][0] <= offset) {
+        until = Math.max(until, hidden[cursor++][1]);
       }
-      return s;
-    });
-    return { introspect, message };
+      if (offset >= until) value += s[i];
+    }
+    if (value.trim()) kept.push({...p,data:{...p.data,text:value}});
   }
-  return { introspect: '', message: msg };
+  // A second marker after concatenation is ambiguous. Suppress the whole payload.
+  const unsafe = /[<＜]\s*[/／]?\s*内\s*省/u.test(kept.map(textOf).join(''))
+    || (array && kept.every(p => ['at','reply'].includes(p?.type)));
+  const message = array ? (unsafe ? [] : kept) : (unsafe ? '' : kept.map(textOf).join('').trim());
+  return {message, introspect:notes.filter(Boolean).join('\n'), changed:true};
 }
 
 const MONOLOGUE_LEAK_RES = [
@@ -3204,11 +3867,145 @@ const MONOLOGUE_LEAK_RES = [
   /^需要先?(?:查一下|查一查|查询|确认一下|调一下|调用工具)\s*(?:\d{5,}|是谁|记忆|记录|历史)/,
 ];
 
+const THINK_RESIDUAL_RE = /<\/?think(?:ing)?(?=$|[\s/>])/i;
+
+function mergeThinkRanges(ranges, len) {
+  const clipped = [];
+  for (const [rawA, rawB] of ranges) {
+    const a = Math.max(0, Math.min(len, rawA));
+    const b = Math.max(0, Math.min(len, rawB));
+    if (b > a) clipped.push([a, b]);
+  }
+  if (clipped.length <= 1) return clipped;
+  clipped.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const merged = [clipped[0]];
+  for (let i = 1; i < clipped.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = clipped[i];
+    if (cur[0] <= prev[1]) {
+      prev[1] = Math.max(prev[1], cur[1]);
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+function expandThinkSpaces(text, merged) {
+  if (!merged.length) return merged;
+  const len = text.length;
+  const pass1 = merged.map(([origA, origB]) => {
+    let a = origA;
+    let b = origB;
+    const prevNl = text.lastIndexOf('\n', a - 1);
+    const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+    const beforeOnLine = text.slice(lineStart, a);
+    const afterRest = text.slice(b);
+    const trailingNl = /^[ \t]*\r?\n/.exec(afterRest);
+    if (/^[ \t]*$/.test(beforeOnLine) && trailingNl) {
+      a = lineStart;
+      b += trailingNl[0].length;
+    } else if (b === len) {
+      const trailWs = /(?:[ \t]*\r?\n[ \t]*)+$/.exec(text.slice(0, a));
+      if (trailWs) {
+        a -= trailWs[0].length;
+      } else {
+        const hWs = /[ \t]+$/.exec(text.slice(0, a));
+        if (hWs) a -= hWs[0].length;
+      }
+    } else if (trailingNl) {
+      const hWs = /[ \t]+$/.exec(text.slice(0, a));
+      if (hWs) a -= hWs[0].length;
+    } else if (a === 0) {
+      const leadWs = /^[ \t]+/.exec(afterRest);
+      if (leadWs) b += leadWs[0].length;
+    } else if (a > 0 && /[ \t]/.test(text[a - 1]) && b < len && /[ \t]/.test(text[b])) {
+      const hWs = /[ \t]+$/.exec(text.slice(0, a));
+      if (hWs) a -= hWs[0].length;
+    }
+    return [a, b];
+  });
+  const m1 = mergeThinkRanges(pass1, len);
+  if (!m1.length) return m1;
+  if (m1[0][0] === 0 && m1[0][1] < len) {
+    const leadWs = /^[ \t]+/.exec(text.slice(m1[0][1]));
+    if (leadWs) m1[0][1] += leadWs[0].length;
+  }
+  const last = m1[m1.length - 1];
+  if (last[1] === len && last[0] > 0) {
+    const beforeLast = text.slice(0, last[0]);
+    const trailWs = /(?:[ \t]*\r?\n[ \t]*)+$/.exec(beforeLast);
+    if (trailWs) {
+      last[0] -= trailWs[0].length;
+    } else {
+      const hWs = /[ \t]+$/.exec(beforeLast);
+      if (hWs) last[0] -= hWs[0].length;
+    }
+  }
+  return mergeThinkRanges(m1, len);
+}
+
+function findThinkHiddenRanges(text) {
+  if (typeof text !== 'string' || !text) return [];
+  const ranges = [];
+  const tagRe = /<think(?:ing)?(?:\s[^>]*?)?(\/?)>|<\/think(?:ing)?\s*>/gi;
+  let depth = 0;
+  let openStart = 0;
+  for (const m of text.matchAll(tagRe)) {
+    const end = m.index + m[0].length;
+    if (m[0].startsWith('</')) {
+      if (depth === 0) {
+        ranges.push([0, end]);
+      } else if (--depth === 0) {
+        ranges.push([openStart, end]);
+      }
+    } else if (m[1] === '/') {
+      if (depth === 0) ranges.push([m.index, end]);
+    } else {
+      if (depth++ === 0) openStart = m.index;
+    }
+  }
+  if (depth > 0) {
+    ranges.push([openStart, text.length]);
+  }
+  const brokenRe = /<\/?think(?:ing)?(?=$|[\s/])(?![^>]*>)/gi;
+  for (const m of text.matchAll(brokenRe)) {
+    const idx = m.index;
+    if (ranges.some(([a, e]) => a <= idx && idx < e)) continue;
+    if (m[0].startsWith('</')) {
+      ranges.push([0, text.length]);
+    } else {
+      ranges.push([idx, text.length]);
+    }
+    break;
+  }
+  return ranges.length ? expandThinkSpaces(text, mergeThinkRanges(ranges, text.length)) : [];
+}
+
 function stripThinkTags(s) {
-  return String(s ?? '')
-    .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
-    .replace(/^<think(?:ing)?>[\s\S]*$/gi, '')
-    .trim();
+  const raw = String(s ?? '');
+  if (!raw) return raw;
+  let cur = raw;
+  let changed = false;
+  for (let pass = 0; pass < 8; pass++) {
+    const ranges = findThinkHiddenRanges(cur);
+    if (!ranges.length) break;
+    let out = '';
+    let cursor = 0;
+    for (const [a, b] of ranges) {
+      if (a > cursor) out += cur.slice(cursor, a);
+      cursor = Math.max(cursor, b);
+    }
+    if (cursor < cur.length) out += cur.slice(cursor);
+    cur = out;
+    changed = true;
+  }
+  if (THINK_RESIDUAL_RE.test(cur)) {
+    cur = '';
+    changed = true;
+  }
+  if (!changed) return raw;
+  return cur.replace(/\n{3,}/g, '\n\n').trim();
 }
 
 export function sanitizeOutboundLeak(message, { chatType = 'group' } = {}) {
@@ -3219,23 +4016,20 @@ export function sanitizeOutboundLeak(message, { chatType = 'group' } = {}) {
     changed = cleaned !== message;
     next = cleaned;
   } else if (Array.isArray(message)) {
-    next = message.map((seg) => {
-      if (seg?.type === 'text' && typeof seg.data?.text === 'string') {
-        const cleaned = stripThinkTags(seg.data.text);
-        if (cleaned !== seg.data.text) {
-          changed = true;
-          return { ...seg, data: { ...seg.data, text: cleaned } };
-        }
-      }
-      return seg;
-    });
+    const res = stripTextSegmentsByRanges(
+      message,
+      findThinkHiddenRanges,
+      (s) => THINK_RESIDUAL_RE.test(String(s ?? '')),
+    );
+    next = res.message;
+    changed = res.changed;
   }
-  const hasNonText = Array.isArray(next) && next.some((seg) => seg && seg.type !== 'text');
+  const hasContentNonText = Array.isArray(next) && next.some((seg) => seg && !['text', 'reply'].includes(seg.type));
   const plain = outboundText(next).trim();
-  if (changed && !plain && !hasNonText) {
+  if (changed && !plain && !hasContentNonText) {
     return { message: next, changed: true, drop: true, reason: 'empty_after_think_strip' };
   }
-  if (chatType === 'group' && !hasNonText && plain && MONOLOGUE_LEAK_RES.some((re) => re.test(plain))) {
+  if (chatType === 'group' && !hasContentNonText && plain && MONOLOGUE_LEAK_RES.some((re) => re.test(plain))) {
     return { message: next, changed, drop: true, reason: 'monologue_leak' };
   }
   return { message: next, changed, drop: false, reason: '' };

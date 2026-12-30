@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {DEFAULT_VERBS} from './filters.mjs'
 import {createHash,randomUUID,timingSafeEqual} from 'node:crypto'
-import {EMOTIONS,DRIVES,BONDS,RESIDUALS,DIM_CN,BASELINES,AFTERMATH,circadianFatigueBaseline} from './mood.mjs'
+import {EMOTIONS,DRIVES,BONDS,RESIDUALS,DIM_CN,BASELINES,AFTERMATH,circadianFatigueBaseline,fatigueTickNext} from './mood.mjs'
 
 const groups={A:EMOTIONS,B:DRIVES,C:BONDS,D:RESIDUALS}
 const templates={A1:'即时 · 随回合回落',A2:'即时 · 阈值放大',B1:'驱力 · 随时间积累',B2:'驱力 · 活动与恢复',C1:'关系 · 按人维持',C2:'关系 · 缓慢回落',D1:'残余 · 长效衰减',D2:'残余 · 保持至解除'}
@@ -54,7 +54,7 @@ export class Control {
     this.file=bridge.runtimePaths.personaPath
     this.keyFile=bridge.cfg.storage.dbPath+'.operator.sha256'
     if(!this.db?.exec){this.version=0;this.config={dims:defaults,rules:{global:{}}};this.dims=defaults;return}
-    this.db.exec('CREATE TABLE IF NOT EXISTS console_versions(id INTEGER PRIMARY KEY,at INTEGER,body TEXT);CREATE TABLE IF NOT EXISTS console_drafts(id TEXT PRIMARY KEY,base INTEGER,at INTEGER,body TEXT);CREATE TABLE IF NOT EXISTS console_balance(id INTEGER PRIMARY KEY,provider TEXT,currency TEXT,amount REAL,at INTEGER,source TEXT);CREATE TABLE IF NOT EXISTS console_turns(trace TEXT PRIMARY KEY,chat TEXT,at INTEGER,body TEXT)')
+    this.db.exec('CREATE TABLE IF NOT EXISTS console_versions(id INTEGER PRIMARY KEY,at INTEGER,body TEXT);CREATE TABLE IF NOT EXISTS console_drafts(id TEXT PRIMARY KEY,base INTEGER,at INTEGER,body TEXT);CREATE TABLE IF NOT EXISTS console_balance(id INTEGER PRIMARY KEY,provider TEXT,currency TEXT,amount REAL,at INTEGER,source TEXT);CREATE TABLE IF NOT EXISTS console_turns(trace TEXT PRIMARY KEY,chat TEXT,at INTEGER,body TEXT);CREATE TABLE IF NOT EXISTS whale_active_turns(chat_id TEXT PRIMARY KEY,sid TEXT NOT NULL DEFAULT \'\',trace_id TEXT NOT NULL DEFAULT \'\',mid TEXT NOT NULL DEFAULT \'\',started_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0,ended_at INTEGER NOT NULL DEFAULT 0)')
     this.loadTurns()
     const current=this.db.prepare('SELECT * FROM console_versions ORDER BY id DESC LIMIT 1').get()
     const {behavior:b}=bridge.cfg,t=b.trigger??{},p=t.randomPoke??{},cmd=b.commands??{}
@@ -63,6 +63,7 @@ export class Control {
       rules:{global:{enabled:p.enabled!==false,at:t.at!==false,reply:t.reply!==false,keyword:true,rate:p.rate??0.03,cooldownMs:p.cooldownMs??300000,hourly:0,consecutive:0,pauseMs:0}}}
     this.sync()
   }
+  now(){return typeof this.b?.now==='function'?this.b.now():Date.now()}
   sync(){
     const c=this.config
     this.dims=c.dims.filter(d=>d.enabled)
@@ -90,8 +91,8 @@ export class Control {
       check(data.base===this.version && data.original===sha(JSON.stringify(live)))
       validate(data.config,this.config)
       const id=randomUUID()
-      this.db.prepare('DELETE FROM console_drafts WHERE at<?').run(Date.now()-day*7)
-      this.db.prepare('INSERT INTO console_drafts VALUES(?,?,?,?)').run(id,this.version,Date.now(),JSON.stringify({config:data.config,original:data.original}))
+      this.db.prepare('DELETE FROM console_drafts WHERE at<?').run(this.now()-day*7)
+      this.db.prepare('INSERT INTO console_drafts VALUES(?,?,?,?)').run(id,this.version,this.now(),JSON.stringify({config:data.config,original:data.original}))
       return {id}
     }
     const row=this.db.prepare('SELECT * FROM console_drafts WHERE id=?').get(data.id)
@@ -117,8 +118,8 @@ export class Control {
     let saved=false
     try{
       const add=this.db.prepare('INSERT INTO console_versions(at,body) VALUES(?,?)')
-      if(!this.version)add.run(Date.now(),JSON.stringify(live))
-      const result=add.run(Date.now(),JSON.stringify(config))
+      if(!this.version)add.run(this.now(),JSON.stringify(live))
+      const result=add.run(this.now(),JSON.stringify(config))
       if(changed){saveCard(config.persona);saved=true}
       this.db.prepare('DELETE FROM console_drafts WHERE id=?').run(row.id)
       this.db.exec('COMMIT')
@@ -162,7 +163,7 @@ export class Control {
     const key=JSON.stringify([chat,sid,String(mid)])
     const t=[...this.recent.values()].reverse().find(r=>r.chat===chat&&r.sid===sid&&r.mid===String(mid))
     if(t){t.sections.recall=text.slice(0,6000);t.recallSkip='';this.saveTurn(t)}
-    else this.recalls.set(key,{text:text.slice(0,6000),at:Date.now()})
+    else this.recalls.set(key,{text:text.slice(0,6000),at:this.now()})
     if(this.recalls.size>64)this.recalls.delete(this.recalls.keys().next().value)
   }
   recallSkip(chat,sid,mid,reason){
@@ -172,7 +173,7 @@ export class Control {
     if(t){t.recallSkip=skip;this.saveTurn(t)}
     else if(sid&&mid){
       const key=JSON.stringify([chat,sid,String(mid)])
-      this.recalls.set(key,{skip,at:Date.now()})
+      this.recalls.set(key,{skip,at:this.now()})
       if(this.recalls.size>64)this.recalls.delete(this.recalls.keys().next().value)
     }
   }
@@ -189,7 +190,7 @@ export class Control {
   loadTurns(){
     if(!this.db?.prepare)return
     try{
-      const cutoff=Date.now()-day
+      const cutoff=this.now()-day
       this.db.prepare('DELETE FROM console_turns WHERE at<?').run(cutoff)
       const rows=this.db.prepare('SELECT body FROM console_turns WHERE at>=? ORDER BY at ASC LIMIT 256').all(cutoff)
       for(const r of rows){
@@ -203,22 +204,46 @@ export class Control {
     this.b.healthHistory?.record(t)
     try{
       this.db.prepare('INSERT INTO console_turns(trace,chat,at,body) VALUES(?,?,?,?) ON CONFLICT(trace) DO UPDATE SET chat=excluded.chat,at=excluded.at,body=excluded.body')
-        .run(t.trace,String(t.chat||''),Number(t.at)||Date.now(),JSON.stringify(t))
-      this.db.prepare('DELETE FROM console_turns WHERE at<? OR trace NOT IN (SELECT trace FROM console_turns ORDER BY at DESC LIMIT 256)').run(Date.now()-day)
+        .run(t.trace,String(t.chat||''),Number(t.at)||this.now(),JSON.stringify(t))
+      this.db.prepare('DELETE FROM console_turns WHERE at<? OR trace NOT IN (SELECT trace FROM console_turns ORDER BY at DESC LIMIT 256)').run(this.now()-day)
     }catch{}
   }
+  saveActiveTurn({ chatId, sid = '', traceId = '', mid = '', startedAt = 0, endedAt = 0 } = {}) {
+    if (!chatId || !this.db?.prepare) return
+    try {
+      const now = this.now()
+      this.db.prepare(`
+        INSERT INTO whale_active_turns (chat_id, sid, trace_id, mid, started_at, updated_at, ended_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+          sid = CASE WHEN excluded.sid != '' THEN excluded.sid ELSE whale_active_turns.sid END,
+          trace_id = CASE WHEN excluded.trace_id != '' THEN excluded.trace_id ELSE whale_active_turns.trace_id END,
+          mid = CASE WHEN excluded.mid != '' THEN excluded.mid ELSE whale_active_turns.mid END,
+          started_at = CASE WHEN excluded.started_at > 0 THEN excluded.started_at ELSE whale_active_turns.started_at END,
+          updated_at = excluded.updated_at,
+          ended_at = excluded.ended_at
+      `).run(String(chatId), String(sid || ''), String(traceId || ''), String(mid || ''), Number(startedAt) || now, now, Number(endedAt) || 0)
+    } catch {}
+  }
+  getActiveTurn(chatId) {
+    if (!chatId || !this.db?.prepare) return null
+    try {
+      return this.db.prepare('SELECT * FROM whale_active_turns WHERE chat_id=?').get(String(chatId)) || null
+    } catch { return null }
+  }
   start(chat,mid,trace,sections,sid,reason,actor){
-    for(const [id,t] of this.recent)if(Date.now()-t.at>=day)this.recent.delete(id)
+    for(const [id,t] of this.recent)if(this.now()-t.at>=day)this.recent.delete(id)
     if(!trace||this.recent.has(trace))return
     const d=this.decisions.get(chat+'/'+mid)
-    const t={trace,chat,mid:String(mid),sid,at:Date.now(),version:this.version,reason:reason||d?.reason,actor,
+    const now=this.now()
+    const t={trace,chat,mid:String(mid),sid,at:now,version:this.version,reason:reason||d?.reason,actor,
       auto:d?.auto||['random_poke','attention','wake_gate'].includes(reason),status:'已准备',replies:[],changes:{},
       introspect:'',
       values:this.values(actor),peerValues:this.peerValues(actor),labels:Object.fromEntries(this.dims.map(d=>[d.id,d.name])),
       sections:Object.fromEntries(['sceneProfile','annotationText','direct','background','dayText'].map(k=>[k,sections[k]]))}
     const key=JSON.stringify([chat,sid,String(mid)])
     const pending=this.recalls.get(key)
-    if(pending&&Date.now()-pending.at<30000){
+    if(pending&&now-pending.at<30000){
       if(pending.text)t.sections.recall=pending.text
       if(pending.skip)t.recallSkip=pending.skip
     }
@@ -226,13 +251,17 @@ export class Control {
     this.recent.set(trace,t)
     if(this.recent.size>256)this.recent.delete(this.recent.keys().next().value)
     this.saveTurn(t)
+    if(sid)this.saveActiveTurn({chatId:chat,sid,traceId:trace,mid:String(mid),startedAt:now,endedAt:0})
   }
   adopt(body){
     const t=this.recent.get(body.traceId)
     if(!t||t.chat!==body.chatId||t.mid!==String(body.mid)||t.adopted)return
-    t.adopted=true;t.adoptedAt=Date.now();if(!t.ended&&!t.replies.length)t.status='已采用'
+    t.adopted=true;t.adoptedAt=this.now();if(!t.ended&&!t.replies.length)t.status='已采用'
     t.mood=string(body.moodText,3000)?body.moodText:''
-    if(!t.ended)this.running.set(t.chat,t.trace)
+    if(!t.ended){
+      this.running.set(t.chat,t.trace)
+      this.saveActiveTurn({chatId:t.chat,sid:t.sid||body.sessionId||'',traceId:t.trace,mid:t.mid,startedAt:t.at,endedAt:0})
+    }
     this.saveTurn(t)
   }
   turnNotice(body,kind){
@@ -241,7 +270,7 @@ export class Control {
        !/^private:[1-9]\d*$/.test(t.chat) || !t.adopted || t.ended ||
        this.running.get(t.chat)!==t.trace || t.replies.length || t.noticeEnd)return
     const waiting=kind==='waiting'
-    if(waiting && (t.noticeWait || Date.now()-t.at<30000))return
+    if(waiting && (t.noticeWait || this.now()-t.at<30000))return
     const cancelled=kind==='cancelled' && t.noticeWait
     if(!waiting && !cancelled && kind!=='failed')return
     if(waiting)t.noticeWait=true
@@ -263,14 +292,15 @@ export class Control {
     if(!t||t.chat!==body.chatId||t.mid!==String(body.mid)||t.ended)return
     this.turnNotice(body,body.outcome)
     if(this.running.get(t.chat)===t.trace)this.running.delete(t.chat)
-    t.ended=true;t.endedAt=Date.now()
+    t.ended=true;t.endedAt=this.now()
     const outcome={failed:'请求失败',timeout:'等待超时',cancelled:'已取消',blocked:'已拦截',superseded:'已被后续消息接替'}
     if(Object.hasOwn(outcome,body.outcome))t.status=outcome[body.outcome]
     else if(!t.replies.length&&!t.confirmedAt&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
     this.saveTurn(t)
+    this.saveActiveTurn({chatId:t.chat,sid:t.sid||'',traceId:t.trace,mid:t.mid,startedAt:t.at,endedAt:t.endedAt})
     this.b?.wakePipeline?.recordCoreOutcome(t.chat,t.mid,t.replies.length>0||Boolean(t.confirmedAt))
   }
-  hasActiveTurn(chat, now = Date.now()) {
+  hasActiveTurn(chat, now = this.now?.() ?? this.b?.now?.() ?? Date.now()) {
     const run = this.recent.get(this.running.get(chat));
     if (run && !run.ended && now - run.at < 180_000) return true;
     for (const t of this.recent.values()) {
@@ -278,25 +308,106 @@ export class Control {
     }
     return false;
   }
-  outgoing(chat,reply){
-    const t=this.recent.get(this.running.get(chat))
-    if(t&&!t.ended&&Date.now()-t.at<300000)return t.trace
+  findKnownTrace(traceId){
+    const tid=String(traceId||'').trim()
+    if(!tid)return null
+    const mem=this.recent.get(tid)
+    if(mem)return {trace:String(mem.trace||tid),chat:String(mem.chat||''),sid:String(mem.sid||'')}
+    if(!this.db?.prepare)return null
+    try{
+      const active=this.db.prepare('SELECT chat_id,sid,trace_id FROM whale_active_turns WHERE trace_id=? LIMIT 1').get(tid)
+      if(active)return {trace:String(active.trace_id||tid),chat:String(active.chat_id||''),sid:String(active.sid||'')}
+    }catch{}
+    try{
+      const hist=this.db.prepare('SELECT chat,body FROM console_turns WHERE trace=? LIMIT 1').get(tid)
+      if(hist){
+        let sid=''
+        try{sid=String(JSON.parse(hist.body||'{}')?.sid||'')}catch{}
+        return {trace:tid,chat:String(hist.chat||''),sid}
+      }
+    }catch{}
+    return null
+  }
+  resolveOutboundAttribution(chat,{reply='',sid='',traceId='',now=this.now?.()??this.b?.now?.()??Date.now()}={}){
+    const chatId=String(chat||'')
+    const reqSid=String(sid||'').trim()
+    const reqTrace=String(traceId||'').trim()
+    const isBili=chatId.startsWith('bili:')
+    // 1. Explicit traceId: reject ANY conflict with known trace metadata or chat prefix
+    if(reqTrace){
+      const known=this.findKnownTrace(reqTrace)
+      if(known){
+        if(known.chat && known.chat!==chatId){
+          return {trace:null,sid:'',conflict:true,reason:'trace_chat_mismatch'}
+        }
+        if(reqSid && known.sid && known.sid!==reqSid){
+          return {trace:null,sid:'',conflict:true,reason:'trace_sid_mismatch'}
+        }
+        return {trace:known.trace,sid:known.sid||reqSid,conflict:false,reason:''}
+      }
+      // Unknown trace: still reject mismatched channel/chat prefix
+      if(/^(?:group|private|bili):/.test(reqTrace) && !reqTrace.startsWith(`${chatId}/`)){
+        return {trace:null,sid:'',conflict:true,reason:'trace_prefix_mismatch'}
+      }
+      // Allow genuinely unknown external/proactive B站 turn with matching valid sid
+      if(isBili && reqSid){
+        return {trace:reqTrace,sid:reqSid,conflict:false,reason:''}
+      }
+      // Never guess onto another running/recent turn when caller named an unknown trace
+      return {trace:null,sid:'',conflict:false,reason:'unknown_trace'}
+    }
+    // 2. Currently running turn (supports unlimited segmented replies; keep 300s TTL for non-bili)
+    const activeTtl=isBili?600000:300000
+    const run=this.recent.get(this.running.get(chatId))
+    if(run&&!run.ended){
+      const runAge=now-run.at
+      if(runAge>=-5000&&(isBili?runAge<=activeTtl:runAge<activeTtl)&&(!reqSid||!run.sid||run.sid===reqSid)){
+        return {trace:run.trace,sid:run.sid||reqSid,conflict:false,reason:''}
+      }
+    }
+    // 3. Exact reply mid match
     if(reply){
-      const exact=this.b.turnTrace.find(chat,String(reply))
-      if(exact&&this.recent.has(exact.traceId))return exact.traceId
+      const exact=this.b?.turnTrace?.find?.(chatId,String(reply))
+      const matched=exact&&this.recent.get(exact.traceId)
+      if(matched&&matched.chat===chatId&&(!reqSid||!matched.sid||matched.sid===reqSid)){
+        return {trace:matched.trace,sid:matched.sid||reqSid,conflict:false,reason:''}
+      }
+    }
+    // 4. Recent turn fallback (for bili:, allow segmented replies & short post-end window)
+    if(isBili){
+      const candidate=[...this.recent.values()].reverse().find(r=>
+        r.chat===chatId&&(!reqSid||!r.sid||r.sid===reqSid)&&(
+          (!r.ended&&now-r.at>=-5000&&now-r.at<=600000)||
+          (r.endedAt&&now-r.endedAt>=-5000&&now-r.endedAt<=60000)
+        )
+      )
+      if(candidate){
+        return {trace:candidate.trace,sid:candidate.sid||reqSid,conflict:false,reason:''}
+      }
+      // 5. Restart recovery via persisted whale_active_turns (strictly bounded, no guessing)
+      const persisted=this.getActiveTurn(chatId)
+      if(persisted&&persisted.chat_id===chatId&&persisted.sid&&persisted.trace_id&&(!reqSid||persisted.sid===reqSid)){
+        const startAge=now-Number(persisted.started_at)
+        const endAge=now-Number(persisted.ended_at)
+        const activeOk=Number(persisted.ended_at)===0&&startAge>=-5000&&startAge<=600000
+        const endedOk=Number(persisted.ended_at)>0&&endAge>=-5000&&endAge<=60000
+        if(activeOk||endedOk){
+          return {trace:String(persisted.trace_id),sid:String(persisted.sid),conflict:false,reason:''}
+        }
+      }
+      return {trace:null,sid:'',conflict:false,reason:''}
     }
     if(!reply){
-      const now=Date.now()
       const recentEnded=[...this.recent.values()].reverse().find(
-        (r)=>r.chat===chat&&r.ended&&r.endedAt&&now-r.endedAt<=3000&&
+        (r)=>r.chat===chatId&&r.ended&&r.endedAt&&now-r.endedAt>=-5000&&now-r.endedAt<=3000&&
           (r.status==='已回复'||r.status==='结束 · 未关联出站')
       )
-      if(recentEnded)return recentEnded.trace
+      if(recentEnded)return {trace:recentEnded.trace,sid:recentEnded.sid||reqSid,conflict:false,reason:''}
     }
-    if(!reply&&String(chat).startsWith('bili:')){
-      return [...this.recent.values()].reverse().find(r=>r.chat===chat&&Date.now()-r.at<300000&&!r.replies.length)?.trace||null
-    }
-    return null
+    return {trace:null,sid:'',conflict:false,reason:''}
+  }
+  outgoing(chat,reply,opts={}){
+    return this.resolveOutboundAttribution(chat,{...opts,reply}).trace
   }
   result(info,mid,success){
     const t=this.recent.get(info.trace)
@@ -310,10 +421,10 @@ export class Control {
       return
     }
     if(t.auto&&!t.replies.length){
-      const now=Date.now()
+      const now=this.now()
       this.limits.set(t.chat,[...(this.limits.get(t.chat)||[]).filter(x=>now-x<3600000),now].slice(-500))
     }
-    t.sentAt??=info.ts;t.confirmedAt=Date.now()
+    t.sentAt??=info.ts;t.confirmedAt=this.now()
     t.status='已回复'
     if(mid&&!t.replies.includes(String(mid)))t.replies.push(String(mid))
     this.saveTurn(t)
@@ -335,8 +446,17 @@ export class Control {
     t.changes[key]={before:from,after,delta:after-from,reason,scope:scope||'global'}
     this.saveTurn(t)
   }
-  tick(now = Date.now()){
+  tick(now = this.now?.() ?? this.b?.now?.() ?? Date.now()){
     const peerScopesByDim=new Map()
+    let lastActiveAt=0
+    if(this.b.lastBotReplyAt?.values){
+      for(const ts of this.b.lastBotReplyAt.values())if(Number(ts)>lastActiveAt)lastActiveAt=Number(ts)
+    }
+    try{
+      const row=this.db?.prepare?.('SELECT MAX(ts) AS t FROM messages').get()
+      const dbMs=Number(row?.t||0)*1000
+      if(dbMs>lastActiveAt)lastActiveAt=dbMs
+    }catch{}
     for(const d of this.dims){
       if(d.template==='C1'||d.template==='D2')continue
       let scopes=['global']
@@ -352,7 +472,13 @@ export class Control {
         const m=this.b.mood,v=Number(m.get(scope,d.id).value)
         const effBase=d.id==='fatigue'&&scope==='global'?circadianFatigueBaseline(now,d.baseline):d.baseline
         let next=v
+        let reason='定时变化'
         if(d.template==='B1')next=Math.min(100,v+d.speed)
+        else if(d.id==='fatigue'&&scope==='global'){
+          const f=fatigueTickNext({value:v,baseline:d.baseline,speed:d.speed,now,lastActiveAt})
+          next=f.next
+          reason=f.reason
+        }
         else if(d.speed&&v>effBase){
           const scale=d.template==='D1'||d.template==='C2'?0.01:0.05
           next=Math.max(effBase,v-Math.ceil(v*scale*d.speed))
@@ -361,7 +487,7 @@ export class Control {
         }
         if(Math.abs(next-v)>=0.01){
           m.setValue(scope,d.id,next,{now})
-          m.stmts.insertEvent.run(now,scope,d.id,v,next,next-v,'定时变化',null,null,'decay')
+          m.stmts.insertEvent.run(now,scope,d.id,v,next,next-v,reason,null,null,'decay')
         }
       }
     }
@@ -405,7 +531,7 @@ export class Control {
     const scope=bond?'bond:'+data.actor:'global'
     const old=this.b.mood.get(scope,d.id).value
     this.b.mood.setValue(scope,d.id,data.value)
-    this.b.mood.stmts.insertEvent.run(Date.now(),scope,d.id,old,data.value,data.value-old,'面板手动调整',null,null,'manual')
+    this.b.mood.stmts.insertEvent.run(this.now(),scope,d.id,old,data.value,data.value-old,'面板手动调整',null,null,'manual')
     return {ok:true}
   }
   async balance(data){
@@ -426,11 +552,11 @@ export class Control {
       source='provider'
     }
     check(Number.isFinite(amount)&&amount>=0&&amount<1e10)
-    this.db.prepare('INSERT INTO console_balance(provider,currency,amount,at,source) VALUES(?,?,?,?,?)').run(provider,currency,amount,Date.now(),source)
+    this.db.prepare('INSERT INTO console_balance(provider,currency,amount,at,source) VALUES(?,?,?,?,?)').run(provider,currency,amount,this.now(),source)
     return {ok:true}
   }
   snapshot(chat,windowId){
-    const turns=[...this.recent.values()].filter(t=>t.chat===chat&&Date.now()-t.at<day)
+    const turns=[...this.recent.values()].filter(t=>t.chat===chat&&this.now()-t.at<day)
     const windows=this.db.prepare("SELECT session_id AS sid,MAX(ts) AS stamp FROM turn_injections WHERE chat_id=? AND session_id<>'' GROUP BY session_id ORDER BY stamp DESC LIMIT 30").all(chat)
     const window=windows.find(w=>w.sid===windowId)
     const rows=this.db.prepare('SELECT seq,message_id AS mid,ts,user_id AS uid,nick,is_bot AS bot,triggered,text_summary AS text FROM messages WHERE chat_id=? AND ts<=? ORDER BY seq DESC LIMIT 180').all(chat,window?Math.floor(window.stamp/1000)+300:2147483647).reverse()
@@ -458,7 +584,7 @@ export class Control {
     return {series,windows,items,messages,version:this.version,dims:this.dims,values:this.values(actor),peerValues:this.peerValues(actor),actor,
       rules:this.rules(chat),inherit:!this.config.rules[chat],prefix:this.config.prefix,aliases:this.config.aliases,
       mode:validGroup(chat)?this.b.storage.getGroupMode(chat):null,
-      cooldown:Math.max(0,(this.b.lastRandomPokeAt.get(chat)||0)+this.rules(chat).cooldownMs-Date.now()),
+      cooldown:Math.max(0,(this.b.lastRandomPokeAt.get(chat)||0)+this.rules(chat).cooldownMs-this.now()),
       balance:this.db.prepare('SELECT * FROM console_balance ORDER BY id DESC LIMIT 64').all(),
       canFetch:!!(process.env.DEEPSEEK_API_KEY||process.env.WHALE_BALANCE_ENV)}
   }
