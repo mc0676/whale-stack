@@ -1725,15 +1725,15 @@ export function mount(container, snapshot, options = {}) {
     if (activePointers.size === 0) canvas.classList.remove('is-dragging');
 
     if (wasSingle && !dragMoved && ev.type === 'pointerup') {
-      const idx = pickNodeAtScreen(pt.x, pt.y, ev.pointerType);
-      if (idx >= 0) {
-        selectNode(graph.nodes[idx].id, false, true);
-        return;
-      }
-      // 聚簇模式下点击聚合气泡直接放大下钻
+      // 聚簇模式下优先响应聚合气泡放大下钻，避免被气泡内隐藏底层节点拦截
       const cluster = renderer.pickClusterAtScreen(pt.x, pt.y);
       if (cluster && cluster.count > 1) {
         renderer.zoomAt(2.1, pt.x, pt.y);
+        return;
+      }
+      const idx = pickNodeAtScreen(pt.x, pt.y, ev.pointerType);
+      if (idx >= 0) {
+        selectNode(graph.nodes[idx].id, false, true);
         return;
       }
       selectionHistory = [];

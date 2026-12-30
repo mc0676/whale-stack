@@ -71,7 +71,29 @@ function syncHash(){
       scope.value=selected;
       show();
     }
+    return;
   }
+  window.whalePanels?.clear();
+  if(!selected){
+    if(scope.options.length&&validGroup(scope.options[0].value)){
+      scope.value=scope.options[0].value;
+      history.replaceState(null,'','#'+scope.value);
+      show();
+    }else{
+      setMessage('还没有可选的已授权 QQ 群会话。',init);
+    }
+    return;
+  }
+  scope.selectedIndex=-1;
+  setMessage('当前链接指向未授权或无效的群会话，请从上方重新选择。',()=>{
+    if(scope.options.length&&validGroup(scope.options[0].value)){
+      scope.value=scope.options[0].value;
+      history.replaceState(null,'','#'+scope.value);
+      show();
+    }else{
+      init();
+    }
+  });
 }
 async function init(){
   scope.disabled=true;reload.disabled=true;

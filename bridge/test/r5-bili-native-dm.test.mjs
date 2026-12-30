@@ -729,3 +729,116 @@ test('R5 E2E 6: stop-send kill switch blocks delivery with 0 sends and scheduler
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('R5 E2E 7: plugin dmAutoSend=false and gateway autoSend=false both fail-closed across combination matrix', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wg-r5-e2e7-'));
+  const nowRef = { ms: Date.parse('2026-12-30T16:00:00+08:00') };
+  const sent = [];
+  const transport = createMockDmTransport({
+    sendText: async (req) => {
+      sent.push(req);
+      return { status: 'confirmed', msgKey: 'mk-should-not-send', transportKind: 'mock' };
+    },
+  });
+  const h = await startHarness(path.join(tmpDir, 'gw.db'), nowRef, { transport });
+  try {
+    const sid = 'bili-whale-chat-w-matrix-a';
+    const ts = Math.floor(nowRef.ms / 1000);
+    // Gateway enabled, plugin explicitly sends dmAutoSend=false -> fail-closed
+    const inRes = await h.post('/channel/inbound', {
+      chatId: 'bili:owner', userId: OWNER_MID, text: 'IN_PLUGIN_STOP', messageId: 'm-pstop', sessionId: sid,
+      isOwner: true, isAdmin: true, source: 'bili_dm_plugin', accountMid: ACCOUNT_MID, targetMid: OWNER_MID,
+      dmAutoSend: false, ts,
+    });
+    assert.equal(inRes.status, 200);
+    const tc = await h.get(`/turn-context?chatId=bili:owner&mid=m-pstop&format=2&sessionId=${sid}`);
+    assert.equal(tc.json.delivery.enabled, false);
+    assert.equal(tc.json.delivery.mode, 'stopped');
+    assert.equal(tc.json.delivery.reason, BILI_DELIVERY_CODES.AUTO_SEND_DISABLED);
+
+    // Defense in depth: even if a turn binding is forced into DB, deliverTurnReply still blocks on inbound auto_send_allowed=0
+    const forcedTrace = 'bili:owner/m-pstop';
+    h.bridge.storage.db.prepare(`
+      INSERT INTO bili_turn_bindings (trace_id, chat_id, session_id, inbound_message_id, source, account_mid, target_mid, is_owner, mode, created_at, expires_at, status)
+      VALUES (?, 'bili:owner', ?, 'm-pstop', 'bili_dm_plugin', ?, ?, 1, 'auto', ?, ?, 'bound')
+    `).run(forcedTrace, sid, ACCOUNT_MID, OWNER_MID, nowRef.ms, nowRef.ms + 60000);
+    const delRes = await h.post('/channel/bili/deliver', {
+      traceId: forcedTrace, chatId: 'bili:owner', sessionId: sid, mid: 'm-pstop',
+      accountMid: ACCOUNT_MID, targetMid: OWNER_MID, text: 'BLOCKED_TEXT',
+    });
+    assert.equal(delRes.json.status, 'stopped');
+    assert.equal(delRes.json.errorCode, BILI_DELIVERY_CODES.AUTO_SEND_DISABLED);
+    assert.equal(delRes.json.sendCount, 0);
+    assert.equal(sent.length, 0);
+
+    // Reverse combination: plugin dmAutoSend=true, gateway autoSend=false -> fail-closed
+    const h2 = await startHarness(path.join(tmpDir, 'gw2.db'), nowRef, {
+      transport,
+      deliveryConfig: { autoSend: false },
+    });
+    try {
+      const sid2 = 'bili-whale-chat-w-matrix-b';
+      await h2.post('/channel/inbound', {
+        chatId: 'bili:owner', userId: OWNER_MID, text: 'IN_GW_STOP', messageId: 'm-gwstop', sessionId: sid2,
+        isOwner: true, isAdmin: true, source: 'bili_dm_plugin', accountMid: ACCOUNT_MID, targetMid: OWNER_MID,
+        dmAutoSend: true, ts,
+      });
+      const tc2 = await h2.get(`/turn-context?chatId=bili:owner&mid=m-gwstop&format=2&sessionId=${sid2}`);
+      assert.equal(tc2.json.delivery.enabled, false);
+      assert.equal(tc2.json.delivery.mode, 'stopped');
+      assert.equal(tc2.json.delivery.reason, BILI_DELIVERY_CODES.AUTO_SEND_DISABLED);
+      assert.equal(sent.length, 0);
+    } finally {
+      await h2.close();
+    }
+  } finally {
+    await h.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R5 E2E 8: delayed receipt without text attributes turn without fabricating blank message row', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wg-r5-e2e8-'));
+  const nowRef = { ms: Date.parse('2026-12-30T16:05:00+08:00') };
+  const transport = createMockDmTransport({
+    sendText: async () => ({ status: 'unknown', errorCode: BILI_ERROR_CODES.TRANSPORT_NETWORK_UNCERTAIN, transportKind: 'mock' }),
+    verifyReceipt: async () => ({ status: 'unknown', errorCode: BILI_ERROR_CODES.VERIFY_ERROR, transportKind: 'mock' }),
+  });
+  const h = await startHarness(path.join(tmpDir, 'gw.db'), nowRef, { transport });
+  try {
+    const sid = 'bili-whale-chat-w-notext';
+    const ts = Math.floor(nowRef.ms / 1000);
+    await h.post('/channel/inbound', {
+      chatId: 'bili:owner', userId: OWNER_MID, text: 'IN_DELAYED', messageId: 'm-notext', sessionId: sid,
+      isOwner: true, isAdmin: true, source: 'bili_dm_plugin', accountMid: ACCOUNT_MID, targetMid: OWNER_MID, ts,
+    });
+    const tc = await h.get(`/turn-context?chatId=bili:owner&mid=m-notext&format=2&sessionId=${sid}`);
+    assert.equal(tc.json.delivery.enabled, true);
+
+    const delRes = await h.post('/channel/bili/deliver', {
+      ...tc.json.delivery,
+      segments: [{ text: 'DELAYED_REPLY', msgIndex: 0 }],
+    });
+    assert.equal(delRes.json.status, 'unknown');
+    assert.ok(delRes.json.idempotencyKey);
+
+    const receiptRes = await h.post('/channel/bili/receipt', {
+      idempotencyKey: delRes.json.idempotencyKey,
+      status: 'confirmed',
+      msgKey: 'mk-delayed-notext',
+    });
+    assert.equal(receiptRes.status, 200);
+    assert.equal(receiptRes.json.status, 'confirmed');
+    assert.equal(receiptRes.json.messageId, 'bili-mk-delayed-notext');
+
+    const tracked = h.bridge.control.recent.get(tc.json.delivery.traceId);
+    assert.ok(tracked, 'turn should be tracked in control.recent');
+    assert.ok(tracked.replies.includes('bili-mk-delayed-notext'), 'delayed receipt without text must still attribute turn');
+
+    const blankRow = h.bridge.storage.db.prepare('SELECT * FROM messages WHERE message_id=?').get('bili-mk-delayed-notext');
+    assert.equal(blankRow, undefined, 'must not fabricate empty-text message row when receipt has no text');
+  } finally {
+    await h.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

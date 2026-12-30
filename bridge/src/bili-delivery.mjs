@@ -209,6 +209,7 @@ export class BiliDeliveryManager {
         target_mid TEXT NOT NULL DEFAULT '',
         session_id TEXT NOT NULL DEFAULT '',
         is_owner INTEGER NOT NULL DEFAULT 0,
+        auto_send_allowed INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (chat_id, message_id)
       );
@@ -248,6 +249,12 @@ export class BiliDeliveryManager {
       CREATE INDEX IF NOT EXISTS idx_bili_deliveries_trace ON bili_dm_deliveries(trace_id);
       CREATE INDEX IF NOT EXISTS idx_bili_deliveries_status ON bili_dm_deliveries(status);
     `);
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(bili_inbound_bindings)').all();
+      if (Array.isArray(cols) && !cols.some((c) => c?.name === 'auto_send_allowed')) {
+        this.db.exec('ALTER TABLE bili_inbound_bindings ADD COLUMN auto_send_allowed INTEGER NOT NULL DEFAULT 1');
+      }
+    } catch { /* ignore schema migration probe errors on mock db */ }
   }
 
   isAutoSendEnabled() {
@@ -296,8 +303,11 @@ export class BiliDeliveryManager {
     targetMid = '',
     sessionId = '',
     isOwner = false,
+    dmAutoSend = true,
+    autoSend = undefined,
     now = this.now(),
   } = {}) {
+    const autoSendAllowed = (dmAutoSend === false || autoSend === false) ? 0 : 1;
     const cid = String(chatId || '').trim();
     const mid = String(messageId || '').trim();
     const src = String(source || '').trim();
@@ -358,14 +368,32 @@ export class BiliDeliveryManager {
         this.logEnum('warn', 'inbound_binding_conflict', BILI_DELIVERY_CODES.BINDING_MISMATCH);
         return { ok: false, errorCode: BILI_DELIVERY_CODES.BINDING_MISMATCH };
       }
-      return { ok: true, duplicate: true, accountMid: acc, targetMid: dst, sessionId: existing.session_id || sid };
+      if (autoSendAllowed === 0 && Number(existing.auto_send_allowed ?? 1) !== 0) {
+        this.db.prepare('UPDATE bili_inbound_bindings SET auto_send_allowed=0 WHERE chat_id=? AND message_id=?').run(cid, mid);
+      }
+      const effectiveAllowed = autoSendAllowed === 1 && Number(existing.auto_send_allowed ?? 1) !== 0;
+      return {
+        ok: true,
+        duplicate: true,
+        accountMid: acc,
+        targetMid: dst,
+        sessionId: existing.session_id || sid,
+        autoSendAllowed: effectiveAllowed,
+      };
     }
 
     this.db.prepare(`
-      INSERT INTO bili_inbound_bindings (chat_id, message_id, source, account_mid, target_mid, session_id, is_owner, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(cid, mid, src, acc, dst, sid, ownerFlag ? 1 : 0, Number(now) || this.now());
-    return { ok: true, duplicate: false, accountMid: acc, targetMid: dst, sessionId: sid };
+      INSERT INTO bili_inbound_bindings (chat_id, message_id, source, account_mid, target_mid, session_id, is_owner, auto_send_allowed, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(cid, mid, src, acc, dst, sid, ownerFlag ? 1 : 0, autoSendAllowed, Number(now) || this.now());
+    return {
+      ok: true,
+      duplicate: false,
+      accountMid: acc,
+      targetMid: dst,
+      sessionId: sid,
+      autoSendAllowed: autoSendAllowed === 1,
+    };
   }
 
   prepareTurnDelivery({
@@ -406,6 +434,9 @@ export class BiliDeliveryManager {
     ).get(cid, messageId);
     if (!inbound) {
       return { enabled: false, mode: 'disabled', reason: BILI_DELIVERY_CODES.INBOUND_BINDING_MISSING };
+    }
+    if (Number(inbound.auto_send_allowed ?? 1) === 0) {
+      return { enabled: false, mode: 'stopped', reason: BILI_DELIVERY_CODES.AUTO_SEND_DISABLED };
     }
     if (inbound.session_id && inbound.session_id !== sessionId) {
       return { enabled: false, mode: 'disabled', reason: BILI_DELIVERY_CODES.SESSION_MISMATCH };
@@ -604,6 +635,15 @@ export class BiliDeliveryManager {
       this.bumpCode(BILI_DELIVERY_CODES.BINDING_EXPIRED);
       this.logEnum('warn', 'deliver_rejected', BILI_DELIVERY_CODES.BINDING_EXPIRED);
       return { ok: false, status: 'rejected', errorCode: BILI_DELIVERY_CODES.BINDING_EXPIRED, sendCount: 0 };
+    }
+    const inboundRow = this.db?.prepare
+      ? this.db.prepare('SELECT auto_send_allowed FROM bili_inbound_bindings WHERE chat_id=? AND message_id=?').get(chatId, mid)
+      : null;
+    if (inboundRow && Number(inboundRow.auto_send_allowed ?? 1) === 0) {
+      this.counters.rejected += 1;
+      this.bumpCode(BILI_DELIVERY_CODES.AUTO_SEND_DISABLED);
+      this.logEnum('warn', 'deliver_blocked', BILI_DELIVERY_CODES.AUTO_SEND_DISABLED);
+      return { ok: false, status: 'stopped', errorCode: BILI_DELIVERY_CODES.AUTO_SEND_DISABLED, sendCount: 0 };
     }
 
     const sanitized = sanitizeBiliSegments(payload.segments ?? payload.text, hooks.sanitizers || {});
@@ -886,7 +926,7 @@ export class BiliDeliveryManager {
       `).run(finalMsgKey, messageId, now, now, row.idempotency_key);
       this.db.prepare("UPDATE bili_turn_bindings SET status='confirmed' WHERE trace_id=?").run(row.trace_id);
       this.counters.confirmed += 1;
-      if (text && typeof hooks.recordConfirmed === 'function') {
+      if (typeof hooks.recordConfirmed === 'function') {
         await hooks.recordConfirmed({
           chatId: row.chat_id,
           sessionId: row.session_id,

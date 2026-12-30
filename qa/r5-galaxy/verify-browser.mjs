@@ -681,15 +681,76 @@ async function run() {
       const pickerCount = document.querySelector('[data-role="person-picker"]').options.length;
       const canvas = document.querySelector('.wmg-root canvas');
       const rect = canvas.getBoundingClientRect();
-      // click near center to trigger cluster drilldown if in cluster mode
-      canvas.dispatchEvent(new PointerEvent('pointerdown', { clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5, pointerId: 2 }));
-      canvas.dispatchEvent(new PointerEvent('pointerup', { clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5, pointerId: 2 }));
-      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const hudAfter = document.querySelector('.wmg-hud')?.innerText || '';
-      return { hudBefore, hudAfter, pickerCount, overflow: document.documentElement.scrollWidth - window.innerWidth };
+      const ctx = canvas.getContext('2d');
+      const dpr = canvas.width / Math.max(1, rect.width);
+      // Scan canvas for flat cluster bubble discs (avoiding bright landmark dots, edges, and HUD)
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      const bgR = img[0], bgG = img[1], bgB = img[2];
+      const padX = Math.floor(canvas.width * 0.14);
+      const padY = Math.floor(canvas.height * 0.18);
+      const stride = canvas.width * 4;
+      const step = 10;
+      const candidates = [];
+      for (let py = padY; py < canvas.height - padY; py += step) {
+        for (let px = padX; px < canvas.width - padX; px += step) {
+          const i = (py * canvas.width + px) * 4;
+          const r = img[i], g = img[i + 1], b = img[i + 2], a = img[i + 3];
+          if (a < 20) continue;
+          const diff = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
+          const lum = r * 0.299 + g * 0.587 + b * 0.114;
+          // Reject dark background and bright white-hot landmark dots / label glyphs
+          if (diff < 100 || lum > 195) continue;
+          // Require neighbors at +-8px to also be colored cluster fill (flat disc interior)
+          const offs = [-8 * 4, 8 * 4, -8 * stride, 8 * stride];
+          let uniform = true;
+          let maxDelta = 0;
+          for (const o of offs) {
+            const j = i + o;
+            if (j < 0 || j + 2 >= img.length) { uniform = false; break; }
+            const d = Math.abs(img[j] - r) + Math.abs(img[j + 1] - g) + Math.abs(img[j + 2] - b);
+            if (d > maxDelta) maxDelta = d;
+            if (d > 40) { uniform = false; break; }
+          }
+          if (uniform) {
+            candidates.push({ px, py, score: diff - maxDelta * 2, diff, maxDelta });
+          }
+        }
+      }
+      candidates.sort((a, b) => b.score - a.score);
+      // Try spatially distinct flat bubble interiors until zoom changes
+      const picked = [];
+      for (const c of candidates) {
+        if (picked.every(p => Math.hypot(p.px - c.px, p.py - c.py) > 60)) {
+          picked.push(c);
+          if (picked.length >= 5) break;
+        }
+      }
+      const parsePct = (s) => { const m = String(s).match(/(\d+)%/); return m ? Number(m[1]) : NaN; };
+      const beforePct = parsePct(hudBefore);
+      let clickedPoint = null;
+      let hudAfter = hudBefore;
+      for (const cand of picked) {
+        const pt = { clientX: rect.left + cand.px / dpr, clientY: rect.top + cand.py / dpr };
+        canvas.dispatchEvent(new PointerEvent('pointerdown', { clientX: pt.clientX, clientY: pt.clientY, pointerId: 2, button: 0 }));
+        canvas.dispatchEvent(new PointerEvent('pointerup', { clientX: pt.clientX, clientY: pt.clientY, pointerId: 2, button: 0 }));
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const nextHud = document.querySelector('.wmg-hud')?.innerText || '';
+        clickedPoint = pt;
+        hudAfter = nextHud;
+        if (parsePct(nextHud) > beforePct) break;
+      }
+      return { hudBefore, hudAfter, pickerCount, clickedPoint, tried: picked.length, overflow: document.documentElement.scrollWidth - window.innerWidth };
     })()`);
     assert.equal(largeCheck.overflow, 0, 'Large graph horizontal overflow');
     assert.ok(largeCheck.pickerCount <= 160, `Person picker should be capped for perf, got ${largeCheck.pickerCount}`);
+    assert.ok(largeCheck.clickedPoint !== null, 'Could not locate a rendered cluster bubble pixel to click');
+    assert.notEqual(largeCheck.hudAfter, largeCheck.hudBefore, 'Cluster click drill-down must update HUD');
+    const parsePct = (s) => { const m = String(s).match(/(\d+)%/); return m ? Number(m[1]) : NaN; };
+    const beforePct = parsePct(largeCheck.hudBefore);
+    const afterPct = parsePct(largeCheck.hudAfter);
+    if (Number.isFinite(beforePct) && Number.isFinite(afterPct)) {
+      assert.ok(afterPct > beforePct, `Cluster click drill-down should increase zoom percentage (${beforePct}% -> ${afterPct}%)`);
+    }
     report.largeCheck = largeCheck;
     report.checks.push('large-5000-10000');
 
@@ -732,6 +793,20 @@ async function run() {
     assert.equal(unauthState.roots, 0);
     assert.match(unauthState.text, /请登录控制台后重试，或检查操作员权限。/);
     report.checks.push('unauthorized-403');
+
+    // Invalid/unauthorized hash must immediately clear stale graph
+    setControls({ delayByChat: {}, failByChat: {} });
+    await cdp.evaluate(`(() => { const s = document.getElementById('scope'); s.value = 'group:1003'; s.dispatchEvent(new Event('change')); })()`);
+    await waitForSelector(cdp, '.wmg-root canvas');
+    await cdp.evaluate(`location.hash = '#group:999999'`);
+    await sleep(100);
+    const invalidHashState = await cdp.evaluate(`({ roots: document.querySelectorAll('.wmg-root').length, text: document.getElementById('viewer').innerText })`);
+    assert.equal(invalidHashState.roots, 0, 'Invalid/unauthorized hash must clear previous graph');
+    assert.match(invalidHashState.text, /未授权或无效/, 'Invalid/unauthorized hash must display clear notice');
+    await cdp.evaluate(`location.hash = '#group:1001'`);
+    await waitForSelector(cdp, '.wmg-root canvas');
+    await raf(cdp, 2);
+    report.checks.push('invalid-hash-clears-graph');
 
     // Clear failure, test reload + hashchange + return home + remount + destroy
     setControls({ delayByChat: {}, failByChat: {} });

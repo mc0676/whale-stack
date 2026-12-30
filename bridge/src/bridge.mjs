@@ -700,6 +700,7 @@ export class WhaleBridge {
           const profiles=this.sceneFacts.profiles(chatId,this.cfg.behavior.scenes??{},this.now());
           const ownerQQs=this.ownerQQs();
           const windowInfo = adaptive ? adaptive.classifyWindow({ bot: this.botQQ, current, sid, ownerQQs, windowGen, compacted }) : null;
+          let stageWindowInfo = windowInfo;
           let today=[];
           let omitted=0,dayStats,windowSyncStats,syncHeader='',digestRes={text:'',items:[],bytes:0};
           const baseContextMax=Number(this.cfg.storage.contextMaxBytes??4800);
@@ -721,6 +722,7 @@ export class WhaleBridge {
             const filtered=adaptive.prepare({current,bot:this.botQQ,sid,fresh,reply,approved:[],
               now:this.now(),maxBytes:totalDayBudget,delta:data.deltaMessages,ownerQQs,
               windowGen,compacted,mergedSeqs,digestAvailable:Boolean(this.dayDigest),syntheticAnchor});
+            if(filtered.windowInfo)stageWindowInfo=filtered.windowInfo;
             today=filtered.today;
             omitted=filtered.skipped;
             dayStats=filtered.stats;
@@ -732,8 +734,9 @@ export class WhaleBridge {
                 ? Math.min(1600,Math.max(digestReserve,fixed.dayCapacity-(filtered.stats?.used||0)-syncHeaderBytes-2))
                 : Math.max(0,totalDayBudget-(filtered.stats?.used||0)-2);
               const skipOwnTodaySummary=!fresh && !(windowSyncStats?.omittedExchanges>0);
+              const allowUpdatedOwnSummary=!fresh && (windowSyncStats?.omittedExchanges>0);
               digestRes=this.dayDigest.selectForTurn({chatId,sid,fresh:!!fresh,now:this.now(),ownerQQs,
-                maxBytes:remBudget,skipOwnTodaySummary});
+                maxBytes:remBudget,skipOwnTodaySummary,allowUpdatedOwnSummary});
               if(windowSyncStats && digestRes.items.length>0 && windowSyncStats.omittedExchanges>0){
                 windowSyncStats.digestReused=true;
               }
@@ -808,7 +811,7 @@ export class WhaleBridge {
               yesterdayCount:digestRes.yesterdayCount||0,openLoopCount:digestRes.openLoopCount||0,fresh:!!fresh};
             if(windowSyncStats)sections.diagnostics.windowSync=windowSyncStats;
             adaptive.stage(traceId,this.botQQ,current,sid,sections.usedDaySeqs,today,{
-              windowInfo,mergedSeqs,windowSync:windowSyncStats,syntheticAnchor,
+              windowInfo:stageWindowInfo,mergedSeqs,windowSync:windowSyncStats,syntheticAnchor,
               quoteClipped:sections.diagnostics.quoteClipped,
               quoteMissing:sections.diagnostics.quoteMissing,
             });
@@ -989,6 +992,7 @@ export class WhaleBridge {
             targetMid,
             sessionId: validInboundSid,
             isOwner: isOwnerFlag,
+            dmAutoSend: body.dmAutoSend !== false && body.autoSend !== false,
             now,
           });
         }
@@ -2358,34 +2362,37 @@ export class WhaleBridge {
       },
       recordConfirmed: async ({ chatId, sessionId, traceId, messageId, accountMid, text, ts }) => {
         const now = this.now();
-        const rec = this.storage.recordMessage({
-          chatType: 'bili',
-          chatId,
-          userId: String(accountMid || this.botQQ || 'bili-whale'),
-          nick: sanitizeNick(this.cfg?.behavior?.botNick || 'Bot'),
-          title: '',
-          isAdmin: false,
-          isBot: true,
-          triggered: false,
-          messageId,
-          ts: Number(ts) || Math.floor(now / 1000),
-          textSummary: text.slice(0, 240),
-          rawText: text,
-        });
-        const row = rec.inserted && rec.seq
-          ? this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(rec.seq)
-          : this.storage.stmts.getMsgByMid.get(chatId, messageId);
-        if (row && this.conversationDay && this.inPilot(chatId)) {
-          this.conversationDay.note(this.botQQ, row, { targets: [], reply: '' }, true, {
-            ownerQQs,
-            sid: sessionId,
-            traceId,
+        const cleanText = String(text || '');
+        if (cleanText) {
+          const rec = this.storage.recordMessage({
+            chatType: 'bili',
+            chatId,
+            userId: String(accountMid || this.botQQ || 'bili-whale'),
+            nick: sanitizeNick(this.cfg?.behavior?.botNick || 'Bot'),
+            title: '',
+            isAdmin: false,
+            isBot: true,
+            triggered: false,
+            messageId,
+            ts: Number(ts) || Math.floor(now / 1000),
+            textSummary: cleanText.slice(0, 240),
+            rawText: cleanText,
           });
-          if (sessionId && typeof this.conversationDay.markSeen === 'function') {
-            this.conversationDay.markSeen(this.botQQ, chatId, sessionId, row.seq, Math.floor(now / 1000), { ownerQQs });
+          const row = rec.inserted && rec.seq
+            ? this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(rec.seq)
+            : this.storage.stmts.getMsgByMid.get(chatId, messageId);
+          if (row && this.conversationDay && this.inPilot(chatId)) {
+            this.conversationDay.note(this.botQQ, row, { targets: [], reply: '' }, true, {
+              ownerQQs,
+              sid: sessionId,
+              traceId,
+            });
+            if (sessionId && typeof this.conversationDay.markSeen === 'function') {
+              this.conversationDay.markSeen(this.botQQ, chatId, sessionId, row.seq, Math.floor(now / 1000), { ownerQQs });
+            }
           }
+          if (rec.inserted) this.dayDigest?.schedule(chatId, { now });
         }
-        if (rec.inserted) this.dayDigest?.schedule(chatId, { now });
         this.control.result({ trace: traceId, chatId, ts: now }, messageId, true);
       },
       recordFailed: ({ chatId, traceId, idempotencyKey, ts }) => {

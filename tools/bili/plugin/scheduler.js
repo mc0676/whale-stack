@@ -452,6 +452,7 @@ async function bridgePost(route,payload) {
           seqnos: Array.isArray(entry.seqnos) ? entry.seqnos : [],
           msgCount: Number(entry.msgCount || 1),
           reason: entry.owner ? 'bili_owner_dm' : 'bili_peer_dm',
+          dmAutoSend: autoSendOn,
         });
         const body=String(entry.text||'[非文本私信，内容待查]').slice(0,1600)
         const wrapped=`<user_message channel="bili" mid="${String(entry.id).replace(/["<>]/g,'')}">\n${body}\n</user_message>`
