@@ -56,11 +56,10 @@ function clear(){
   const old=current;
   current=null;
   old.abort.abort();
-  old.instance?.destroy();
-  old.host.replaceChildren();
+  try{old.instance?.destroy();}finally{old.host.replaceChildren();}
 }
 
-async function show(host,view,chatId,days=1){
+async function show(host,view,chatId,days=1,opts={}){
   clear();
   const owner={host,abort:new AbortController()};
   current=owner;
@@ -68,6 +67,10 @@ async function show(host,view,chatId,days=1){
   const token=new URL(location.href).searchParams.get('access_token');
   const note=document.createElement('p');
   const root=document.createElement('div');
+  if(view==='galaxy'){
+    note.style.cssText='margin:0 0 5px;font-size:11.5px;color:#9cb4cc;line-height:1.35;flex:none;padding:0 2px';
+    root.style.cssText='flex:1 1 0;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden';
+  }
   host.replaceChildren(note,root);
   if(view==='health'){
     const label=document.createElement('label');
@@ -85,6 +88,18 @@ async function show(host,view,chatId,days=1){
     refresh.onclick=()=>show(host,view,chatId,days);
     host.prepend(label,refresh);
   }
+  const renderGalaxyError=(msg,allowRetry=false)=>{
+    root.replaceChildren();
+    note.textContent=msg;
+    if(allowRetry){
+      const retry=document.createElement('button');
+      retry.type='button';
+      retry.textContent='重试';
+      retry.style.cssText='margin-left:8px;padding:2px 8px;border-radius:6px;border:1px solid #314b66;background:#132234;color:#eaf2fb;cursor:pointer';
+      retry.onclick=()=>show(host,view,chatId,days,opts);
+      note.append(retry);
+    }
+  };
   if(view==='galaxy'&&!/^group:[1-9]\d*$/.test(chatId)){
     note.textContent='请先选择一个 QQ 群会话，星图只展示该群可见的记忆。';
     return;
@@ -97,28 +112,40 @@ async function show(host,view,chatId,days=1){
       signal:AbortSignal.any([owner.abort.signal,AbortSignal.timeout(12000)]),
       body:JSON.stringify(view==='galaxy'?{view,chatId}:{view,days})
     });
-    if(current!==owner)return;
+    if(current!==owner||owner.abort.signal.aborted)return;
     if(!res.ok){
-      note.textContent=[401,403].includes(res.status)?'请登录控制台后重试，或检查操作员权限。':'读取失败，请检查服务及当前会话权限。';
+      const msg=[401,403].includes(res.status)?'请登录控制台后重试，或检查操作员权限。':'读取失败，请检查服务及当前会话权限。';
+      if(view==='galaxy')renderGalaxyError(msg,![401,403].includes(res.status));
+      else note.textContent=msg;
       return;
     }
     const data=await res.json();
-    if(current!==owner)return;
-    note.textContent=view==='galaxy'
-      ? '本群长期记录 '+data.count+' / '+data.total+' 条 · 当天及近期回顾 '+data.nodes.filter(n=>n.scope==='当天记忆').length+' 条 · 未完事项 '+data.nodes.filter(n=>n.scope==='未完事项').length+' 条。按来源域筛选。编号仅本次有效，使用次数按回答匹配估计，关联证据可能共用。'
-      : data.history ? '覆盖条表示网关心跳，非工具采集完整率。仅统计已关联回合的宿主工具事件，成功表示宿主未报错。上线前仅保留部分回合状态，未补录工具或费用。'+
+    if(current!==owner||owner.abort.signal.aborted)return;
+    if(view==='galaxy'){
+      const nodes=Array.isArray(data?.nodes)?data.nodes:[];
+      const dailyCount=nodes.filter(n=>n?.scope==='当天记忆').length;
+      const loopCount=nodes.filter(n=>n?.scope==='未完事项').length;
+      const hasCounts=Number.isSafeInteger(data?.count)&&Number.isSafeInteger(data?.total);
+      note.textContent=(hasCounts?'长期 '+data.count+'/'+data.total:'节点 '+nodes.length)+' · 当天回顾 '+dailyCount+' · 未完 '+loopCount+' · 编号仅本次有效，使用按回答匹配估计。';
+      owner.instance=galaxy(root,data,{embeddedInStandalone:Boolean(opts?.standalone)});
+      return;
+    }
+    note.textContent=data.history ? '覆盖条表示网关心跳，非工具采集完整率。仅统计已关联回合的宿主工具事件，成功表示宿主未报错。上线前仅保留部分回合状态，未补录工具或费用。'+
         (data.writeErrors?' 写入异常 '+data.writeErrors+' 次，请检查服务。':'')
       : (days?'历史库暂不可用，已切回原快照。':'')+'近 24 小时最多 256 个回合，不含新工具明细。';
-    owner.instance=(view==='galaxy'?galaxy:health)(root,data);
-    if(view==='health'&&data.history){
+    owner.instance=health(root,data);
+    if(data.history){
       const timeline=document.createElement('div');
       root.before(timeline);
       mountTimeline(timeline,data,root);
     }
   }catch{
-    if(current===owner){
-      root.replaceChildren();
-      note.textContent='无法展示当前快照，请检查连接或数据版本。';
+    if(current===owner&&!owner.abort.signal.aborted){
+      if(view==='galaxy')renderGalaxyError('无法展示当前快照，请检查连接或数据版本。',true);
+      else{
+        root.replaceChildren();
+        note.textContent='无法展示当前快照，请检查连接或数据版本。';
+      }
     }
   }
 }

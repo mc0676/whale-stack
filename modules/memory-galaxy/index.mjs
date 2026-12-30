@@ -1,6 +1,8 @@
 export { mount } from './src/ui.mjs';
 export {
+  CATEGORY_META,
   DISPLAY_METRICS,
+  NODE_CATEGORIES,
   SNAPSHOT_VERSION,
   UNKNOWN_TEXT,
   VALID_KINDS,
@@ -9,6 +11,7 @@ export {
   computeEdgeWidth,
   formatDateRangeHalfOpen,
   formatTimestamp,
+  getCategoryMeta,
   parseDateKeyEndExclusive,
 } from './src/constants.mjs';
 export { normalizeSnapshot } from './src/data.mjs';

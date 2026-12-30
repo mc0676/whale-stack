@@ -59,12 +59,64 @@ function buildEmptyGraph(diagnostics, asOf = null, total = null, count = null) {
     allHitsUsedZero: false,
     datelessMemberCount: 0,
     datedNodeCount: 0,
+    overview: {
+      longTermCount: 0,
+      dailyDigestCount: 0,
+      openLoopCount: 0,
+      personHubCount: 0,
+      personRecordCount: 0,
+      usedCount: 0,
+      injectedCount: 0,
+      retrievedCount: 0,
+      toolReadCount: 0,
+      toolUsedCount: 0,
+      hasDailyDigest: false,
+      hasDatedRecords: false,
+      hasRawDailyTranscript: false,
+    },
     scopes: [],
     hasUnknownScope: false,
     kindsPresent: [],
     timeRange: { minCreatedAt: null, maxCreatedAt: null },
     diagnostics,
   };
+}
+
+function parseSourceMetrics(sourceLabel) {
+  if (typeof sourceLabel !== 'string' || sourceLabel.length === 0) {
+    return { toolReads: null, toolUsed: null };
+  }
+  const readMatch = /查询返回\s*(\d+)/.exec(sourceLabel);
+  const usedMatch = /回答匹配\s*(\d+)/.exec(sourceLabel);
+  const toolReads = readMatch ? Number(readMatch[1]) : null;
+  const toolUsed = usedMatch ? Number(usedMatch[1]) : null;
+  return {
+    toolReads: isNonNegativeFinite(toolReads) ? toolReads : null,
+    toolUsed: isNonNegativeFinite(toolUsed) ? toolUsed : null,
+  };
+}
+
+function classifyNodeCategory(node) {
+  if (node.isDatelessMember) return 'person_hub';
+  if (node.scope === '当天记忆') return 'daily_digest';
+  if (node.scope === '未完事项') return 'open_loop';
+  return 'long_term';
+}
+
+function classifyUsageState(node) {
+  if ((node.hitsUsed !== null && node.hitsUsed > 0) || (node.toolUsed !== null && node.toolUsed > 0)) {
+    return 'used';
+  }
+  if (node.hitsInjected !== null && node.hitsInjected > 0) {
+    return 'injected';
+  }
+  if ((node.hitsRetrieved !== null && node.hitsRetrieved > 0) || (node.toolReads !== null && node.toolReads > 0)) {
+    return 'retrieved';
+  }
+  if (node.hitsUsed === 0) {
+    return 'unused';
+  }
+  return 'unknown';
 }
 
 function detectDatelessMember(node) {
@@ -208,6 +260,7 @@ export function normalizeSnapshot(input) {
 
     const sourceLabel = normalizeTextField(raw.sourceLabel);
     if (sourceLabel === null) diagnostics.unknownSourceLabelCount += 1;
+    const { toolReads, toolUsed } = parseSourceMetrics(sourceLabel);
 
     const index = nodes.length;
     const node = {
@@ -223,15 +276,21 @@ export function normalizeSnapshot(input) {
       hitsRetrieved,
       hitsInjected,
       hitsUsed,
+      toolReads,
+      toolUsed,
       summary,
       sourceLabel,
       isDatelessMember: false,
+      category: 'long_term',
+      usageState: 'unknown',
       brightness: { value: 0.16, norm: 0, logScore: null, known: false },
       searchBlob: [id, label || '', scope || '', sourceLabel || '', summary || '']
         .join('\n')
         .toLowerCase(),
     };
     node.isDatelessMember = detectDatelessMember(node);
+    node.category = classifyNodeCategory(node);
+    node.usageState = classifyUsageState(node);
     if (node.isDatelessMember) datelessMemberCount += 1;
 
     nodes.push(node);
@@ -315,6 +374,50 @@ export function normalizeSnapshot(input) {
 
   const allHitsUsedZero = nodes.length > 0 && knownHitsUsedCount > 0 && positiveHitsUsedCount === 0;
 
+  let longTermCount = 0;
+  let dailyDigestCount = 0;
+  let openLoopCount = 0;
+  let personHubCount = 0;
+  let personRecordCount = 0;
+  let usedCount = 0;
+  let injectedCount = 0;
+  let retrievedCount = 0;
+  let toolReadCount = 0;
+  let toolUsedCount = 0;
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    if (node.category === 'person_hub') personHubCount += 1;
+    else if (node.category === 'daily_digest') dailyDigestCount += 1;
+    else if (node.category === 'open_loop') openLoopCount += 1;
+    else {
+      longTermCount += 1;
+      if (node.kind === 'person') personRecordCount += 1;
+    }
+    if (node.usageState === 'used') usedCount += 1;
+    if (node.hitsInjected !== null && node.hitsInjected > 0) injectedCount += 1;
+    if ((node.hitsRetrieved !== null && node.hitsRetrieved > 0) || (node.toolReads !== null && node.toolReads > 0)) {
+      retrievedCount += 1;
+    }
+    if (node.toolReads !== null && node.toolReads > 0) toolReadCount += 1;
+    if (node.toolUsed !== null && node.toolUsed > 0) toolUsedCount += 1;
+  }
+
+  const overview = {
+    longTermCount,
+    dailyDigestCount,
+    openLoopCount,
+    personHubCount,
+    personRecordCount,
+    usedCount,
+    injectedCount,
+    retrievedCount,
+    toolReadCount,
+    toolUsedCount,
+    hasDailyDigest: dailyDigestCount > 0,
+    hasDatedRecords: datedNodeCount > 0,
+    hasRawDailyTranscript: false,
+  };
+
   const scopes = Array.from(scopeSet).sort((a, b) => a.localeCompare(b));
   const kindsPresent = VALID_KINDS.filter(k => kindSetPresent.has(k));
   if (kindSetPresent.has('unknown')) kindsPresent.push('unknown');
@@ -338,6 +441,7 @@ export function normalizeSnapshot(input) {
     allHitsUsedZero,
     datelessMemberCount,
     datedNodeCount,
+    overview,
     scopes,
     hasUnknownScope,
     kindsPresent,

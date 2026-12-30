@@ -112,6 +112,25 @@ export function parseDateKeyStart(key) {
 
 export const DISPLAY_METRICS = Object.freeze(['hitsUsed', 'degree']);
 
+export const NODE_CATEGORIES = Object.freeze([
+  'all',
+  'daily_digest',
+  'open_loop',
+  'long_term',
+  'person_hub',
+]);
+
+export const CATEGORY_META = Object.freeze({
+  person_hub: Object.freeze({ label: '人物枢纽', shortLabel: '人物', color: '#66dece' }),
+  daily_digest: Object.freeze({ label: '当日回顾', shortLabel: '回顾', color: '#7cc4ff' }),
+  open_loop: Object.freeze({ label: '未完事项', shortLabel: '未完', color: '#ffb86b' }),
+  long_term: Object.freeze({ label: '长期记忆', shortLabel: '长期', color: '#c4b5fd' }),
+});
+
+export function getCategoryMeta(category) {
+  return CATEGORY_META[category] || CATEGORY_META.long_term;
+}
+
 /**
  * 将 YYYY-MM-DD 转为 UTC+8 当日 23:59:59.999 的 Unix 毫秒（闭区间兼容）。
  */

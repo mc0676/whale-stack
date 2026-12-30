@@ -308,3 +308,123 @@ export function generateThreeNodeDataset() {
     ],
   };
 }
+
+/**
+ * 贴合真实生产多域结构的抽象群夹具：
+ * 长期记忆（混合 hitsUsed=0 与 >0、toolReads/toolUsed）+ 当天记忆回顾 + 未完事项 + 匿名成员枢纽。
+ */
+export function generateRealisticGroupDataset({
+  recordCount = 34,
+  memberCount = 8,
+  includeDaily = true,
+  includeOpenLoops = true,
+  seed = 50101,
+  asOf = Date.UTC(2026, 11, 30, 10, 0, 0),
+} = {}) {
+  const rand = createRng(seed);
+  const nodes = [];
+  const edges = [];
+
+  for (let i = 1; i <= memberCount; i += 1) {
+    nodes.push({
+      id: `p${i}`,
+      kind: 'person',
+      scope: '长期记忆',
+      label: `成员 ${i}`,
+      sourceLabel: '当前快照内匿名编号',
+      createdAt: null,
+    });
+  }
+
+  for (let i = 1; i <= recordCount; i += 1) {
+    const id = `m${i}`;
+    const isEvent = i % 3 === 0;
+    const ageDays = Math.floor((recordCount - i) / 3);
+    const createdAt = asOf - ageDays * DAY_MS - Math.floor(rand() * 3600_000 * 6);
+    const hitsUsed = i <= Math.ceil(recordCount * 0.3) ? Math.floor(1 + rand() * 14) : 0;
+    const hitsInjected = hitsUsed > 0 ? hitsUsed + Math.floor(rand() * 4) : (i <= Math.ceil(recordCount * 0.55) ? 1 + Math.floor(rand() * 3) : 0);
+    const hitsRetrieved = hitsInjected + Math.floor(rand() * 5);
+    const toolReads = i <= 6 ? 1 + (i % 3) : 0;
+    const toolUsed = i <= 3 ? 1 : 0;
+    const titlePrefix = isEvent ? '事件' : '人物记录';
+    const label = isEvent
+      ? `阶段事项 #${String(i).padStart(2, '0')}`
+      : (i <= 6 ? `成员画像 #${String(i).padStart(2, '0')}` : `互动印象 #${String(i).padStart(2, '0')}`);
+
+    nodes.push({
+      id,
+      kind: isEvent ? 'event' : 'person',
+      scope: '长期记忆',
+      label,
+      summary: `匿名长期记忆条目 ${id}（类别=${titlePrefix}），用于验证多域群关系布局、使用亮度区分与一跳检索。`,
+      sourceLabel: `${titlePrefix} v${1 + (i % 2)} · 查询返回 ${toolReads} · 回答匹配 ${toolUsed}`,
+      createdAt,
+      lastUsedAt: hitsUsed > 0 ? createdAt + 1800_000 : null,
+      hitsRetrieved,
+      hitsInjected,
+      hitsUsed,
+    });
+
+    const pA = ((i - 1) % memberCount) + 1;
+    edges.push({ from: `p${pA}`, to: id, kind: '关联人物', strength: null });
+    if (memberCount > 2 && i % 2 === 0) {
+      const pB = ((pA + 1 + (i % (memberCount - 2))) % memberCount) + 1;
+      edges.push({ from: `p${pB}`, to: id, kind: '关联人物', strength: null });
+    }
+  }
+
+  if (includeDaily) {
+    nodes.push(
+      {
+        id: 'day20261230',
+        kind: 'event',
+        scope: '当天记忆',
+        label: '今日回顾',
+        summary: '匿名当日便签汇总：记录近期主题与待核对事项（无原文对话）。',
+        sourceLabel: '当前群便签',
+        createdAt: asOf - 1200_000,
+      },
+      {
+        id: 'day20261229',
+        kind: 'event',
+        scope: '当天记忆',
+        label: '昨日回顾',
+        summary: '匿名昨日便签汇总：整理前一日主题节点关联情况。',
+        sourceLabel: '当前群便签',
+        createdAt: asOf - DAY_MS - 600_000,
+      },
+    );
+  }
+
+  if (includeOpenLoops) {
+    nodes.push(
+      {
+        id: 'loop0',
+        kind: 'event',
+        scope: '未完事项',
+        label: '未完事项 1',
+        summary: '待跟进事项 A（匿名占位，48h 内有效）',
+        sourceLabel: '当前群',
+        createdAt: asOf - 7200_000,
+      },
+      {
+        id: 'loop1',
+        kind: 'event',
+        scope: '未完事项',
+        label: '未完事项 2',
+        summary: '待跟进事项 B（匿名占位，48h 内有效）',
+        sourceLabel: '当前群',
+        createdAt: asOf - 14400_000,
+      },
+    );
+  }
+
+  return {
+    version: SNAPSHOT_VERSION,
+    asOf,
+    total: recordCount,
+    count: recordCount,
+    nodes,
+    edges,
+  };
+}
