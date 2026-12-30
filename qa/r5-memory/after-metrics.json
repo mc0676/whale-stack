@@ -1,0 +1,404 @@
+{
+  "generatedAt": "2026-12-30T11:08:56.699Z",
+  "defaultMaxBytes": 8192,
+  "scenarios": {
+    "compacted_overflow_loss": {
+      "scenario": "compacted_overflow_loss",
+      "pairs": [
+        {
+          "label": "E1",
+          "uSeq": 2,
+          "bSeq": 3,
+          "uTextLen": 165,
+          "bTextLen": 165
+        },
+        {
+          "label": "E2",
+          "uSeq": 4,
+          "bSeq": 5,
+          "uTextLen": 165,
+          "bTextLen": 165
+        },
+        {
+          "label": "E3",
+          "uSeq": 6,
+          "bSeq": 7,
+          "uTextLen": 165,
+          "bTextLen": 165
+        }
+      ],
+      "turn1": {
+        "mode": "compacted_window",
+        "generation": 1,
+        "capBytes": 560,
+        "usedBytes": 462,
+        "actualDayBytes": 514,
+        "selected": [
+          "E3"
+        ],
+        "omitted": 3,
+        "createdSeqAfterAck": 0,
+        "noticeCount": 1
+      },
+      "turn2": {
+        "mode": "continue_window",
+        "capBytes": 8192,
+        "usedBytes": 901,
+        "actualDayBytes": 953,
+        "selected": [
+          "E1",
+          "E2"
+        ],
+        "omitted": 0,
+        "noticeCount": 0
+      },
+      "recoveredCount": 2,
+      "lostCount": 0,
+      "lostLabels": [],
+      "duplicateLabels": []
+    },
+    "compacted_ancient_resurrection": {
+      "scenario": "compacted_ancient_resurrection",
+      "pairs": [
+        {
+          "label": "ANC1",
+          "uSeq": 1,
+          "bSeq": 2,
+          "uTextLen": 167,
+          "bTextLen": 167
+        },
+        {
+          "label": "ANC2",
+          "uSeq": 3,
+          "bSeq": 4,
+          "uTextLen": 167,
+          "bTextLen": 167
+        },
+        {
+          "label": "ANC3",
+          "uSeq": 5,
+          "bSeq": 6,
+          "uTextLen": 167,
+          "bTextLen": 167
+        },
+        {
+          "label": "ANC4",
+          "uSeq": 7,
+          "bSeq": 8,
+          "uTextLen": 167,
+          "bTextLen": 167
+        }
+      ],
+      "boot": {
+        "mode": "new_window",
+        "selected": [
+          "ANC4"
+        ],
+        "omitted": 3,
+        "createdSeqAfterAck": 7,
+        "usedBytes": 466,
+        "actualDayBytes": 518
+      },
+      "compacted": {
+        "mode": "compacted_window",
+        "selected": [
+          "ANC4"
+        ],
+        "ancientResurrectedCount": 0,
+        "ancientResurrected": [],
+        "createdSeqAfterAck": 7,
+        "usedBytes": 409,
+        "actualDayBytes": 461
+      }
+    },
+    "zero_fit_and_oversized_spam": {
+      "scenario": "zero_fit_and_oversized_spam",
+      "hugePair": {
+        "label": "HUGE",
+        "uSeq": 2,
+        "bSeq": 3,
+        "uTextLen": 527,
+        "bTextLen": 527
+      },
+      "tightTurns": [
+        {
+          "turn": 1,
+          "selected": 0,
+          "omitted": 1,
+          "degradeReason": "no_complete_exchange_fits",
+          "noticeCount": 1,
+          "usedBytes": 86,
+          "actualDayBytes": 138,
+          "createdSeq": 0
+        },
+        {
+          "turn": 2,
+          "selected": 0,
+          "omitted": 1,
+          "degradeReason": "oversized_notified",
+          "noticeCount": 0,
+          "usedBytes": 0,
+          "actualDayBytes": 0,
+          "createdSeq": 0
+        },
+        {
+          "turn": 3,
+          "selected": 0,
+          "omitted": 1,
+          "degradeReason": "oversized_notified",
+          "noticeCount": 0,
+          "usedBytes": 0,
+          "actualDayBytes": 0,
+          "createdSeq": 0
+        },
+        {
+          "turn": 4,
+          "selected": 0,
+          "omitted": 1,
+          "degradeReason": "oversized_notified",
+          "noticeCount": 0,
+          "usedBytes": 0,
+          "actualDayBytes": 0,
+          "createdSeq": 0
+        }
+      ],
+      "totalNoticesIn4Turns": 1,
+      "turn5Expanded": {
+        "selected": [
+          "HUGE"
+        ],
+        "recovered": true,
+        "usedBytes": 1100,
+        "actualDayBytes": 1152
+      }
+    },
+    "oversized_starves_small": {
+      "scenario": "oversized_starves_small",
+      "pairs": [
+        {
+          "label": "SMALL",
+          "uSeq": 2,
+          "bSeq": 3,
+          "uTextLen": 208,
+          "bTextLen": 208
+        },
+        {
+          "label": "HUGE",
+          "uSeq": 4,
+          "bSeq": 5,
+          "uTextLen": 707,
+          "bTextLen": 707
+        }
+      ],
+      "capBytes": 500,
+      "selected": [
+        "SMALL"
+      ],
+      "smallStarved": false,
+      "omitted": 1,
+      "degradeReason": "budget_overflow",
+      "usedBytes": 462,
+      "actualDayBytes": 514,
+      "noticeCount": 0
+    },
+    "single_slot_continuous_growth": {
+      "scenario": "single_slot_continuous_growth",
+      "capBytes": 560,
+      "rounds": [
+        {
+          "round": 1,
+          "totalCreated": 3,
+          "selected": [
+            "E3"
+          ],
+          "omitted": 2,
+          "usedBytes": 462,
+          "actualDayBytes": 514,
+          "noticeCount": 1
+        },
+        {
+          "round": 2,
+          "totalCreated": 4,
+          "selected": [
+            "E1"
+          ],
+          "omitted": 2,
+          "usedBytes": 462,
+          "actualDayBytes": 514,
+          "noticeCount": 1
+        },
+        {
+          "round": 3,
+          "totalCreated": 5,
+          "selected": [
+            "E5"
+          ],
+          "omitted": 2,
+          "usedBytes": 462,
+          "actualDayBytes": 514,
+          "noticeCount": 1
+        },
+        {
+          "round": 4,
+          "totalCreated": 6,
+          "selected": [
+            "E2"
+          ],
+          "omitted": 2,
+          "usedBytes": 462,
+          "actualDayBytes": 514,
+          "noticeCount": 1
+        },
+        {
+          "round": 5,
+          "totalCreated": 7,
+          "selected": [
+            "E7"
+          ],
+          "omitted": 2,
+          "usedBytes": 462,
+          "actualDayBytes": 514,
+          "noticeCount": 1
+        }
+      ],
+      "oldGapsDeliveredCount": 2,
+      "oldGapsDelivered": [
+        "E1",
+        "E2"
+      ],
+      "oldGapsStarved": [],
+      "totalDeliveredUnique": 5,
+      "totalCreated": 7,
+      "duplicateCount": 0,
+      "duplicates": [],
+      "totalActualDayBytes": 2570
+    },
+    "multi_slot_continuous_growth": {
+      "scenario": "multi_slot_continuous_growth",
+      "capBytes": 960,
+      "rounds": [
+        {
+          "round": 1,
+          "totalCreated": 4,
+          "selected": [
+            "E1",
+            "E4"
+          ],
+          "omitted": 2,
+          "usedBytes": 838,
+          "actualDayBytes": 890,
+          "noticeCount": 1
+        },
+        {
+          "round": 2,
+          "totalCreated": 6,
+          "selected": [
+            "E2",
+            "E6"
+          ],
+          "omitted": 2,
+          "usedBytes": 838,
+          "actualDayBytes": 890,
+          "noticeCount": 1
+        },
+        {
+          "round": 3,
+          "totalCreated": 8,
+          "selected": [
+            "E3",
+            "E8"
+          ],
+          "omitted": 2,
+          "usedBytes": 838,
+          "actualDayBytes": 890,
+          "noticeCount": 1
+        },
+        {
+          "round": 4,
+          "totalCreated": 10,
+          "selected": [
+            "E5",
+            "E10"
+          ],
+          "omitted": 2,
+          "usedBytes": 840,
+          "actualDayBytes": 892,
+          "noticeCount": 1
+        }
+      ],
+      "oldGapsDeliveredCount": 2,
+      "oldGapsDelivered": [
+        "E1",
+        "E2"
+      ],
+      "oldGapsStarved": [],
+      "totalDeliveredUnique": 8,
+      "totalCreated": 10,
+      "duplicateCount": 0,
+      "duplicates": [],
+      "totalActualDayBytes": 3562
+    },
+    "new_window_boundary_control": {
+      "scenario": "new_window_boundary_control",
+      "pairs": [
+        {
+          "label": "ANC1",
+          "uSeq": 1,
+          "bSeq": 2,
+          "uTextLen": 167,
+          "bTextLen": 167
+        },
+        {
+          "label": "ANC2",
+          "uSeq": 3,
+          "bSeq": 4,
+          "uTextLen": 167,
+          "bTextLen": 167
+        },
+        {
+          "label": "ANC3",
+          "uSeq": 5,
+          "bSeq": 6,
+          "uTextLen": 167,
+          "bTextLen": 167
+        },
+        {
+          "label": "ANC4",
+          "uSeq": 7,
+          "bSeq": 8,
+          "uTextLen": 167,
+          "bTextLen": 167
+        }
+      ],
+      "openTurn": {
+        "mode": "new_window",
+        "selected": [
+          "ANC4"
+        ],
+        "omitted": 3,
+        "createdSeqAfterAck": 7,
+        "expectedFloorSeq": 7,
+        "floorMatchesNewest": true,
+        "usedBytes": 466,
+        "actualDayBytes": 518
+      },
+      "nextTurn": {
+        "mode": "continue_window",
+        "selected": [],
+        "ancientExcluded": true,
+        "usedBytes": 0,
+        "actualDayBytes": 0
+      }
+    },
+    "explicit_8k_high_throughput": {
+      "scenario": "explicit_8k_high_throughput",
+      "capBytes": 8192,
+      "totalExpected": 15,
+      "totalCovered": 15,
+      "coverageRate": 1,
+      "duplicateCount": 0,
+      "maxUsedBytes": 1733,
+      "withinCap": true
+    }
+  }
+}

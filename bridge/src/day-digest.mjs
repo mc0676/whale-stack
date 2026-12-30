@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { logicalDayKey, logicalDayStart, isCommandText } from './shared-utils.mjs';
+import { sanitizeSyncText } from './window-sync.mjs';
 
 export { logicalDayKey as dayKeyOf };
 
@@ -252,14 +253,22 @@ export class DayDigest {
 
     const prev = this.db.prepare('SELECT * FROM day_digests WHERE day_key = ? AND chat_id = ?').get(dk, chatId);
     const sinceSeq = prev?.last_seq || 0;
+    const hasRevoked = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whale_revoked'").get());
+    const hasWindowTurns = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whale_window_turns'").get());
+    const extraFilters = [
+      hasRevoked ? 'AND NOT EXISTS (SELECT 1 FROM whale_revoked rv WHERE rv.scope = m.chat_id AND rv.mid = m.message_id)' : '',
+      hasWindowTurns ? 'AND (m.is_bot = 0 OR NOT EXISTS (SELECT 1 FROM whale_window_turns wt WHERE wt.chat_id = m.chat_id AND wt.seq = m.seq AND wt.confirmed = 0))' : '',
+    ].filter(Boolean).join(' ');
     const rawRows = prev
       ? this.db.prepare(
-        'SELECT seq, ts, user_id, nick, is_bot, raw_text FROM messages WHERE chat_id = ? AND ts >= ? AND seq > ? ORDER BY seq ASC LIMIT 80'
+        `SELECT m.seq, m.ts, m.user_id, m.nick, m.is_bot, m.raw_text FROM messages m WHERE m.chat_id = ? AND m.ts >= ? AND m.seq > ? ${extraFilters} ORDER BY m.seq ASC LIMIT 80`
       ).all(chatId, dayStartSec, sinceSeq)
       : this.db.prepare(
-        'SELECT seq, ts, user_id, nick, is_bot, raw_text FROM messages WHERE chat_id = ? AND ts >= ? ORDER BY seq DESC LIMIT 80'
+        `SELECT m.seq, m.ts, m.user_id, m.nick, m.is_bot, m.raw_text FROM messages m WHERE m.chat_id = ? AND m.ts >= ? ${extraFilters} ORDER BY m.seq DESC LIMIT 80`
       ).all(chatId, dayStartSec).reverse();
-    const rows = rawRows.filter((r) => String(r.raw_text || '').trim() && !isCommandText(r.raw_text));
+    const rows = rawRows
+      .map((r) => ({ ...r, clean_text: sanitizeSyncText(r.raw_text) }))
+      .filter((r) => r.clean_text && !isCommandText(r.raw_text));
     if (!rows.length) return { ok: true, skipped: 'no-new', chatId };
 
     if (!force) {
@@ -276,7 +285,7 @@ export class DayDigest {
     const ordered = prev ? rows : [...rows].reverse();
     for (const r of ordered) {
       const who = Number(r.is_bot) === 1 ? '我' : (String(r.nick || '').trim() || String(r.user_id || '对方'));
-      const txt = String(r.raw_text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      const txt = r.clean_text.slice(0, 160);
       const line = `[${fmtHHMM(r.ts)} ${who}] ${txt}`;
       if (totalChars + line.length > charBudget) break;
       selectedRows.push({ row: r, line });
@@ -378,7 +387,7 @@ export class DayDigest {
     return { ok: true, dayKey: dk, count: results.length, results };
   }
 
-  selectForTurn({ chatId, sid, fresh = false, now = Date.now(), ownerQQs = [], maxBytes = 1200, skipOwnTodaySummary = false } = {}) {
+  selectForTurn({ chatId, sid, fresh = false, now = Date.now(), ownerQQs = [], maxBytes = 1200, skipOwnTodaySummary = false, allowUpdatedOwnSummary = false } = {}) {
     if (!chatId || !sid) return { text: '', items: [], bytes: 0, yesterdayCount: 0, openLoopCount: 0 };
     const nowSec = Math.floor(now / 1000);
     const dk = dayKeyOf(nowSec);
@@ -454,8 +463,8 @@ export class DayDigest {
       if (isGroup && r.chat_type === 'group' && r.chat_id !== chatId) continue;
       // 跨窗口增量已完整覆盖本私聊未读原文时，跳过本会话当日重复摘要
       if (skipOwnTodaySummary && r.chat_id === chatId) continue;
-      // 非新窗口里不再重复塞入本对话已经见过的同源摘要
-      if (!fresh && r.chat_id === chatId && seen.has(seenKey)) continue;
+      // 非新窗口里不再重复塞入本对话已经见过的同源摘要（预算溢出时可由调用方显式允许更新后的摘要）
+      if (!fresh && r.chat_id === chatId && seen.has(seenKey) && !allowUpdatedOwnSummary) continue;
       // 非新窗口仅注入本窗口还没见过的新增/更新便签
       if (!fresh && (seen.get(seenKey) || 0) >= Number(r.updated_at)) continue;
 
