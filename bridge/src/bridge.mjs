@@ -2,6 +2,7 @@ import { Control } from './control.mjs';
 import { browserTool, browserSummary } from './browser-tool.mjs';
 import { qqAction, shareVideo } from './qq-actions.mjs';
 import { biliVideo, searchBili } from './bili-video.mjs';
+import { BiliDeliveryManager, BILI_DELIVERY_CODES } from './bili-delivery.mjs';
 import { sampleQQVideo } from './qq-video.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -89,6 +90,12 @@ export class WhaleBridge {
       ? path.join(path.dirname(cfg.storage.dbPath), 'media')
       : null;
     this.biliSessions = new Map();
+    this.biliDelivery = deps.biliDelivery ?? new BiliDeliveryManager(this.storage.db, {
+      transport: deps.biliTransport ?? null,
+      config: deps.biliDeliveryConfig ?? cfg.behavior?.biliDelivery ?? {},
+      logger: this.logger,
+      now: this.now,
+    });
     const moodPath = cfg.storage.moodDbPath || cfg.storage.dbPath.replace(/\.db$/, '') + '-mood.db';
     this.mood = deps.mood ?? new MoodStore(moodPath);
     this.repeat = new RepeatDetector(cfg.behavior.repeatEcho);
@@ -818,7 +825,18 @@ export class WhaleBridge {
           this.control.recordRequest(traceId,this.turnTrace.find(chatId,mid));
           if(chatId.startsWith('group:'))archive(chatId,mid,{stage:'prepared',traceId,sections});
           // A late or retried turn acknowledges its own message. Storage advances with MAX.
-          return send(200,{chatId,mid,nextSeq:Number(current.seq),traceId,sections});
+          const delivery = isBiliChat
+            ? this.biliDelivery.prepareTurnDelivery({
+              chatId,
+              mid,
+              sid,
+              traceId,
+              syntheticAnchor: coldSynthetic,
+              isValidChannelSid: (cid, s) => this.isValidChannelSid(cid, s),
+              now: this.now(),
+            })
+            : null;
+          return send(200,{chatId,mid,nextSeq:Number(current.seq),traceId,sections,...(delivery?{delivery}:{})});
         }
         return send(200, data);
       }
@@ -947,15 +965,31 @@ export class WhaleBridge {
           textSummary: text.slice(0, 240),
           rawText: text,
         });
+        const rawSid = String(body.sessionId || '').trim();
+        const validInboundSid = rawSid && this.isValidChannelSid(chatId, rawSid) ? rawSid : '';
         if (this.conversationDay && rec.inserted && rec.seq && this.inPilot(chatId)) {
           const row = this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(rec.seq);
           const ownerQQs = this.ownerQQs();
-          const rawSid = String(body.sessionId || '').trim();
-          const validSid = rawSid && this.isValidChannelSid(chatId, rawSid) ? rawSid : '';
           this.conversationDay.note(this.botQQ, row, { targets: [], reply: '' }, false, {
             ownerQQs,
-            sid: validSid,
+            sid: validInboundSid,
             traceId: `${chatId}/${messageId}`,
+          });
+        }
+        let biliBinding = null;
+        if (chatId.startsWith('bili:') && (body.accountMid || body.targetMid || body.source === 'bili_dm_plugin')) {
+          const targetMid = String(body.targetMid || (chatId.startsWith('bili:peer:') ? chatId.slice(10) : userId) || '').trim();
+          const accountMid = String(body.accountMid || this.biliDelivery.configuredAccountMid() || '').trim();
+          const isOwnerFlag = body.isOwner !== undefined ? body.isOwner === true : (chatId === 'bili:owner');
+          biliBinding = this.biliDelivery.recordInboundBinding({
+            chatId,
+            messageId,
+            source: String(body.source || 'bili_dm_plugin'),
+            accountMid,
+            targetMid,
+            sessionId: validInboundSid,
+            isOwner: isOwnerFlag,
+            now,
           });
         }
         this.rememberLastInbound(chatId, { userId, nick, isAdmin, text, ts: now });
@@ -1015,7 +1049,7 @@ export class WhaleBridge {
           triggerReason: String(body.reason || (chatId.startsWith('bili:') ? 'bili' : 'channel')),
           meta: { relation: { targets: [], reply: '' } },
         }, now);
-        return send(200, { ok: true, chatId, messageId, seq: rec.seq, handled, reply, resetSession, resetReason });
+        return send(200, { ok: true, chatId, messageId, seq: rec.seq, handled, reply, resetSession, resetReason, ...(biliBinding ? { biliBinding } : {}) });
       }
 
       if (sub === '/channel/outbound' && req.method === 'POST') {
@@ -1045,6 +1079,21 @@ export class WhaleBridge {
         const trace = rejected ? '' : (attr.trace || '');
         if (rejected) {
           this.logger.warn(`rejected conflicting/invalid attribution on /channel/outbound (${chatId}, reason=${rejectReason})`);
+        }
+        if (!rejected && trace && chatId.startsWith('bili:')) {
+          const activeAuto = this.biliDelivery.hasActiveOrConfirmedAutoDelivery(trace);
+          if (activeAuto && (!activeAuto.message_id || activeAuto.message_id !== outMid)) {
+            this.biliDelivery.counters.rejected += 1;
+            this.biliDelivery.bumpCode(BILI_DELIVERY_CODES.PARALLEL_AUTO_DELIVERY_ACTIVE);
+            this.biliDelivery.logEnum('warn', 'manual_outbound_blocked', BILI_DELIVERY_CODES.PARALLEL_AUTO_DELIVERY_ACTIVE);
+            return send(409, {
+              ok: false,
+              blocked: true,
+              errorCode: BILI_DELIVERY_CODES.PARALLEL_AUTO_DELIVERY_ACTIVE,
+              messageId: outMid,
+              turnId: trace,
+            });
+          }
         }
         const hasConfirmed = body.confirmed !== undefined && body.confirmed !== null && body.confirmed !== '';
         const confirmedVal = hasConfirmed
@@ -1156,6 +1205,32 @@ export class WhaleBridge {
           turnId: trace,
           ...(rejected ? { attributionRejected: true, rejectReason } : {}),
         });
+      }
+
+      if (sub === '/channel/bili/deliver' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await this.biliDelivery.deliverTurnReply(body, this.biliDeliveryHooks());
+        const status = result.ok ? 200
+          : result.status === 'blocked' ? 409
+            : result.status === 'rejected' || result.status === 'stopped' ? 409
+              : 200;
+        return send(status, result);
+      }
+
+      if (sub === '/channel/bili/receipt' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await this.biliDelivery.confirmReceipt(body, this.biliDeliveryHooks());
+        return send(result.ok ? 200 : 409, result);
+      }
+
+      if (sub === '/channel/bili/reconcile' && req.method === 'POST') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const result = await this.biliDelivery.reconcilePending(body?.entries || [], this.biliDeliveryHooks());
+        return send(200, result);
+      }
+
+      if (sub === '/channel/bili/status' && req.method === 'GET') {
+        return send(200, this.biliDelivery.stats());
       }
 
       if (sub === '/export' && req.method === 'GET') {
@@ -2258,6 +2333,65 @@ export class WhaleBridge {
 
   ownerQQs() {
     return [...new Set([...trustedQQs(), ...(this.cfg?.behavior?.adminUsers || [])].map(String).filter(Boolean))];
+  }
+
+  biliDeliveryHooks() {
+    const ownerQQs = this.ownerQQs();
+    return {
+      sanitizers: {
+        cleanOutboundMessage,
+        stripIntrospect,
+        sanitizeOutboundLeak,
+      },
+      recordIntrospect: ({ chatId, sessionId, traceId, text }) => {
+        if (chatId && text) {
+          this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: sessionId || '', text });
+        }
+        if (traceId && text) {
+          this.control.setIntrospect(traceId, text);
+        }
+      },
+      hasExternalConfirmedOutbound: (traceId, ownMessageId = '') => {
+        const t = this.control.recent.get(traceId);
+        if (!t || !Array.isArray(t.replies) || !t.replies.length) return false;
+        return t.replies.some((r) => !ownMessageId || String(r) !== String(ownMessageId));
+      },
+      recordConfirmed: async ({ chatId, sessionId, traceId, messageId, accountMid, text, ts }) => {
+        const now = this.now();
+        const rec = this.storage.recordMessage({
+          chatType: 'bili',
+          chatId,
+          userId: String(accountMid || this.botQQ || 'bili-whale'),
+          nick: sanitizeNick(this.cfg?.behavior?.botNick || 'Bot'),
+          title: '',
+          isAdmin: false,
+          isBot: true,
+          triggered: false,
+          messageId,
+          ts: Number(ts) || Math.floor(now / 1000),
+          textSummary: text.slice(0, 240),
+          rawText: text,
+        });
+        const row = rec.inserted && rec.seq
+          ? this.storage.db.prepare('SELECT * FROM messages WHERE seq=?').get(rec.seq)
+          : this.storage.stmts.getMsgByMid.get(chatId, messageId);
+        if (row && this.conversationDay && this.inPilot(chatId)) {
+          this.conversationDay.note(this.botQQ, row, { targets: [], reply: '' }, true, {
+            ownerQQs,
+            sid: sessionId,
+            traceId,
+          });
+          if (sessionId && typeof this.conversationDay.markSeen === 'function') {
+            this.conversationDay.markSeen(this.botQQ, chatId, sessionId, row.seq, Math.floor(now / 1000), { ownerQQs });
+          }
+        }
+        if (rec.inserted) this.dayDigest?.schedule(chatId, { now });
+        this.control.result({ trace: traceId, chatId, ts: now }, messageId, true);
+      },
+      recordFailed: ({ chatId, traceId, idempotencyKey, ts }) => {
+        this.control.result({ trace: traceId, chatId, ts: ts || this.now() }, `bili-fail-${String(idempotencyKey).slice(0, 12)}`, false);
+      },
+    };
   }
 
   isValidChannelSid(chatId, sid) {

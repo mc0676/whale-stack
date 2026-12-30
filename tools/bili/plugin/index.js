@@ -60,7 +60,7 @@ const DEFAULTS = {
   persona: { name: '', ownerTitle: '主人', selfClaim: '我', voice: '' },
   self: { mid: '', name: '' },
   notify: { type: 'none', url: '', template: 'text', cmd: '' },
-  listen: { comment: true, commentIntervalSec: 300, scope: 'both', oncePerPerson: false, allDay: false, dm: false, dmOthers: false, live: false, liveRoom: '', liveScope: 'owner' },
+  listen: { comment: true, commentIntervalSec: 300, scope: 'both', oncePerPerson: false, allDay: false, dm: false, dmAutoSend: true, dmOthers: false, live: false, liveRoom: '', liveScope: 'owner' },
   share: { enabled: true, via: 'comment', minScore: 13, silentAfterDays: 3, decayPerDay: 1 },
   toolsPath: '',
 }
