@@ -1,11 +1,13 @@
 import {
   ALL_SCOPES_KEY,
+  DAY_MS,
   UNKNOWN_SCOPE_KEY,
   UNKNOWN_TEXT,
   VALID_KINDS,
   formatCount,
   formatStrength,
   formatTimestamp,
+  getCategoryMeta,
   getKindMeta,
   toDateKey,
 } from './constants.mjs';
@@ -30,13 +32,14 @@ import { SCOPED_CSS } from './styles.mjs';
 const LIST_ITEM_HEIGHT = 50;
 const LIST_OVERSCAN = 6;
 const DEFAULT_VIRTUAL_ROWS = 40;
-const TIMELINE_STEP_MS = 180;
+const TIMELINE_STEP_MS = 220;
 const MAX_RENDERED_NEIGHBORS = 120;
 const MAX_SELECTION_HISTORY = 24;
+const MAX_PERSON_PICKER_OPTIONS = 150;
 
 const LEGEND_BY_METRIC = {
-  hitsUsed: '实心亮度=真实使用次数(log1p) · 空心环=次数未知 · 虚线外环=匿名无日期成员 · 虚线边=强度未知',
-  degree: '实心亮度=当前可见连接数量(log1p，非亲密度) · 虚线外环=匿名无日期成员 · 虚线边=强度未知',
+  hitsUsed: '亮核光晕=实际用过(log1p) · 小实心=已知0次 · 空心环=未知 · 虚线双环=匿名人物 · 菱形=当日回顾/未完事项 · 虚线边=强度未知',
+  degree: '亮星=可见连接数量(log1p，非亲密度) · 虚线双环=匿名人物 · 菱形=当日回顾/未完事项 · 虚线边=强度未知',
 };
 
 const mountedControllers = new WeakMap();
@@ -94,7 +97,7 @@ function formatSigned(num) {
  * - 不发起网络请求、不使用演示数据兜底、不持久化私有数据。
  * - 全部来自 snapshot 的文本均通过 textContent 渲染。
  * - 重复挂载同一容器会自动销毁前一个实例。
- * - 兼容 mount(container, snapshot) 两参调用；可选 options.now 用于注入确定性时钟。
+ * - 兼容 mount(container, snapshot) 两参调用；可选 options.now / options.embeddedInStandalone。
  */
 export function mount(container, snapshot, options = {}) {
   if (!container || typeof container !== 'object' || !container.ownerDocument) {
@@ -102,17 +105,17 @@ export function mount(container, snapshot, options = {}) {
   }
 
   const prev = mountedControllers.get(container);
-  if (prev) {
-    prev.destroy();
-  }
+  if (prev) prev.destroy();
 
   const clockNow = typeof options?.now === 'function' ? options.now : () => Date.now();
+  const embeddedInStandalone = Boolean(options?.embeddedInStandalone);
   const doc = container.ownerDocument;
   const win = doc.defaultView || globalThis;
   const listeners = [];
   let destroyed = false;
   let timelineTimer = null;
   let selectionHistory = [];
+  let lastPersonPickerSig = '';
 
   function listen(target, type, handler, opts) {
     if (!target || typeof target.addEventListener !== 'function') return;
@@ -133,10 +136,11 @@ export function mount(container, snapshot, options = {}) {
   }
 
   // 构建容器作用域根节点与样式
+  const initialLayout = resolveLayoutMode(getContainerWidth(container));
   const root = el(doc, 'div', 'wmg-root');
   root.setAttribute('role', 'region');
   root.setAttribute('aria-label', '只读记忆星图');
-  root.setAttribute('data-layout', resolveLayoutMode(getContainerWidth(container)));
+  root.setAttribute('data-layout', initialLayout);
   root.setAttribute('data-mobile-pane', 'map');
 
   const styleEl = el(doc, 'style');
@@ -144,9 +148,9 @@ export function mount(container, snapshot, options = {}) {
   styleEl.textContent = SCOPED_CSS;
   root.appendChild(styleEl);
 
-  // ── 顶栏 ──
+  // ── 紧凑顶栏 ──
   const header = el(doc, 'div', 'wmg-header');
-  const titleEl = el(doc, 'h2', 'wmg-title', '记忆星图');
+  const titleEl = el(doc, 'h2', embeddedInStandalone ? 'wmg-title is-standalone-hidden' : 'wmg-title', '记忆星图');
   const roBadge = el(doc, 'span', 'wmg-badge wmg-badge-ro', '只读');
   const asOfEl = el(doc, 'span', 'wmg-header-meta', `截至 ${UNKNOWN_TEXT}`);
   const countBadge = el(doc, 'span', 'wmg-badge', '0 节点 · 0 边');
@@ -188,7 +192,7 @@ export function mount(container, snapshot, options = {}) {
   const zoomInBtn = el(doc, 'button', '', '+');
   zoomInBtn.type = 'button';
   zoomInBtn.setAttribute('aria-label', '放大星图');
-  const fitBtn = el(doc, 'button', '', '适配视图');
+  const fitBtn = el(doc, 'button', '', '重置视角');
   fitBtn.type = 'button';
   fitBtn.setAttribute('data-role', 'fit-view');
 
@@ -205,6 +209,36 @@ export function mount(container, snapshot, options = {}) {
   header.appendChild(diagBadge);
   header.appendChild(actions);
   root.appendChild(header);
+
+  // ── 语义快捷视图条 + 当日记录诚实状态 ──
+  const scopeBar = el(doc, 'div', 'wmg-scope-bar');
+  scopeBar.setAttribute('role', 'group');
+  scopeBar.setAttribute('aria-label', '记忆语义筛选');
+  const categoryButtons = new Map();
+  [
+    ['all', '全部'],
+    ['daily_digest', '当日回顾'],
+    ['open_loop', '未完事项'],
+    ['long_term', '长期记忆'],
+  ].forEach(([cat, label]) => {
+    const btn = el(doc, 'button', 'wmg-cat-btn', label);
+    btn.type = 'button';
+    btn.setAttribute('data-category', cat);
+    btn.setAttribute('aria-pressed', cat === 'all' ? 'true' : 'false');
+    categoryButtons.set(cat, btn);
+    scopeBar.appendChild(btn);
+  });
+
+  const usedOnlyBtn = el(doc, 'button', 'wmg-cat-btn', '实际用过');
+  usedOnlyBtn.type = 'button';
+  usedOnlyBtn.setAttribute('data-role', 'used-only-toggle');
+  usedOnlyBtn.setAttribute('aria-pressed', 'false');
+  scopeBar.appendChild(usedOnlyBtn);
+
+  const dailyStatusEl = el(doc, 'span', 'wmg-daily-status', '');
+  dailyStatusEl.setAttribute('data-role', 'daily-status');
+  scopeBar.appendChild(dailyStatusEl);
+  root.appendChild(scopeBar);
 
   // ── 诊断与全零使用提示横幅 ──
   const banner = el(doc, 'div', 'wmg-banner wmg-hidden');
@@ -240,20 +274,27 @@ export function mount(container, snapshot, options = {}) {
   // ── 主体三栏 ──
   const body = el(doc, 'div', 'wmg-body');
 
-  // 左栏：筛选 + 人物快速查找 + 虚拟列表
+  // 左栏：检索 + 人物定位 + 折叠高级筛选 + 虚拟列表
   const sidebar = el(doc, 'div', 'wmg-sidebar');
   const filtersBox = el(doc, 'div', 'wmg-filters');
 
   const searchRow = el(doc, 'div', 'wmg-search-row');
   const searchInput = el(doc, 'input');
   searchInput.type = 'search';
-  searchInput.placeholder = '搜索标签 / 编号 / 域 / 摘要';
+  searchInput.placeholder = '搜索标签 / 编号 / 摘要';
   searchInput.setAttribute('aria-label', '搜索记忆节点');
   searchInput.setAttribute('data-role', 'search-input');
+
+  const clearSearchBtn = el(doc, 'button', 'wmg-clear-btn wmg-hidden', '×');
+  clearSearchBtn.type = 'button';
+  clearSearchBtn.setAttribute('aria-label', '清空搜索');
+  clearSearchBtn.setAttribute('data-role', 'clear-search');
+
   const resetFilterBtn = el(doc, 'button', '', '重置');
   resetFilterBtn.type = 'button';
   resetFilterBtn.setAttribute('data-role', 'reset-filters');
   searchRow.appendChild(searchInput);
+  searchRow.appendChild(clearSearchBtn);
   searchRow.appendChild(resetFilterBtn);
   filtersBox.appendChild(searchRow);
 
@@ -268,8 +309,8 @@ export function mount(container, snapshot, options = {}) {
   sortSelect.setAttribute('data-role', 'sort-select');
   [
     ['default', '默认顺序'],
-    ['degree', '按连接数量'],
     ['hitsUsed', '按真实使用次数'],
+    ['degree', '按连接数量'],
     ['createdAt', '按入库时间'],
   ].forEach(([val, label]) => {
     const opt = el(doc, 'option', '', label);
@@ -280,17 +321,23 @@ export function mount(container, snapshot, options = {}) {
   quickRow.appendChild(sortSelect);
   filtersBox.appendChild(quickRow);
 
-  const personPickerLabel = el(doc, 'label', 'wmg-field', '快速定位人物（仅展示当前快照已有标签）');
+  const personPickerLabel = el(doc, 'label', 'wmg-field', '快速定位人物（匿名编号仅当前快照有效）');
   const personPicker = el(doc, 'select');
   personPicker.setAttribute('aria-label', '快速定位人物');
   personPicker.setAttribute('data-role', 'person-picker');
   personPickerLabel.appendChild(personPicker);
   filtersBox.appendChild(personPickerLabel);
 
+  // 高级筛选（移动默认折叠，桌面默认展开紧凑排列）
+  const advFilters = el(doc, 'details', 'wmg-adv-filters');
+  advFilters.open = initialLayout === 'desktop';
+  advFilters.appendChild(el(doc, 'summary', '', '类型 · 来源域 · 日期筛选'));
+  const advBody = el(doc, 'div', 'wmg-adv-body');
+
   const kindGroup = el(doc, 'div', 'wmg-kind-group');
   kindGroup.setAttribute('role', 'group');
   kindGroup.setAttribute('aria-label', '记忆类型筛选');
-  filtersBox.appendChild(kindGroup);
+  advBody.appendChild(kindGroup);
 
   const filterGrid = el(doc, 'div', 'wmg-filter-grid');
   const scopeLabel = el(doc, 'label', 'wmg-field wmg-field-full', '来源域');
@@ -299,14 +346,14 @@ export function mount(container, snapshot, options = {}) {
   scopeSelect.setAttribute('data-role', 'scope-select');
   scopeLabel.appendChild(scopeSelect);
 
-  const fromLabel = el(doc, 'label', 'wmg-field', '创建起始日期');
+  const fromLabel = el(doc, 'label', 'wmg-field', '起始日期');
   const dateFromInput = el(doc, 'input');
   dateFromInput.type = 'date';
   dateFromInput.setAttribute('aria-label', '创建起始日期');
   dateFromInput.setAttribute('data-role', 'date-from');
   fromLabel.appendChild(dateFromInput);
 
-  const toLabel = el(doc, 'label', 'wmg-field', '创建结束日期');
+  const toLabel = el(doc, 'label', 'wmg-field', '结束日期');
   const dateToInput = el(doc, 'input');
   dateToInput.type = 'date';
   dateToInput.setAttribute('aria-label', '创建结束日期');
@@ -316,21 +363,35 @@ export function mount(container, snapshot, options = {}) {
   filterGrid.appendChild(scopeLabel);
   filterGrid.appendChild(fromLabel);
   filterGrid.appendChild(toLabel);
-  filtersBox.appendChild(filterGrid);
+  advBody.appendChild(filterGrid);
+
+  const datePresetRow = el(doc, 'div', 'wmg-date-presets');
+  const preset7Btn = el(doc, 'button', '', '近 7 天');
+  preset7Btn.type = 'button';
+  const preset30Btn = el(doc, 'button', '', '近 30 天');
+  preset30Btn.type = 'button';
+  const presetAllDateBtn = el(doc, 'button', '', '清除日期');
+  presetAllDateBtn.type = 'button';
+  datePresetRow.appendChild(preset7Btn);
+  datePresetRow.appendChild(preset30Btn);
+  datePresetRow.appendChild(presetAllDateBtn);
+  advBody.appendChild(datePresetRow);
 
   const unknownDateRow = el(doc, 'label', 'wmg-check-row');
   const unknownDateCheck = el(doc, 'input');
   unknownDateCheck.type = 'checkbox';
   unknownDateCheck.setAttribute('data-role', 'include-unknown-date');
   unknownDateRow.appendChild(unknownDateCheck);
-  unknownDateRow.appendChild(el(doc, 'span', '', '日期/时间轴筛选时保留其他无日期记录'));
-  filtersBox.appendChild(unknownDateRow);
+  unknownDateRow.appendChild(el(doc, 'span', '', '筛选日期时保留其他无日期记录'));
+  advBody.appendChild(unknownDateRow);
 
+  advFilters.appendChild(advBody);
+  filtersBox.appendChild(advFilters);
   sidebar.appendChild(filtersBox);
 
   const listHead = el(doc, 'div', 'wmg-list-head');
   const listSummary = el(doc, 'span', '', '列表 0 项');
-  const listHint = el(doc, 'span', '', '↑↓/Enter/Esc');
+  const listHint = el(doc, 'span', '', '↑↓ / Enter / Esc');
   listHead.appendChild(listSummary);
   listHead.appendChild(listHint);
   sidebar.appendChild(listHead);
@@ -346,12 +407,12 @@ export function mount(container, snapshot, options = {}) {
   listbox.appendChild(listSpacer);
   sidebar.appendChild(listbox);
 
-  // 中栏：Canvas 星图 + 移动端选中快捷条 + 时间轴
+  // 中栏：Canvas 星图 + 图例条 + 时间轴
   const stage = el(doc, 'div', 'wmg-stage');
   const canvasWrap = el(doc, 'div', 'wmg-canvas-wrap');
   const canvas = el(doc, 'canvas', 'wmg-canvas');
   canvas.setAttribute('tabindex', '0');
-  canvas.setAttribute('aria-label', '记忆星图画布（方向键平移，加减键缩放，0 适配视图）');
+  canvas.setAttribute('aria-label', '记忆星图画布（方向键平移，加减键缩放，0 重置视角，F 聚焦一跳）');
   canvas.setAttribute('data-role', 'galaxy-canvas');
   canvasWrap.appendChild(canvas);
 
@@ -364,10 +425,6 @@ export function mount(container, snapshot, options = {}) {
   hud.appendChild(hudScale);
   canvasWrap.appendChild(hud);
 
-  const legend = el(doc, 'div', 'wmg-legend', LEGEND_BY_METRIC.hitsUsed);
-  legend.setAttribute('data-role', 'legend');
-  canvasWrap.appendChild(legend);
-
   const tooltip = el(doc, 'div', 'wmg-tooltip wmg-hidden');
   tooltip.setAttribute('data-role', 'tooltip');
   const tooltipTitle = el(doc, 'div', 'wmg-tooltip-title');
@@ -377,38 +434,38 @@ export function mount(container, snapshot, options = {}) {
   canvasWrap.appendChild(tooltip);
   stage.appendChild(canvasWrap);
 
-  // 移动端画布选中快捷条
-  const mobileSelBar = el(doc, 'div', 'wmg-mobile-selbar wmg-hidden');
-  mobileSelBar.setAttribute('data-role', 'mobile-selection-bar');
-  const mobileSelTitle = el(doc, 'span', 'wmg-mobile-selbar-title', '');
-  const mobileSelDetailBtn = el(doc, 'button', '', '查看详情');
-  mobileSelDetailBtn.type = 'button';
-  const mobileSelFocusBtn = el(doc, 'button', '', '聚焦一跳');
-  mobileSelFocusBtn.type = 'button';
-  const mobileSelClearBtn = el(doc, 'button', '', '清除');
-  mobileSelClearBtn.type = 'button';
-  mobileSelBar.appendChild(mobileSelTitle);
-  mobileSelBar.appendChild(mobileSelDetailBtn);
-  mobileSelBar.appendChild(mobileSelFocusBtn);
-  mobileSelBar.appendChild(mobileSelClearBtn);
-  stage.appendChild(mobileSelBar);
+  const legend = el(doc, 'div', 'wmg-legend', LEGEND_BY_METRIC.hitsUsed);
+  legend.setAttribute('data-role', 'legend');
+  stage.appendChild(legend);
 
-  // 时间轴与阶段对比
+  // 时间轴与阶段对比（移动端可折叠）
   const timelineBox = el(doc, 'div', 'wmg-timeline');
   const timelineHead = el(doc, 'div', 'wmg-timeline-head');
-  const timelineTitle = el(doc, 'span', 'wmg-timeline-title', '新增时间轴（入库时间，左闭右开）');
+  const timelineTitle = el(doc, 'span', 'wmg-timeline-title', '入库时间轴（左闭右开）');
   const timelineReadout = el(doc, 'span', 'wmg-timeline-readout', '全部时间');
   timelineReadout.setAttribute('data-role', 'timeline-readout');
+
+  const timelineControls = el(doc, 'div', 'wmg-timeline-controls');
+  const stepPrevBtn = el(doc, 'button', '', '◀');
+  stepPrevBtn.type = 'button';
+  stepPrevBtn.setAttribute('aria-label', '上一个时间桶');
   const playBtn = el(doc, 'button', '', '播放新增');
   playBtn.type = 'button';
   playBtn.setAttribute('data-role', 'timeline-play');
+  const stepNextBtn = el(doc, 'button', '', '▶');
+  stepNextBtn.type = 'button';
+  stepNextBtn.setAttribute('aria-label', '下一个时间桶');
   const timelineResetBtn = el(doc, 'button', '', '全部');
   timelineResetBtn.type = 'button';
   timelineResetBtn.setAttribute('data-role', 'timeline-reset');
+  timelineControls.appendChild(stepPrevBtn);
+  timelineControls.appendChild(playBtn);
+  timelineControls.appendChild(stepNextBtn);
+  timelineControls.appendChild(timelineResetBtn);
+
   timelineHead.appendChild(timelineTitle);
   timelineHead.appendChild(timelineReadout);
-  timelineHead.appendChild(playBtn);
-  timelineHead.appendChild(timelineResetBtn);
+  timelineHead.appendChild(timelineControls);
   timelineBox.appendChild(timelineHead);
 
   const timelineBars = el(doc, 'div', 'wmg-timeline-bars');
@@ -434,7 +491,7 @@ export function mount(container, snapshot, options = {}) {
 
   stage.appendChild(timelineBox);
 
-  // 右栏：只读详情
+  // 右栏：群概览 / 只读详情
   const detailPanel = el(doc, 'div', 'wmg-detail');
   detailPanel.setAttribute('role', 'region');
   detailPanel.setAttribute('aria-label', '记忆节点只读详情');
@@ -444,6 +501,22 @@ export function mount(container, snapshot, options = {}) {
   body.appendChild(stage);
   body.appendChild(detailPanel);
   root.appendChild(body);
+
+  // 移动端底部选中快捷条放在 body 外，保证在「星图」和「节点列表」两栏都可见
+  const mobileSelBar = el(doc, 'div', 'wmg-mobile-selbar wmg-hidden');
+  mobileSelBar.setAttribute('data-role', 'mobile-selection-bar');
+  const mobileSelTitle = el(doc, 'span', 'wmg-mobile-selbar-title', '');
+  const mobileSelDetailBtn = el(doc, 'button', '', '查看详情');
+  mobileSelDetailBtn.type = 'button';
+  const mobileSelFocusBtn = el(doc, 'button', '', '聚焦一跳');
+  mobileSelFocusBtn.type = 'button';
+  const mobileSelClearBtn = el(doc, 'button', '', '清除');
+  mobileSelClearBtn.type = 'button';
+  mobileSelBar.appendChild(mobileSelTitle);
+  mobileSelBar.appendChild(mobileSelDetailBtn);
+  mobileSelBar.appendChild(mobileSelFocusBtn);
+  mobileSelBar.appendChild(mobileSelClearBtn);
+  root.appendChild(mobileSelBar);
 
   container.textContent = '';
   container.appendChild(root);
@@ -493,6 +566,7 @@ export function mount(container, snapshot, options = {}) {
   function updateLayoutAttribute() {
     const mode = resolveLayoutMode(getContainerWidth(container));
     root.setAttribute('data-layout', mode);
+    if (mode === 'mobile') advFilters.open = false;
     syncCanvasSize();
   }
 
@@ -503,12 +577,43 @@ export function mount(container, snapshot, options = {}) {
     legend.textContent = isDegree ? LEGEND_BY_METRIC.degree : LEGEND_BY_METRIC.hitsUsed;
   }
 
+  function updateScopeBarUI() {
+    const ov = graph.overview || {};
+    const counts = {
+      all: graph.nodes.length,
+      daily_digest: ov.dailyDigestCount || 0,
+      open_loop: ov.openLoopCount || 0,
+      long_term: ov.longTermCount || 0,
+    };
+    const labels = {
+      all: '全部',
+      daily_digest: '当日回顾',
+      open_loop: '未完事项',
+      long_term: '长期记忆',
+    };
+    for (const [cat, btn] of categoryButtons.entries()) {
+      btn.textContent = `${labels[cat]} (${counts[cat]})`;
+      btn.setAttribute('aria-pressed', filterState.category === cat ? 'true' : 'false');
+    }
+    usedOnlyBtn.textContent = `实际用过 (${ov.usedCount || 0})`;
+    usedOnlyBtn.setAttribute('aria-pressed', filterState.usedOnly ? 'true' : 'false');
+
+    if (graph.nodes.length === 0) {
+      dailyStatusEl.textContent = '空快照：无当日回顾与原文对话';
+      dailyStatusEl.classList.add('is-unavailable');
+    } else if (ov.hasDailyDigest) {
+      dailyStatusEl.textContent = `含当日/近期回顾 ${ov.dailyDigestCount} 条（不含原文对话）`;
+      dailyStatusEl.classList.remove('is-unavailable');
+    } else {
+      dailyStatusEl.textContent = '当日记录不可用：无当日回顾便签，且不含原文对话（今天入库的长期记忆不等于当天对话）';
+      dailyStatusEl.classList.add('is-unavailable');
+    }
+  }
+
   function rebuildKindButtons() {
     kindGroup.textContent = '';
     const kindsToShow = VALID_KINDS.slice();
-    if (graph.kindsPresent.includes('unknown')) {
-      kindsToShow.push('unknown');
-    }
+    if (graph.kindsPresent.includes('unknown')) kindsToShow.push('unknown');
     for (const kind of kindsToShow) {
       const meta = getKindMeta(kind);
       const btn = el(doc, 'button', 'wmg-kind-chip');
@@ -520,11 +625,8 @@ export function mount(container, snapshot, options = {}) {
       btn.appendChild(dot);
       btn.appendChild(el(doc, 'span', '', meta.label));
       listen(btn, 'click', () => {
-        if (filterState.kinds.has(kind)) {
-          filterState.kinds.delete(kind);
-        } else {
-          filterState.kinds.add(kind);
-        }
+        if (filterState.kinds.has(kind)) filterState.kinds.delete(kind);
+        else filterState.kinds.add(kind);
         btn.setAttribute('aria-pressed', filterState.kinds.has(kind) ? 'true' : 'false');
         onFilterChanged(true);
       });
@@ -537,7 +639,6 @@ export function mount(container, snapshot, options = {}) {
     const allOpt = el(doc, 'option', '', '全部已授权域');
     allOpt.value = ALL_SCOPES_KEY;
     scopeSelect.appendChild(allOpt);
-
     for (const s of graph.scopes) {
       const opt = el(doc, 'option', '', s);
       opt.value = s;
@@ -548,46 +649,62 @@ export function mount(container, snapshot, options = {}) {
       uOpt.value = UNKNOWN_SCOPE_KEY;
       scopeSelect.appendChild(uOpt);
     }
-
     const validValues = new Set([ALL_SCOPES_KEY, ...graph.scopes]);
     if (graph.hasUnknownScope) validValues.add(UNKNOWN_SCOPE_KEY);
-    if (!validValues.has(filterState.scope)) {
-      filterState.scope = ALL_SCOPES_KEY;
-    }
+    if (!validValues.has(filterState.scope)) filterState.scope = ALL_SCOPES_KEY;
     scopeSelect.value = filterState.scope;
   }
 
   function rebuildPersonControls() {
-    const allPeople = [];
+    let totalPeople = 0;
+    let hubCount = 0;
     for (let i = 0; i < graph.nodes.length; i += 1) {
-      if (graph.nodes[i].kind === 'person') allPeople.push(graph.nodes[i]);
+      const node = graph.nodes[i];
+      if (node.kind === 'person') totalPeople += 1;
+      if (node.category === 'person_hub') hubCount += 1;
     }
-    personOnlyBtn.textContent = `仅看人物 (${allPeople.length})`;
+    personOnlyBtn.textContent = hubCount > 0 ? `仅看人物 (${totalPeople})` : `仅看人物 (${totalPeople})`;
     personOnlyBtn.setAttribute('aria-pressed', filterState.personOnly ? 'true' : 'false');
-
-    personPicker.textContent = '';
-    const placeholder = el(doc, 'option', '', allPeople.length > 0 ? '选择人物节点定位…' : '当前无人物节点');
-    placeholder.value = '';
-    personPicker.appendChild(placeholder);
 
     const visiblePeople = [];
     for (let i = 0; i < filtered.visibleIndices.length; i += 1) {
       const node = graph.nodes[filtered.visibleIndices[i]];
       if (node.kind === 'person') visiblePeople.push(node);
     }
+    // 优先排匿名人物枢纽，再按连接数降序
     visiblePeople.sort((a, b) => {
+      const ha = a.category === 'person_hub' ? 1 : 0;
+      const hb = b.category === 'person_hub' ? 1 : 0;
+      if (hb !== ha) return hb - ha;
       const dd = (filtered.visibleDegree[b.index] || 0) - (filtered.visibleDegree[a.index] || 0);
       if (dd !== 0) return dd;
       return a.id.localeCompare(b.id);
     });
 
-    for (const p of visiblePeople) {
-      const deg = filtered.visibleDegree[p.index] || 0;
-      const opt = el(doc, 'option', '', `${p.label ?? UNKNOWN_TEXT}（${p.id} · 连 ${deg}）`);
-      opt.value = p.id;
-      personPicker.appendChild(opt);
+    const capped = visiblePeople.slice(0, MAX_PERSON_PICKER_OPTIONS);
+    const sig = `${visiblePeople.length}:${capped.map(p => `${p.id}=${filtered.visibleDegree[p.index] || 0}`).join(',')}`;
+    if (sig !== lastPersonPickerSig) {
+      lastPersonPickerSig = sig;
+      personPicker.textContent = '';
+      const placeholderText = visiblePeople.length === 0
+        ? '当前无人物节点'
+        : visiblePeople.length > MAX_PERSON_PICKER_OPTIONS
+          ? `定位人物（显示前 ${MAX_PERSON_PICKER_OPTIONS}/${visiblePeople.length}，其余请搜索）`
+          : '选择人物节点定位…';
+      const placeholder = el(doc, 'option', '', placeholderText);
+      placeholder.value = '';
+      personPicker.appendChild(placeholder);
+      for (let i = 0; i < capped.length; i += 1) {
+        const p = capped[i];
+        const deg = filtered.visibleDegree[p.index] || 0;
+        const prefix = p.category === 'person_hub' ? '★ ' : '';
+        const opt = el(doc, 'option', '', `${prefix}${p.label ?? UNKNOWN_TEXT}（${p.id} · 连 ${deg}）`);
+        opt.value = p.id;
+        personPicker.appendChild(opt);
+      }
+      personPicker.disabled = visiblePeople.length === 0;
     }
-    personPicker.disabled = visiblePeople.length === 0;
+
     personPicker.value = focus && focus.node.kind === 'person' ? focus.node.id : '';
   }
 
@@ -595,20 +712,16 @@ export function mount(container, snapshot, options = {}) {
     stageContainer.textContent = '';
     if (!stageComparison || !stageComparison.available) {
       const msg = stageComparison?.reason || '当前记录不足以生成阶段对比。';
-      const note = el(doc, 'div', 'wmg-stage-unavailable', `阶段对比不可用：${msg}`);
-      stageContainer.appendChild(note);
+      stageContainer.appendChild(el(doc, 'div', 'wmg-stage-unavailable', `阶段对比不可用：${msg}`));
       return;
     }
-
     const details = el(doc, 'details');
-    const summary = el(
+    details.appendChild(el(
       doc,
       'summary',
       '',
       `阶段对比（前期 vs 近期 · ${stageComparison.distinctDays} 天 / ${stageComparison.datedCount} 条）`,
-    );
-    details.appendChild(summary);
-
+    ));
     const grid = el(doc, 'div', 'wmg-stage-grid');
     const c1 = el(doc, 'div', 'wmg-stage-card');
     c1.appendChild(el(doc, 'div', '', `前期 ${stageComparison.stage1.rangeLabel}`));
@@ -626,7 +739,6 @@ export function mount(container, snapshot, options = {}) {
       '',
       `记录 ${stageComparison.stage2.nodes} · 现身成员 ${stageComparison.stage2.members} · 有效边 ${stageComparison.stage2.edges}`,
     ));
-
     const delta = el(
       doc,
       'div',
@@ -651,6 +763,8 @@ export function mount(container, snapshot, options = {}) {
       timelineSlider.value = '0';
       timelineSlider.disabled = true;
       playBtn.disabled = true;
+      stepPrevBtn.disabled = true;
+      stepNextBtn.disabled = true;
       timelineResetBtn.disabled = true;
       timelineReadout.textContent = timelineData.unknownCount > 0
         ? `无已知入库时间（${timelineData.unknownCount} 项未知）`
@@ -661,6 +775,8 @@ export function mount(container, snapshot, options = {}) {
 
     timelineSlider.disabled = false;
     playBtn.disabled = false;
+    stepPrevBtn.disabled = false;
+    stepNextBtn.disabled = false;
     timelineResetBtn.disabled = false;
     timelineSlider.min = '0';
     timelineSlider.max = String(count);
@@ -684,10 +800,12 @@ export function mount(container, snapshot, options = {}) {
       const b = buckets[i];
       const bar = el(doc, 'div', 'wmg-timeline-bar');
       const pct = timelineData.maxBucketAdded > 0
-        ? Math.max(12, Math.round((b.added / timelineData.maxBucketAdded) * 100))
-        : 12;
+        ? Math.max(14, Math.round((b.added / timelineData.maxBucketAdded) * 100))
+        : 14;
       bar.style.height = `${pct}%`;
+      bar.setAttribute('title', `${toDateKey(b.startAt) || ''} 新增 ${b.addedNodes} 条`);
       if (i < timelineStepIndex) bar.classList.add('is-active');
+      listen(bar, 'click', () => applyTimelineStep(i + 1, false));
       timelineBars.appendChild(bar);
     }
 
@@ -708,19 +826,18 @@ export function mount(container, snapshot, options = {}) {
 
     if (filterState.timelineCutoffExclusive === null && filterState.timelineMaxAt === null) {
       const parts = [`全部时间 · 有日期 ${timelineData.knownCount}`];
-      if (timelineData.datelessMemberCount > 0) parts.push(`无日期成员 ${timelineData.datelessMemberCount}`);
+      if (timelineData.datelessMemberCount > 0) parts.push(`匿名人物 ${timelineData.datelessMemberCount}`);
       const otherUnknown = timelineData.unknownCount - timelineData.datelessMemberCount;
       if (otherUnknown > 0) parts.push(`其他未知 ${otherUnknown}`);
       timelineReadout.textContent = parts.join(' · ');
     } else if (timelineStepIndex <= 0) {
       const startKey = toDateKey(timelineData.minAt) || formatTimestamp(timelineData.minAt);
-      timelineReadout.textContent = `${startKey} 之前（不含当日） · 记录 0 · 有效边 0 · 成员 0`;
+      timelineReadout.textContent = `${startKey} 之前（不含当日）· 记录 0 · 成员 0 · 边 0`;
     } else {
       const idx = Math.max(0, Math.min(count - 1, timelineStepIndex - 1));
       const b = buckets[idx];
-      const endLabel = formatTimestamp(b.endExclusive);
       timelineReadout.textContent =
-        `截至 ${endLabel}（不含）· 记录 ${b.cumulative}（+${b.addedNodes}）· 成员 ${b.cumulativeMembers}（+${b.addedMembers}）· 边 ${b.cumulativeEdges}（+${b.addedEdges}）`;
+        `截至 ${formatTimestamp(b.endExclusive)}（不含）· 记录 ${b.cumulative}（+${b.addedNodes}）· 成员 ${b.cumulativeMembers}（+${b.addedMembers}）· 边 ${b.cumulativeEdges}（+${b.addedEdges}）`;
     }
   }
 
@@ -813,6 +930,7 @@ export function mount(container, snapshot, options = {}) {
     for (let listIdx = start; listIdx < end; listIdx += 1) {
       const node = graph.nodes[visible[listIdx]];
       const meta = getKindMeta(node.kind);
+      const catMeta = getCategoryMeta(node.category);
       const isSelected = filterState.selectedId === node.id;
       const isActive = filterState.activeListIndex === listIdx;
 
@@ -830,11 +948,23 @@ export function mount(container, snapshot, options = {}) {
 
       const top = el(doc, 'div', 'wmg-list-item-top');
       const dot = el(doc, 'span', 'wmg-dot');
-      dot.style.backgroundColor = meta.color;
+      dot.style.backgroundColor = node.category === 'daily_digest'
+        ? '#7cc4ff'
+        : node.category === 'open_loop'
+          ? '#ffb86b'
+          : meta.color;
       const label = el(doc, 'span', 'wmg-list-label', node.label ?? UNKNOWN_TEXT);
-      const metricBadge = filterState.displayMetric === 'degree'
-        ? el(doc, 'span', 'wmg-badge', `连 ${filtered.visibleDegree[node.index] || 0}`)
-        : el(doc, 'span', 'wmg-badge', `用 ${formatCount(node.hitsUsed)}`);
+      const badgeText = filterState.displayMetric === 'degree'
+        ? `连 ${filtered.visibleDegree[node.index] || 0}`
+        : `用 ${formatCount(node.hitsUsed)}`;
+      const metricBadge = el(
+        doc,
+        'span',
+        node.usageState === 'used' && filterState.displayMetric !== 'degree'
+          ? 'wmg-badge wmg-badge-used'
+          : 'wmg-badge',
+        badgeText,
+      );
       top.appendChild(dot);
       top.appendChild(label);
       top.appendChild(metricBadge);
@@ -844,14 +974,14 @@ export function mount(container, snapshot, options = {}) {
         doc,
         'div',
         'wmg-list-sub',
-        `${meta.label} · ${node.scope ?? UNKNOWN_TEXT} · ${node.id} · 连 ${degText}`,
+        `${catMeta.shortLabel} · ${meta.label} · ${node.id} · 连 ${degText}`,
       );
       row.appendChild(top);
       row.appendChild(sub);
 
       listen(row, 'click', () => {
         filterState.activeListIndex = listIdx;
-        selectNode(node.id, true);
+        selectNode(node.id, true, true);
       });
       listSlice.appendChild(row);
     }
@@ -870,37 +1000,132 @@ export function mount(container, snapshot, options = {}) {
     renderer.fitIndices(indices, layout);
   }
 
+  function renderOverviewCard() {
+    const ov = graph.overview || {};
+    const card = el(doc, 'div', 'wmg-overview-card');
+    card.setAttribute('data-role', 'group-overview');
+    card.appendChild(el(doc, 'div', 'wmg-section-title', '本群记忆速览'));
+
+    const grid = el(doc, 'div', 'wmg-overview-grid');
+    [
+      ['长期记忆', String(ov.longTermCount || 0)],
+      ['实际用过', String(ov.usedCount || 0)],
+      ['匿名人物', String(ov.personHubCount || 0)],
+      ['当日回顾', ov.hasDailyDigest ? `${ov.dailyDigestCount} 条` : '不可用'],
+    ].forEach(([label, val]) => {
+      const box = el(doc, 'div', 'wmg-stat-box');
+      box.appendChild(el(doc, 'div', 'wmg-stat-label', label));
+      box.appendChild(el(doc, 'div', 'wmg-stat-value', val));
+      grid.appendChild(box);
+    });
+    card.appendChild(grid);
+
+    if (!ov.hasDailyDigest) {
+      card.appendChild(el(
+        doc,
+        'div',
+        'wmg-info-note',
+        '缺少当日回顾便签，且只读快照不包含当日原文对话；不能用今天创建的长期记忆冒充当天对话。',
+      ));
+    }
+
+    const topPeople = graph.nodes
+      .filter(n => n.category === 'person_hub' && filtered.visibleIdSet.has(n.id))
+      .sort((a, b) => (filtered.visibleDegree[b.index] || 0) - (filtered.visibleDegree[a.index] || 0))
+      .slice(0, 6);
+    if (topPeople.length > 0) {
+      card.appendChild(el(doc, 'div', 'wmg-section-title', '关联较多的人物（非亲密度）'));
+      const chips = el(doc, 'div', 'wmg-chip-list');
+      for (const p of topPeople) {
+        const b = el(doc, 'button', '', `${p.label ?? p.id} · ${filtered.visibleDegree[p.index] || 0}`);
+        b.type = 'button';
+        listen(b, 'click', () => {
+          selectNode(p.id, false, true);
+          focusOneHop();
+        });
+        chips.appendChild(b);
+      }
+      card.appendChild(chips);
+    }
+
+    const topUsed = graph.nodes
+      .filter(n => n.usageState === 'used' && filtered.visibleIdSet.has(n.id))
+      .sort((a, b) => (b.hitsUsed || 0) - (a.hitsUsed || 0))
+      .slice(0, 5);
+    if (topUsed.length > 0) {
+      card.appendChild(el(doc, 'div', 'wmg-section-title', '近期真正用过的记忆'));
+      const chips = el(doc, 'div', 'wmg-chip-list');
+      for (const m of topUsed) {
+        const b = el(doc, 'button', '', `${m.label ?? m.id} · 用 ${formatCount(m.hitsUsed)}`);
+        b.type = 'button';
+        listen(b, 'click', () => {
+          selectNode(m.id, false, true);
+          focusOneHop();
+        });
+        chips.appendChild(b);
+      }
+      card.appendChild(chips);
+    }
+
+    return card;
+  }
+
   function renderDetail() {
     detailPanel.textContent = '';
+
+    const mobileHead = el(doc, 'div', 'wmg-detail-head-mobile');
+    const closeDetailBtn = el(doc, 'button', '', '返回星图 / 收起详情');
+    closeDetailBtn.type = 'button';
+    closeDetailBtn.setAttribute('data-role', 'close-detail');
+    listen(closeDetailBtn, 'click', () => setMobilePane('map'));
+    mobileHead.appendChild(closeDetailBtn);
+    detailPanel.appendChild(mobileHead);
 
     if (!focus) {
       const msg = graph.nodes.length === 0
         ? '当前快照为空，未加载任何演示数据。请由主线鉴权后注入 version: 1 快照。'
         : filtered.visibleIndices.length === 0
           ? '当前筛选条件下没有可见节点，详情已清空。'
-          : '点击星图中的节点，或在左侧列表中用键盘 ↑↓ 与 Enter 选择节点以查看详情和一跳关系。';
+          : '点击星图节点，或在左侧列表用 ↑↓ 与 Enter 选择节点查看一跳关系、来源与使用情况。';
       const empty = el(doc, 'div', 'wmg-detail-empty', msg);
       empty.setAttribute('data-role', 'detail-empty');
       detailPanel.appendChild(empty);
+      if (graph.nodes.length > 0 && filtered.visibleIndices.length > 0) {
+        detailPanel.appendChild(renderOverviewCard());
+      }
       return;
     }
 
     const node = focus.node;
     const meta = getKindMeta(node.kind);
+    const catMeta = getCategoryMeta(node.category);
 
     const heading = el(doc, 'h3', 'wmg-detail-title', node.label ?? UNKNOWN_TEXT);
     heading.setAttribute('data-role', 'detail-title');
     detailPanel.appendChild(heading);
 
     const tags = el(doc, 'div', 'wmg-detail-tags');
+    const catBadge = el(
+      doc,
+      'span',
+      node.category === 'daily_digest'
+        ? 'wmg-badge wmg-badge-daily'
+        : node.category === 'open_loop'
+          ? 'wmg-badge wmg-badge-loop'
+          : 'wmg-badge',
+      catMeta.label,
+    );
+    tags.appendChild(catBadge);
     const kindBadge = el(doc, 'span', 'wmg-badge', meta.label);
     kindBadge.style.borderColor = meta.color;
     tags.appendChild(kindBadge);
-    tags.appendChild(el(doc, 'span', 'wmg-badge', `域：${node.scope ?? UNKNOWN_TEXT}`));
+    if (node.usageState === 'used') {
+      tags.appendChild(el(doc, 'span', 'wmg-badge wmg-badge-used', '实际用过'));
+    }
     tags.appendChild(el(doc, 'span', 'wmg-badge', `ID：${node.id}`));
     detailPanel.appendChild(tags);
 
-    if (node.isDatelessMember) {
+    if (node.category === 'person_hub') {
       const anonNote = el(
         doc,
         'div',
@@ -909,6 +1134,13 @@ export function mount(container, snapshot, options = {}) {
       );
       anonNote.setAttribute('data-role', 'anonymous-member-note');
       detailPanel.appendChild(anonNote);
+    } else if (node.category === 'daily_digest') {
+      detailPanel.appendChild(el(
+        doc,
+        'div',
+        'wmg-info-note',
+        '当日 / 近期回顾便签（按更新时间入图），不包含完整原文对话。',
+      ));
     }
 
     const actionRow = el(doc, 'div', 'wmg-detail-actions');
@@ -927,14 +1159,20 @@ export function mount(container, snapshot, options = {}) {
       backBtn.setAttribute('data-role', 'selection-back');
       listen(backBtn, 'click', () => {
         const prevId = selectionHistory.pop();
-        if (prevId && filtered.visibleIdSet.has(prevId)) {
-          selectNode(prevId, true, false);
-        } else {
-          refreshView();
-        }
+        if (prevId && filtered.visibleIdSet.has(prevId)) selectNode(prevId, true, false);
+        else refreshView();
       });
       actionRow.appendChild(backBtn);
     }
+
+    const clearSelBtn = el(doc, 'button', '', '取消选中');
+    clearSelBtn.type = 'button';
+    listen(clearSelBtn, 'click', () => {
+      selectionHistory = [];
+      clearSelectionState(filterState);
+      refreshView();
+    });
+    actionRow.appendChild(clearSelBtn);
     detailPanel.appendChild(actionRow);
 
     const statsGrid = el(doc, 'div', 'wmg-stats-grid');
@@ -952,7 +1190,11 @@ export function mount(container, snapshot, options = {}) {
 
     const visibleDeg = filtered.visibleDegree[node.index] || 0;
     const kv = el(doc, 'div', 'wmg-kv');
+    addKvRow(kv, '域', node.scope ?? UNKNOWN_TEXT);
     addKvRow(kv, '连接数量（非亲密度）', `${visibleDeg} 条有效关联边`);
+    if (node.toolReads !== null || node.toolUsed !== null) {
+      addKvRow(kv, '主动查询返回 / 回答匹配', `${formatCount(node.toolReads)} / ${formatCount(node.toolUsed)}`);
+    }
     addKvRow(kv, '来源标签', node.sourceLabel ?? UNKNOWN_TEXT);
     addKvRow(kv, '入库时间（北京）', formatTimestamp(node.createdAt));
     addKvRow(kv, '最近使用（北京）', formatTimestamp(node.lastUsedAt));
@@ -972,7 +1214,7 @@ export function mount(container, snapshot, options = {}) {
       ([k, cnt]) => `${getKindMeta(k).label} ${cnt}`,
     );
     const hopSummaryText = focus.neighborIdSet.size > 0
-      ? `一跳关系摘要：直接邻居 ${focus.neighborIdSet.size} 个（${kindSummaryParts.join(' / ')}），有效关联边 ${focus.relations.length} 条。不推断二跳及间接关系。`
+      ? `一跳关系摘要：直接邻居 ${focus.neighborIdSet.size} 个（${kindSummaryParts.join(' / ')}，其中实际用过 ${focus.usedNeighborCount} 个），有效关联边 ${focus.relations.length} 条。不推断二跳及间接关系。`
       : '一跳关系摘要：当前可见范围内无直接关联邻居。';
     const hopSummary = el(doc, 'div', 'wmg-hop-summary', hopSummaryText);
     hopSummary.setAttribute('data-role', 'one-hop-summary');
@@ -998,6 +1240,9 @@ export function mount(container, snapshot, options = {}) {
       dot.style.backgroundColor = nMeta.color;
       top.appendChild(dot);
       top.appendChild(el(doc, 'span', 'wmg-neighbor-name', rel.neighbor.label ?? UNKNOWN_TEXT));
+      if (rel.neighbor.usageState === 'used') {
+        top.appendChild(el(doc, 'span', 'wmg-badge wmg-badge-used', `用 ${formatCount(rel.neighbor.hitsUsed)}`));
+      }
       top.appendChild(el(doc, 'span', 'wmg-badge', rel.direction === 'out' ? '出边' : '入边'));
 
       const metaLine = el(
@@ -1035,8 +1280,10 @@ export function mount(container, snapshot, options = {}) {
   function refreshView() {
     focus = getSelectionFocus(graph, filtered.visibleIdSet, filterState.selectedId);
     updateMetricToggleUI();
+    updateScopeBarUI();
     updateHeaderAndBanner();
     rebuildPersonControls();
+    clearSearchBtn.classList.toggle('wmg-hidden', !(filterState.search && filterState.search.length > 0));
     renderList();
     renderDetail();
     updateMobileSelectionBar();
@@ -1056,11 +1303,7 @@ export function mount(container, snapshot, options = {}) {
     clearSelectionState(filterState);
     filterState.hoveredId = null;
     hideTooltip();
-    if (rebuildTimeline) {
-      filterState.timelineCutoffExclusive = null;
-      filterState.timelineMaxAt = null;
-      recomputeBaseTimeline();
-    }
+    if (rebuildTimeline) recomputeBaseTimeline();
     filtered = applyFilters(graph, filterState);
     refreshView();
   }
@@ -1076,9 +1319,7 @@ export function mount(container, snapshot, options = {}) {
 
     if (pushHistory && filterState.selectedId && filterState.selectedId !== nodeId) {
       selectionHistory.push(filterState.selectedId);
-      if (selectionHistory.length > MAX_SELECTION_HISTORY) {
-        selectionHistory.shift();
-      }
+      if (selectionHistory.length > MAX_SELECTION_HISTORY) selectionHistory.shift();
     }
 
     filterState.selectedId = nodeId;
@@ -1089,11 +1330,8 @@ export function mount(container, snapshot, options = {}) {
       if (listbox.clientHeight > 0) {
         const top = listPos * LIST_ITEM_HEIGHT;
         const bottom = top + LIST_ITEM_HEIGHT;
-        if (top < listbox.scrollTop) {
-          listbox.scrollTop = top;
-        } else if (bottom > listbox.scrollTop + listbox.clientHeight) {
-          listbox.scrollTop = bottom - listbox.clientHeight;
-        }
+        if (top < listbox.scrollTop) listbox.scrollTop = top;
+        else if (bottom > listbox.scrollTop + listbox.clientHeight) listbox.scrollTop = bottom - listbox.clientHeight;
       }
     }
 
@@ -1116,12 +1354,24 @@ export function mount(container, snapshot, options = {}) {
     tooltipTitle.textContent = node.label ?? UNKNOWN_TEXT;
     const meta = getKindMeta(node.kind);
     const deg = filtered.visibleDegree[node.index] || 0;
-    tooltipBody.textContent = `${meta.label} · ${node.scope ?? UNKNOWN_TEXT} · 使用 ${formatCount(node.hitsUsed)} · 连接 ${deg}`;
+    tooltipBody.textContent = `${getCategoryMeta(node.category).shortLabel} · ${meta.label} · 使用 ${formatCount(node.hitsUsed)} · 连接 ${deg}`;
     tooltip.classList.remove('wmg-hidden');
   }
 
   function hideTooltip() {
     tooltip.classList.add('wmg-hidden');
+  }
+
+  function applyDatePreset(days) {
+    const anchor = graph.asOf ?? clockNow();
+    const fromMs = anchor - (days - 1) * DAY_MS;
+    const fromKey = toDateKey(fromMs) || '';
+    const toKey = toDateKey(anchor) || '';
+    dateFromInput.value = fromKey;
+    dateToInput.value = toKey;
+    filterState.dateFrom = fromKey;
+    filterState.dateTo = toKey;
+    onFilterChanged(false);
   }
 
   // ── 事件绑定 ──
@@ -1140,8 +1390,22 @@ export function mount(container, snapshot, options = {}) {
     }
   });
 
+  for (const [cat, btn] of categoryButtons.entries()) {
+    listen(btn, 'click', () => {
+      filterState.category = cat;
+      onFilterChanged(true);
+    });
+  }
+  listen(usedOnlyBtn, 'click', () => {
+    filterState.usedOnly = !filterState.usedOnly;
+    onFilterChanged(true);
+  });
+
   listen(mobileSelDetailBtn, 'click', () => setMobilePane('detail'));
-  listen(mobileSelFocusBtn, 'click', () => focusOneHop());
+  listen(mobileSelFocusBtn, 'click', () => {
+    setMobilePane('map');
+    focusOneHop();
+  });
   listen(mobileSelClearBtn, 'click', () => {
     selectionHistory = [];
     clearSelectionState(filterState);
@@ -1169,6 +1433,13 @@ export function mount(container, snapshot, options = {}) {
   listen(searchInput, 'input', () => {
     filterState.search = searchInput.value;
     onFilterChanged(true);
+  });
+
+  listen(clearSearchBtn, 'click', () => {
+    searchInput.value = '';
+    filterState.search = '';
+    onFilterChanged(true);
+    if (typeof searchInput.focus === 'function') searchInput.focus();
   });
 
   listen(personOnlyBtn, 'click', () => {
@@ -1211,6 +1482,16 @@ export function mount(container, snapshot, options = {}) {
     onFilterChanged(false);
   });
 
+  listen(preset7Btn, 'click', () => applyDatePreset(7));
+  listen(preset30Btn, 'click', () => applyDatePreset(30));
+  listen(presetAllDateBtn, 'click', () => {
+    dateFromInput.value = '';
+    dateToInput.value = '';
+    filterState.dateFrom = '';
+    filterState.dateTo = '';
+    onFilterChanged(false);
+  });
+
   listen(unknownDateCheck, 'change', () => {
     filterState.includeUnknownDate = Boolean(unknownDateCheck.checked);
     onFilterChanged(false);
@@ -1219,6 +1500,8 @@ export function mount(container, snapshot, options = {}) {
   listen(resetFilterBtn, 'click', () => {
     stopTimelinePlay();
     filterState.search = '';
+    filterState.category = 'all';
+    filterState.usedOnly = false;
     filterState.kinds = new Set([...VALID_KINDS, 'unknown']);
     filterState.scope = ALL_SCOPES_KEY;
     filterState.personOnly = false;
@@ -1234,9 +1517,11 @@ export function mount(container, snapshot, options = {}) {
     unknownDateCheck.checked = false;
     sortSelect.value = 'default';
     scopeSelect.value = ALL_SCOPES_KEY;
+    lastPersonPickerSig = '';
     rebuildKindButtons();
     recomputeBaseTimeline();
     onFilterChanged(false);
+    renderer.fitBounds(layout.bounds);
   });
 
   listen(listbox, 'scroll', () => {
@@ -1288,13 +1573,9 @@ export function mount(container, snapshot, options = {}) {
     const step = Math.max(0, Math.min(count, Math.round(stepValue)));
     timelineStepIndex = step;
     filterState.timelineMaxAt = null;
-    if (step === count) {
-      filterState.timelineCutoffExclusive = null;
-    } else if (step === 0) {
-      filterState.timelineCutoffExclusive = timelineData.buckets[0].startAt;
-    } else {
-      filterState.timelineCutoffExclusive = timelineData.buckets[step - 1].endExclusive;
-    }
+    if (step === count) filterState.timelineCutoffExclusive = null;
+    else if (step === 0) filterState.timelineCutoffExclusive = timelineData.buckets[0].startAt;
+    else filterState.timelineCutoffExclusive = timelineData.buckets[step - 1].endExclusive;
     timelineSlider.value = String(step);
     updateTimelineReadout();
     if (!fromPlay) stopTimelinePlay();
@@ -1304,13 +1585,10 @@ export function mount(container, snapshot, options = {}) {
     refreshView();
   }
 
-  listen(timelineSlider, 'input', () => {
-    applyTimelineStep(Number(timelineSlider.value), false);
-  });
-
-  listen(timelineResetBtn, 'click', () => {
-    applyTimelineStep(timelineData.buckets.length, false);
-  });
+  listen(timelineSlider, 'input', () => applyTimelineStep(Number(timelineSlider.value), false));
+  listen(timelineResetBtn, 'click', () => applyTimelineStep(timelineData.buckets.length, false));
+  listen(stepPrevBtn, 'click', () => applyTimelineStep(timelineStepIndex - 1, false));
+  listen(stepNextBtn, 'click', () => applyTimelineStep(timelineStepIndex + 1, false));
 
   listen(playBtn, 'click', () => {
     if (timelineTimer !== null) {
@@ -1319,9 +1597,7 @@ export function mount(container, snapshot, options = {}) {
     }
     const count = timelineData.buckets.length;
     if (count === 0) return;
-    if (timelineStepIndex >= count) {
-      timelineStepIndex = 0;
-    }
+    if (timelineStepIndex >= count) applyTimelineStep(1, true);
     playBtn.textContent = '暂停';
     timelineTimer = setInterval(() => {
       if (destroyed) {
@@ -1334,9 +1610,7 @@ export function mount(container, snapshot, options = {}) {
         return;
       }
       applyTimelineStep(next, true);
-      if (next >= count) {
-        stopTimelinePlay();
-      }
+      if (next >= count) stopTimelinePlay();
     }, TIMELINE_STEP_MS);
   });
 
@@ -1454,16 +1728,23 @@ export function mount(container, snapshot, options = {}) {
       const idx = pickNodeAtScreen(pt.x, pt.y, ev.pointerType);
       if (idx >= 0) {
         selectNode(graph.nodes[idx].id, false, true);
-      } else {
-        selectionHistory = [];
-        clearSelectionState(filterState);
-        refreshView();
+        return;
       }
+      // 聚簇模式下点击聚合气泡直接放大下钻
+      const cluster = renderer.pickClusterAtScreen(pt.x, pt.y);
+      if (cluster && cluster.count > 1) {
+        renderer.zoomAt(2.1, pt.x, pt.y);
+        return;
+      }
+      selectionHistory = [];
+      clearSelectionState(filterState);
+      refreshView();
     }
   }
 
   listen(canvas, 'pointerup', onPointerFinish);
   listen(canvas, 'pointercancel', onPointerFinish);
+  listen(canvas, 'lostpointercapture', onPointerFinish);
   listen(canvas, 'pointerleave', () => {
     if (filterState.hoveredId !== null) {
       filterState.hoveredId = null;
@@ -1505,12 +1786,16 @@ export function mount(container, snapshot, options = {}) {
     } else if (key === 'f' || key === 'F') {
       if (focus) focusOneHop();
     } else if (key === 'ArrowLeft') {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
       renderer.panBy(48, 0);
     } else if (key === 'ArrowRight') {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
       renderer.panBy(-48, 0);
     } else if (key === 'ArrowUp') {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
       renderer.panBy(0, 48);
     } else if (key === 'ArrowDown') {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
       renderer.panBy(0, -48);
     } else if (key === 'Escape') {
       selectionHistory = [];
@@ -1535,7 +1820,6 @@ export function mount(container, snapshot, options = {}) {
   }
 
   // 初次渲染
-  void clockNow;
   rebuildKindButtons();
   rebuildScopeOptions();
   recomputeBaseTimeline();
@@ -1551,6 +1835,10 @@ export function mount(container, snapshot, options = {}) {
         ? graph.nodeById.get(filterState.selectedId) || null
         : null;
       selectionHistory = [];
+      filterState.timelineCutoffExclusive = null;
+      filterState.timelineMaxAt = null;
+      listbox.scrollTop = 0;
+      lastPersonPickerSig = '';
       graph = normalizeSnapshot(nextSnapshot);
       layout = computeGalaxyLayout(graph);
       spatial = buildSpatialIndex(graph, layout);
@@ -1561,11 +1849,10 @@ export function mount(container, snapshot, options = {}) {
       // 匿名成员编号绝不跨快照合并或保留选中态
       const reconciled = reconcileSelectionAfterUpdate(prevSelectedNode, filtered.visibleIdSet);
       filterState.selectedId = reconciled.selectedId;
-      if (reconciled.cleared) {
-        filterState.activeListIndex = -1;
-      }
+      if (reconciled.cleared) filterState.activeListIndex = -1;
       filterState.hoveredId = null;
       hideTooltip();
+      syncCanvasSize();
       renderer.fitBounds(layout.bounds);
       refreshView();
     },
@@ -1585,9 +1872,7 @@ export function mount(container, snapshot, options = {}) {
       }
       renderer.destroy();
       activePointers.clear();
-      if (root.parentNode) {
-        root.parentNode.removeChild(root);
-      }
+      if (root.parentNode) root.parentNode.removeChild(root);
       if (mountedControllers.get(container) === controller) {
         mountedControllers.delete(container);
       }

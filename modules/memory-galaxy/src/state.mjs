@@ -16,6 +16,8 @@ export function createInitialFilterState() {
     search: '',
     kinds: new Set([...VALID_KINDS, 'unknown']),
     scope: ALL_SCOPES_KEY,
+    category: 'all',
+    usedOnly: false,
     personOnly: false,
     sortBy: 'default',
     displayMetric: 'hitsUsed',
@@ -67,8 +69,12 @@ export function reconcileSelectionAfterUpdate(prevSelectedNode, visibleIdSet) {
   return { selectedId: null, cleared: true, reason: 'missing-in-next-snapshot' };
 }
 
-function passesNonTimeFilters(node, query, kinds, scope, personOnly) {
+function passesNonTimeFilters(node, query, kinds, scope, personOnly, category = 'all', usedOnly = false) {
   if (personOnly && node.kind !== 'person') return false;
+  if (category && category !== 'all' && node.category !== category) return false;
+  if (usedOnly && !(node.hitsUsed !== null && node.hitsUsed > 0) && !(node.toolUsed !== null && node.toolUsed > 0)) {
+    return false;
+  }
   if (kinds && !kinds.has(node.kind)) return false;
   if (scope !== ALL_SCOPES_KEY && node.scopeKey !== scope) return false;
   if (query.length > 0 && !node.searchBlob.includes(query)) return false;
@@ -88,9 +94,11 @@ export function computeBaseVisibleMask(graph, filterState) {
   const kinds = filterState.kinds instanceof Set ? filterState.kinds : null;
   const scope = typeof filterState.scope === 'string' ? filterState.scope : ALL_SCOPES_KEY;
   const personOnly = Boolean(filterState.personOnly);
+  const category = typeof filterState.category === 'string' ? filterState.category : 'all';
+  const usedOnly = Boolean(filterState.usedOnly);
 
   for (let i = 0; i < n; i += 1) {
-    if (passesNonTimeFilters(graph.nodes[i], query, kinds, scope, personOnly)) {
+    if (passesNonTimeFilters(graph.nodes[i], query, kinds, scope, personOnly, category, usedOnly)) {
       mask[i] = 1;
     }
   }
@@ -128,6 +136,8 @@ export function applyFilters(graph, filterState) {
   const kinds = filterState.kinds instanceof Set ? filterState.kinds : null;
   const scope = typeof filterState.scope === 'string' ? filterState.scope : ALL_SCOPES_KEY;
   const personOnly = Boolean(filterState.personOnly);
+  const category = typeof filterState.category === 'string' ? filterState.category : 'all';
+  const usedOnly = Boolean(filterState.usedOnly);
 
   const fromMs = parseDateKeyStart(filterState.dateFrom);
   const toExclusiveMs = parseDateKeyEndExclusive(filterState.dateTo);
@@ -157,7 +167,7 @@ export function applyFilters(graph, filterState) {
 
   for (let i = 0; i < n; i += 1) {
     const node = graph.nodes[i];
-    if (!passesNonTimeFilters(node, query, kinds, scope, personOnly)) continue;
+    if (!passesNonTimeFilters(node, query, kinds, scope, personOnly, category, usedOnly)) continue;
 
     if (requireDateMatch) {
       if (node.createdAt === null) {
@@ -271,6 +281,10 @@ export function getSelectionFocus(graph, visibleIdSet, selectedId) {
   const edgeIndexSet = new Set();
   const neighborKindCounts = {};
   const relations = [];
+  const personNeighbors = [];
+  const memoryNeighbors = [];
+  const seenNeighbors = new Set();
+  let usedNeighborCount = 0;
 
   for (let i = 0; i < incident.length; i += 1) {
     const edgeIndex = incident[i];
@@ -282,17 +296,24 @@ export function getSelectionFocus(graph, visibleIdSet, selectedId) {
 
     if (!neighborIdSet.has(other.id)) {
       neighborKindCounts[other.kind] = (neighborKindCounts[other.kind] || 0) + 1;
+      if (other.usageState === 'used') usedNeighborCount += 1;
     }
     neighborIdSet.add(other.id);
     neighborIndexSet.add(otherIndex);
     edgeIndexSet.add(edgeIndex);
-    relations.push({
+    const rel = {
       edgeIndex,
       direction: isOutgoing ? 'out' : 'in',
       neighbor: other,
       kind: edge.kind,
       strength: edge.strength,
-    });
+    };
+    relations.push(rel);
+    if (!seenNeighbors.has(other.id)) {
+      seenNeighbors.add(other.id);
+      if (other.category === 'person_hub') personNeighbors.push(rel);
+      else memoryNeighbors.push(rel);
+    }
   }
 
   relations.sort((a, b) => {
@@ -308,6 +329,9 @@ export function getSelectionFocus(graph, visibleIdSet, selectedId) {
     neighborIndexSet,
     edgeIndexSet,
     neighborKindCounts,
+    personNeighbors,
+    memoryNeighbors,
+    usedNeighborCount,
     relations,
   };
 }
