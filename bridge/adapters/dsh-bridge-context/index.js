@@ -70,6 +70,30 @@ export const defaults = {
   },
 };
 
+export function formatSessionTitle(chatId, chatName = '', nowMs = Date.now()) {
+  const cst = new Date((Math.floor(nowMs / 1000) + 28800) * 1000);
+  const mmdd = `${String(cst.getUTCMonth() + 1).padStart(2, '0')}${String(cst.getUTCDate()).padStart(2, '0')}`;
+  const cleanName = (raw) => String(raw ?? '')
+    .replace(/^(?:群\s*[·•]\s*\d{4})$/, '')
+    .replace(/^[\s【】\[\]()（）《》「」『』·•.,，。:：_-]+/, '')
+    .replace(/\s+/g, '')
+    .trim();
+  const head2 = (raw, fallback) => {
+    const c = cleanName(raw);
+    if (!c) return fallback;
+    const chars = Array.from(c);
+    return chars.slice(0, 2).join('') || fallback;
+  };
+  const cid = String(chatId || '');
+  if (cid.startsWith('group:')) return `${head2(chatName, '群聊')}${mmdd}`;
+  if (cid.startsWith('private:')) return `${head2(chatName, '私聊')}${mmdd}`;
+  if (cid === 'bili:owner' || cid === 'bili:chat') return `B私${mmdd}`;
+  if (cid.startsWith('bili:peer:')) return `B客${mmdd}`;
+  if (cid === 'bili:live') return `B播${mmdd}`;
+  if (cid === 'bili:public' || cid === 'bili:comment') return `B评${mmdd}`;
+  return `${head2(chatName, '会话')}${mmdd}`;
+}
+
 export function parseChatIdFromSessionId(sessionId) {
   const sid = String(sessionId ?? '');
   const g = sid.match(/^onebot-group-(\d+)(?:-|$)/);
@@ -448,6 +472,25 @@ export function apply(ctx, rawConfig = {}) {
     );
   }
 
+  const titledSessions = new Set();
+  const maybeRenameSession = (agent, chatId, chatName) => {
+    const session = agent?.session;
+    const sid = String(session?.id ?? '');
+    if (!session || !sid || titledSessions.has(sid)) return;
+    try {
+      const titleSvc = (typeof ctx.get === 'function' ? ctx.get('sessionTitle') : ctx.sessionTitle) ?? undefined;
+      if (!titleSvc || typeof titleSvc.rename !== 'function') return;
+      const snap = titleSvc.get?.(session);
+      if (snap) {
+        titledSessions.add(sid);
+        return;
+      }
+      const nextTitle = formatSessionTitle(chatId, chatName, Date.now());
+      titleSvc.rename(session, nextTitle);
+      titledSessions.add(sid);
+      if (titledSessions.size > 500) titledSessions.delete(titledSessions.values().next().value);
+    } catch { /* never block main turn flow */ }
+  };
   if (typeof ctx.on === 'function') {
     disposers.push(
       ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
@@ -519,6 +562,7 @@ export function apply(ctx, rawConfig = {}) {
           return decision; // Fail-open: bridge downtime never blocks replies
         }
         if (!data || signal?.aborted) return decision;
+        maybeRenameSession(agent, chatId, data.chatName || '');
 
         const effMid = incoming.mid || String(data.mid || '');
         const prepared = data.sections?.version===2;

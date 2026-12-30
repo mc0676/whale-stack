@@ -35,6 +35,61 @@ def targets(db,scope,changes):
         c['expected']=head[0] if head else 0
 
 
+def resolve_nick(db,scope,qq,cache=None):
+    key=(str(scope),str(qq))
+    if cache is not None and key in cache:
+        return cache[key]
+    nick=''
+    try:
+        row=db.execute(
+            f"SELECT nick FROM {sources(db)} WHERE chat_id=? AND CAST(user_id AS TEXT)=? AND nick IS NOT NULL AND trim(nick)<>'' ORDER BY seq DESC LIMIT 1",
+            key,
+        ).fetchone()
+        if row and row[0]:
+            cand=str(row[0]).strip().replace('\n',' ').replace('\r',' ')[:24]
+            if cand and not BLOCK.search(cand):
+                nick=cand
+    except sqlite3.Error:
+        nick=''
+    if cache is not None:
+        cache[key]=nick
+    return nick
+
+
+def format_actor_label(db,scope,qq,nick_cache=None):
+    q=str(qq or '').strip()
+    if not q:
+        return ''
+    nick=resolve_nick(db,scope,q,nick_cache)
+    return f"{nick}({q})" if nick else q
+
+
+def build_alias_map(evidence):
+    mapping={}
+    for e in evidence or ():
+        if not isinstance(e,dict):
+            continue
+        who=str(e.get('who') or '').strip()
+        qq=str(e.get('qq') or '').strip()
+        if re.fullmatch(r'P\d+',who) and qq:
+            mapping[who]=qq
+    return mapping
+
+
+def resolve_aliases(db,scope,text,evidence,*,anonymize_map=None,nick_cache=None):
+    out=str(text or '')
+    mapping=build_alias_map(evidence)
+    if not mapping or not out:
+        return out
+    for alias in sorted(mapping,key=len,reverse=True):
+        qq=mapping[alias]
+        repl=(str(anonymize_map[qq]) if (anonymize_map is not None and qq in anonymize_map)
+              else format_actor_label(db,scope,qq,nick_cache))
+        if repl:
+            out=re.sub(r'(?<![a-zA-Z0-9])'+re.escape(alias)+r'(?!\d)',repl,out)
+    return out
+
+
 def safe(db,scope,item):
     if not item.get('evidence'):
         return False
@@ -81,6 +136,7 @@ def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versio
     columns = {r[1] for r in db.execute('PRAGMA table_info(memories)')} if graph else set()
     usage=graph and db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_read_stats'").fetchone()
     more=False
+    nick_cache={}
     for ident,k,v,t,payload,active,stamp in db.execute(sql,(scope,key,key,kind,kind,versions_mode)):
         item=json.loads(payload)
         if person and person not in item['people']:
@@ -108,13 +164,16 @@ def timeline(db,scope,person='',topic='',key='',before=0,limit=10,kind='',versio
                 counts['hitsUsed']=(counts.get('hitsUsed') or 0)+(used or 0)
             entries.append(dict(kind=t,version=v,active=bool(active),topic=label,
                                 text=item['text'],people=item['people'],stamp=stamp,
+                                aliases=build_alias_map(item['evidence']),
                                 **counts))
             continue
         evidence=item['evidence']
+        resolved_text=resolve_aliases(db,scope,item['text'],evidence,nick_cache=nick_cache)
         entries.append(dict(id=ident,key=k,version=v,kind=t,active=bool(active),topic=label,
-                            text=item['text'],people=item['people'],stamp=stamp,manual=item.get('manual',False),
+                            text=resolved_text,people=item['people'],stamp=stamp,manual=item.get('manual',False),
                             occurred=max(e['ts'] for e in evidence),
-                            refs=[dict(mid=e['mid'],qq=e['qq'],alias=e['who']) for e in evidence]))
+                            refs=[dict(mid=e['mid'],qq=e['qq'],alias=e['who'],
+                                       nick=resolve_nick(db,scope,e['qq'],nick_cache)) for e in evidence]))
     return dict(total=count,entries=entries,next=entries[-1]['id'] if more and not graph else None)
 
 

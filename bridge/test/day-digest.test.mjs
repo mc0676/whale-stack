@@ -361,3 +361,28 @@ test('DayDigest Batch 2: 3-day retention, yesterday continuity, openLoops lifecy
     storage.close();
   }
 });
+
+test('DayDigest prompt explicitly preserves first-person 我 instead of rewriting to 对方', async () => {
+  const storage = new GatewayStorage(':memory:');
+  const baseMs = Date.parse('2026-12-30T15:00:00+08:00');
+  const baseSec = Math.floor(baseMs / 1000);
+  let capturedPrompt = '';
+  const digest = new DayDigest(storage, {
+    runLlm: async (req) => {
+      capturedPrompt = String(req.prompt || '');
+      return {
+        ok: true,
+        text: JSON.stringify({ summary: '我刚记了待办。', publicSummary: '', newLoops: [], closeIds: [] }),
+      };
+    },
+  });
+  try {
+    storage.recordMessage({ chatType: 'private', chatId: 'private:100000001', userId: '100000001', nick: '幻', isBot: false, triggered: true, messageId: 'm1', ts: baseSec, textSummary: '记一下', rawText: '记一下' });
+    storage.recordMessage({ chatType: 'private', chatId: 'private:100000001', userId: '999888777', nick: 'Bot', isBot: true, triggered: false, messageId: 'm2', ts: baseSec + 5, textSummary: '好，我记下了', rawText: '好，我记下了' });
+    await digest.refreshChat('private:100000001', { now: baseMs + 10_000, force: true });
+    assert.match(capturedPrompt, /保持第一人称“我”/);
+    assert.match(capturedPrompt, /绝不可把“我”改写成“对方”/);
+  } finally {
+    storage.close();
+  }
+});

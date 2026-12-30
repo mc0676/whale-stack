@@ -72,27 +72,42 @@ function servicePoints(bridge,now){
 }
 
 export function galaxySnapshot(page,now=Date.now()){
-  const nodes=[],edges=[],actors=new Map();
+  const nodes=[],edges=[],actors=new Map(),actorLabels=new Map();
   for(const x of page.entries){
     if(!x.active||!['person','event','impression'].includes(x.kind))continue;
     const id='m'+(nodes.length+1);
     const stamp=Date.parse(String(x.stamp).replace(' ','T')+'Z');
     const title={person:'人物记录',event:'事件',impression:'印象'}[x.kind];
-    nodes.push({id,kind:x.kind==='event'?'event':'person',scope:'长期记忆',
-      label:x.topic||title+' '+(nodes.length+1),summary:x.text,
-      sourceLabel:title+' v'+x.version+' · 查询返回 '+(metric(x.toolReads)??'未知')+' · 回答匹配 '+(metric(x.toolUsed)??'未知'),
-      createdAt:metric(stamp),lastUsedAt:metric(x.lastUsedAt),hitsRetrieved:metric(x.hitsRetrieved),
-      hitsInjected:metric(x.hitsInjected),hitsUsed:metric(x.hitsUsed)});
+    const newPersonNodes=[];
     for(const key of new Set((x.people||[]).map(String))){
       if(!key)continue;
       if(!actors.has(key)){
-        const person='p'+(actors.size+1);
+        const num=actors.size+1;
+        const person='p'+num;
+        const label='成员 '+num;
         actors.set(key,person);
-        nodes.push({id:person,kind:'person',scope:'长期记忆',label:'成员 '+actors.size,
+        actorLabels.set(key,label);
+        newPersonNodes.push({id:person,kind:'person',scope:'长期记忆',label,
           sourceLabel:'当前快照内匿名编号',createdAt:null});
       }
       edges.push({from:actors.get(key),to:id,kind:'关联人物',strength:null});
     }
+    let summary=String(x.text??'');
+    if(x.aliases && typeof x.aliases==='object'){
+      const keys=Object.keys(x.aliases).sort((a,b)=>b.length-a.length);
+      for(const alias of keys){
+        const qq=String(x.aliases[alias]??'');
+        const label=actorLabels.get(qq);
+        if(!label || !/^P\d+$/.test(alias))continue;
+        summary=summary.replace(new RegExp('(?<![A-Za-z0-9])'+alias+'(?!\\d)','g'),label);
+      }
+    }
+    nodes.push({id,kind:x.kind==='event'?'event':'person',scope:'长期记忆',
+      label:x.topic||title+' '+(nodes.length+1),summary,
+      sourceLabel:title+' v'+x.version+' · 查询返回 '+(metric(x.toolReads)??'未知')+' · 回答匹配 '+(metric(x.toolUsed)??'未知'),
+      createdAt:metric(stamp),lastUsedAt:metric(x.lastUsedAt),hitsRetrieved:metric(x.hitsRetrieved),
+      hitsInjected:metric(x.hitsInjected),hitsUsed:metric(x.hitsUsed)});
+    nodes.push(...newPersonNodes);
   }
   return {version:1,asOf:now,nodes,edges,total:page.total,count:page.entries.length};
 }

@@ -841,7 +841,18 @@ export class WhaleBridge {
               now: this.now(),
             })
             : null;
-          return send(200,{chatId,mid,nextSeq:Number(current.seq),traceId,sections,...(delivery?{delivery}:{})});
+          const chatTypeShort = chatId.startsWith('group:') ? 'group' : chatId.startsWith('private:') ? 'private' : 'bili';
+          const chatTargetId = chatId.split(':').slice(1).join(':');
+          let chatName = '';
+          try {
+            const targetNames = parseTargetNames(this.runtimePaths?.groupsPath);
+            if (chatTypeShort === 'group') {
+              chatName = targetNames.groups[chatId] || this.control.label({ type: 'group', id: chatId }) || '';
+            } else if (chatTypeShort === 'private') {
+              chatName = this.control.label({ type: 'private', id: chatId }) || targetNames.privates[chatId] || '';
+            }
+          } catch { chatName = ''; }
+          return send(200,{chatId,chatName,mid,nextSeq:Number(current.seq),traceId,sections,...(delivery?{delivery}:{})});
         }
         return send(200, data);
       }
@@ -3582,12 +3593,16 @@ export class WhaleBridge {
     }
 
     const windowMs = Number(pm.windowMs ?? 8_000);
+    const detail = extractPokeSuffix(msg, this.botQQ);
 
     const entry = this.pokePending.get(chatId);
     if (entry) {
       entry.count += 1;
       entry.users.add(userId);
       entry.lastUserId = userId;
+      if (detail && !entry.details.includes(detail) && entry.details.length < 2) {
+        entry.details.push(detail);
+      }
       if (entry.timer) clearTimeout(entry.timer);
     } else {
       this.pokePending.set(chatId, {
@@ -3596,6 +3611,7 @@ export class WhaleBridge {
         kind,
         groupId,
         lastUserId: userId,
+        details: detail ? [detail] : [],
         timer: null,
       });
     }
@@ -3610,7 +3626,8 @@ export class WhaleBridge {
     if (!entry) return;
     this.pokePending.delete(chatId);
 
-    const text = entry.count > 1 ? `[戳一戳×${entry.count}]` : '[戳一戳]';
+    const suffix = entry.details?.length ? `：${entry.details.join(' / ')}` : '';
+    const text = entry.count > 1 ? `[戳一戳×${entry.count}${suffix}]` : `[戳一戳${suffix}]`;
     const segments = [{ type: 'text', data: { text } }];
     if (entry.kind === 'group' && this.botQQ) {
       segments.push({ type: 'at', data: { qq: this.botQQ } });
@@ -3732,6 +3749,48 @@ export function outboundText(message) {
     .map((s) => s.data.text)
     .join('')
     .trim();
+}
+
+export function extractPokeSuffix(msg, botQQ = '') {
+  const clean = (s) => String(s ?? '').replace(/[\r\n\t\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const clip = (s) => {
+    const chars = Array.from(clean(s));
+    return chars.length > 40 ? chars.slice(0, 40).join('') : chars.join('');
+  };
+  if (!msg || typeof msg !== 'object') return '';
+  const rawInfo = Array.isArray(msg.raw_info) ? msg.raw_info : [];
+  if (rawInfo.length > 0) {
+    const parts = [];
+    let seenAction = false;
+    const bot = String(botQQ ?? '');
+    for (let i = 0; i < rawInfo.length; i += 1) {
+      const seg = rawInfo[i];
+      if (!seg || typeof seg !== 'object') continue;
+      const t = String(seg.type ?? '');
+      if (t === 'img') continue;
+      if (t === 'qq') {
+        const uid = String(seg.uid ?? seg.qq ?? '');
+        const hasLaterText = rawInfo.slice(i + 1).some((x) => x && x.type !== 'qq' && x.type !== 'img' && clean(x.txt));
+        if (seenAction && hasLaterText && (!bot || uid === bot)) {
+          parts.push('我');
+        }
+        continue;
+      }
+      const txt = clean(seg.txt);
+      if (txt) {
+        parts.push(txt);
+        seenAction = true;
+      }
+    }
+    const joined = clip(parts.join(''));
+    if (joined) return joined;
+  }
+  const action = clean(msg.action);
+  const suffix = clean(msg.suffix);
+  if (action && suffix) return clip(`${action}我${suffix}`);
+  if (suffix) return clip(suffix);
+  if (action && action !== '戳了戳') return clip(action);
+  return '';
 }
 
 export function cleanOutboundMessage(message) {

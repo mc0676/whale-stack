@@ -4,6 +4,32 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 import { readBudget } from './budget-view.mjs';
 import { auditSqliteReadOnly } from './delivery-audit.mjs';
+import { logicalDayKey, logicalDayStart, isCommandText } from './shared-utils.mjs';
+import { stripBoundaryLeakage } from './filters.mjs';
+
+const QZONE_SECRET_RE = /(?:密钥|密码|验证码|私钥|邀请码|token|secret|api[_-]?key|bearer\s+\S+|https?:\/\/\S*(?:token|key|sign|ticket)=|1[3-9]\d{9}|[A-Za-z0-9_-]{28,})/i;
+
+function fmtCstHHMM(tsSec) {
+  const d = new Date((Number(tsSec) + 28800) * 1000);
+  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+}
+
+function fmtCstDateParts(tsSec) {
+  const d = new Date((Number(tsSec) + 28800) * 1000);
+  const y = String(d.getUTCFullYear());
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return { logicalDate: `${y}${m}${day}`, mmdd: `${m}${day}` };
+}
+
+function sanitizeQzoneLine(text) {
+  let s = stripBoundaryLeakage(String(text ?? ''));
+  s = s.replace(/<内省>[\s\S]*?<\/内省>/g, '').replace(/<\/?内省>/g, '');
+  s = s.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').replace(/<\/?think(?:ing)?>/gi, '');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s || QZONE_SECRET_RE.test(s) || isCommandText(s)) return '';
+  return s.length > 180 ? s.slice(0, 180) + '…' : s;
+}
 
 /**
  * Extracted read-only, diagnostic, status, and explicit model-route HTTP handlers.
@@ -311,6 +337,97 @@ export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJs
       now,
     });
     send(200, report);
+    return true;
+  }
+
+  if (sub === '/qzone/daily-stream' && req.method === 'GET') {
+    const hasToken = Boolean(bridge.cfg.http?.accessToken || bridge.cfg.downstream?.accessToken);
+    if (!isLoopback && !hasToken) {
+      send(403, { error: 'loopback or token required' });
+      return true;
+    }
+    const rawMax = Number(url.searchParams.get('maxBytes') || 18000);
+    const maxBytes = Number.isFinite(rawMax) ? Math.min(40000, Math.max(2000, Math.floor(rawMax))) : 18000;
+    const now = bridge.now();
+    const nowSec = Math.floor(now / 1000);
+    const dk = logicalDayKey(nowSec);
+    const startSec = logicalDayStart(dk);
+    const { logicalDate, mmdd } = fmtCstDateParts(startSec + 14400);
+    const db = bridge.storage?.db;
+    if (!db) {
+      send(400, { error: 'storage unavailable' });
+      return true;
+    }
+    const names = parseTargetNames(bridge.runtimePaths?.groupsPath);
+    const labelFor = (cid) => {
+      if (cid === 'bili:owner' || cid === 'bili:chat') return 'B站私信(主人)';
+      if (cid.startsWith('bili:peer:')) return 'B站访客';
+      if (cid.startsWith('bili:')) return 'B站互动';
+      if (cid.startsWith('group:')) return names.groups[cid] || bridge.control?.label?.({ type: 'group', id: cid }) || '群聊';
+      if (cid.startsWith('private:')) return bridge.control?.label?.({ type: 'private', id: cid }) || names.privates[cid] || '私聊';
+      return '会话';
+    };
+
+    const digests = bridge.dayDigest?.listToday?.(now) || [];
+    const headerLines = [`# 今日记忆流（逻辑日 ${logicalDate}，04:00 CST 起）`];
+    let digestCount = 0;
+    for (const d of digests) {
+      const sum = sanitizeQzoneLine(d.summary);
+      if (!sum) continue;
+      digestCount += 1;
+      headerLines.push(`- [${labelFor(d.chat_id)}·便签] ${sum}`);
+    }
+
+    const hasRevoked = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whale_revoked'").get());
+    const revokedClause = hasRevoked
+      ? 'AND NOT EXISTS (SELECT 1 FROM whale_revoked rv WHERE rv.scope = m.chat_id AND rv.mid = m.message_id)'
+      : '';
+    const rows = db.prepare(`
+      SELECT m.chat_id, m.ts, m.nick, m.is_bot, m.raw_text
+      FROM messages m
+      WHERE m.ts >= ? ${revokedClause}
+        AND (m.chat_id LIKE 'group:%' OR m.chat_id LIKE 'private:%' OR m.chat_id LIKE 'bili:%')
+      ORDER BY m.ts DESC, m.seq DESC
+      LIMIT 600
+    `).all(startSec);
+
+    const kept = [];
+    const chats = new Set();
+    let usedBytes = Buffer.byteLength(headerLines.join('\n') + '\n\n', 'utf8');
+    for (const r of rows) {
+      const text = sanitizeQzoneLine(r.raw_text);
+      if (!text) continue;
+      const who = Number(r.is_bot) === 1 ? '我' : (String(r.nick || '').trim() || '对方');
+      const line = `[${fmtCstHHMM(r.ts)} ${who}] ${text}`;
+      const lineBytes = Buffer.byteLength(line + '\n', 'utf8');
+      if (usedBytes + lineBytes > maxBytes) break;
+      usedBytes += lineBytes;
+      kept.push({ chatId: r.chat_id, line });
+      chats.add(r.chat_id);
+    }
+    kept.reverse();
+
+    const byChat = new Map();
+    for (const item of kept) {
+      if (!byChat.has(item.chatId)) byChat.set(item.chatId, []);
+      byChat.get(item.chatId).push(item.line);
+    }
+    const bodyParts = [...headerLines];
+    for (const [cid, lines] of byChat) {
+      bodyParts.push('', `## ${labelFor(cid)}（${lines.length} 条）`, ...lines);
+    }
+    const streamText = bodyParts.join('\n');
+    send(200, {
+      ok: true,
+      dayKey: dk,
+      logicalDate,
+      mmdd,
+      chatCount: chats.size,
+      messageCount: kept.length,
+      digestCount,
+      hasActivity: kept.length > 0 || digestCount > 0,
+      streamText,
+    });
     return true;
   }
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from group_delta import pilot_owner, trusted_qqs, read_group
 from quote_index import QuoteIndex
 from verified_evidence import enable_sources, sources
+from memory_history import resolve_aliases, format_actor_label
 import read_stats
 
 TURN_BYTES = 2400
@@ -335,11 +336,8 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
                       kind='person' if op=='profile' else 'event',visible=visible)
         entries=[]
         for e in page['entries']:
-            label=e['topic'] or e['text'][:16]
-            if op=='profile':
-                label=e['text']
-                for ref in e['refs']:
-                    label=re.sub(r'(?<![a-zA-Z0-9])'+re.escape(ref['alias'])+r'(?!\d)',ref['qq'],label)
+            # timeline() 已按 evidence 还原昵称(QQ)；若仍含残留 P\d+ 兜底再处理
+            label=e['text'] if op=='profile' else (e['topic'] or e['text'][:16])
             if size(label)>120:
                 label=label.encode('utf8')[:117].decode('utf8','ignore')+'…'
             entry=[e['occurred'],label,e['refs'][0]['mid']]
@@ -368,12 +366,16 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
         exclusion=''
         if _is_trusted_private(scope) and db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_scoped'").fetchone():
             exclusion=" AND NOT EXISTS(SELECT 1 FROM whale_scoped WHERE legacy=memories.id)"
-        for mid,dt,cnt,cxt in db.execute("""SELECT id, substr(coalesce(created_at,''),1,10), content, coalesce(context,'')
+        mem_cols={r[1] for r in db.execute('PRAGMA table_info(memories)')}
+        has_actor_qq='actor_qq' in mem_cols
+        has_actor_nick='actor_nick' in mem_cols
+        extra_cols=(", coalesce(actor_qq,'')" if has_actor_qq else ", ''")+(", coalesce(actor_nick,'')" if has_actor_nick else ", ''")
+        for mid,dt,cnt,cxt,aqq,anick in db.execute("""SELECT id, substr(coalesce(created_at,''),1,10), content, coalesce(context,'')"""+extra_cols+"""
             FROM memories
             WHERE privacy IN (0,1) AND is_active=1 AND retired=0
               AND kind IN ('fact','preference','rule','note')
             """+exclusion+" ORDER BY id DESC"):
-            hay=(cnt or '')+' '+(cxt or '')
+            hay=(cnt or '')+' '+(cxt or '')+' '+str(aqq or '')+' '+str(anick or '')
             if phrase and phrase.casefold() not in hay.casefold():
                 continue
             if actor and actor not in hay:
@@ -382,6 +384,9 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
             if size(txt)>120:
                 txt=txt.encode('utf8')[:117].decode('utf8','ignore')+'…'
             entry={'summary':txt,'date':dt,'id':mid}
+            if aqq:
+                entry['qq']=str(aqq)
+                entry['who']=f"{anick}({aqq})" if anick else str(aqq)
             if size(encode(out+[entry]))>budget:
                 break
             out.append(entry)
@@ -405,9 +410,7 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
         evidence = record['evidence']
         if any(e['seq']>seq or allowed(scope,e['qq'],e['mid'],e['legacy']) is not True for e in evidence):
             continue
-        text = record['text']
-        for e in evidence:
-            text = re.sub(r'(?<![a-zA-Z0-9])'+re.escape(e['who'])+r'(?!\d)',e['qq'],text)
+        text = resolve_aliases(db,scope,record['text'],evidence)
         entry = {'summary':text,'refs':[e['mid'] for e in evidence]}
         if size(encode(out+[entry]))<=budget:
             out.append(entry)

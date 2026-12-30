@@ -52,7 +52,7 @@ def enable(src,db,scope):
     install_quotes(src)
     with versions.writer(src):
         columns={r[1] for r in src.execute('PRAGMA table_info(memories)')}
-        for col,datatype in [('origin_chat','TEXT'),('origin_seq','INTEGER')]:
+        for col,datatype in [('origin_chat','TEXT'),('origin_seq','INTEGER'),('actor_qq','TEXT'),('actor_nick','TEXT')]:
             if col not in columns:
                 src.execute(f'ALTER TABLE memories ADD COLUMN {col} {datatype}')
         src.execute("""CREATE TABLE IF NOT EXISTS whale_scoped(
@@ -89,7 +89,7 @@ def split_inbox(memory_path, items, meta):
                 continue
             if not seq or info['chat_id']!=scope:
                 raise ValueError('missing authenticated source')
-            row=src.execute("""SELECT seq,ts,message_id,user_id,chat_id,raw_text,is_admin,is_bot
+            row=src.execute("""SELECT seq,ts,message_id,user_id,nick,chat_id,raw_text,is_admin,is_bot
                 FROM g.messages WHERE chat_id=? AND seq=? AND chat_type='group'""",(scope,seq)).fetchone()
             if not row or str(row['user_id'])!=str(info['user_id']) or not row['message_id']:
                 raise ValueError('unresolved sender')
@@ -115,9 +115,17 @@ def split_inbox(memory_path, items, meta):
                         raise PermissionError('source changed')
                     legacy=previous['id']
                 else:
-                    legacy=src.execute("""INSERT INTO memories(content,kind,importance,created_at,source,
-                        is_active,privacy,origin_seq,origin_chat) VALUES(?,'ephemeral','normal',
-                        datetime(?,'unixepoch'),?,1,0,?,?)""",(text,row['ts'],source,seq,scope)).lastrowid
+                    mcols={r[1] for r in src.execute('PRAGMA table_info(memories)')}
+                    actor_qq=str(row['user_id'])
+                    actor_nick=str(row['nick'] or '').strip()[:24] if 'nick' in row.keys() else ''
+                    if 'actor_qq' in mcols and 'actor_nick' in mcols:
+                        legacy=src.execute("""INSERT INTO memories(content,kind,importance,created_at,source,
+                            is_active,privacy,origin_seq,origin_chat,actor_qq,actor_nick) VALUES(?,'ephemeral','normal',
+                            datetime(?,'unixepoch'),?,1,0,?,?,?,?)""",(text,row['ts'],source,seq,scope,actor_qq,actor_nick)).lastrowid
+                    else:
+                        legacy=src.execute("""INSERT INTO memories(content,kind,importance,created_at,source,
+                            is_active,privacy,origin_seq,origin_chat) VALUES(?,'ephemeral','normal',
+                            datetime(?,'unixepoch'),?,1,0,?,?)""",(text,row['ts'],source,seq,scope)).lastrowid
                 # AFTER INSERT guards may have classified this row as private.
                 public=src.execute("""SELECT 1 FROM memories WHERE id=? AND privacy=0
                     AND is_active=1 AND retired=0 AND source=?""",(legacy,source)).fetchone()
@@ -185,7 +193,7 @@ def ingest_private(src,db,scope):
     install_quotes(src)
     with versions.writer(src):
         columns={r[1] for r in src.execute('PRAGMA table_info(memories)')}
-        for col,datatype in [('origin_chat','TEXT'),('origin_seq','INTEGER')]:
+        for col,datatype in [('origin_chat','TEXT'),('origin_seq','INTEGER'),('actor_qq','TEXT'),('actor_nick','TEXT')]:
             if col not in columns:
                 src.execute(f'ALTER TABLE memories ADD COLUMN {col} {datatype}')
         src.execute("""CREATE TABLE IF NOT EXISTS whale_scoped(
