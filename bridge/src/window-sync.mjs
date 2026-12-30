@@ -219,6 +219,9 @@ export class WindowSync {
     this.clockSkewGraceSec = Math.max(0, Math.min(60, Number.isFinite(Number(clockSkewGraceSec)) ? Number(clockSkewGraceSec) : DEFAULT_CLOCK_SKEW_GRACE_SEC));
     this.pending = new Map();
     this.ackedTraces = new Set();
+    this.lastPrepared = new Map();
+    this.fairnessState = new Map();
+    this.oversizedNotified = new Map();
     this.lastPrunedTs = 0;
 
     this.db.exec(`
@@ -389,6 +392,40 @@ export class WindowSync {
     return this.revokeSeq(s, row.seq);
   }
 
+  _setBounded(map, key, val, limit = 256) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > limit) map.delete(map.keys().next().value);
+  }
+
+  _prepKey(bot, identity, sid, currentSeq, generation) {
+    return `${String(bot)}\0${String(identity)}\0${String(sid)}\0${Number(currentSeq)}\0${Number(generation) || 0}`;
+  }
+
+  _winKey(bot, identity, sid, generation) {
+    return `${String(bot)}\0${String(identity)}\0${String(sid)}\0${Number(generation) || 0}`;
+  }
+
+  _clearOversizedForPriorGens(bot, identity, sid, currentGen) {
+    const prefix = `${String(bot)}\0${String(identity)}\0${String(sid)}\0`;
+    for (const k of [...this.oversizedNotified.keys()]) {
+      if (!k.startsWith(prefix)) continue;
+      const g = Number(k.slice(prefix.length));
+      if (Number.isFinite(g) && g < currentGen) this.oversizedNotified.delete(k);
+    }
+    for (const k of [...this.fairnessState.keys()]) {
+      if (!k.startsWith(prefix)) continue;
+      const g = Number(k.slice(prefix.length));
+      if (Number.isFinite(g) && g < currentGen) this.fairnessState.delete(k);
+    }
+  }
+
+  peekPreparedQuoteSeq({ bot, windowInfo, sid, currentSeq } = {}) {
+    if (!windowInfo || !sid || !NUMERIC_ID_RE.test(String(bot ?? ''))) return 0;
+    const key = this._prepKey(bot, windowInfo.identity, sid, currentSeq, windowInfo.generation);
+    return Number(this.lastPrepared.get(key)?.directQuoteSeq || 0);
+  }
+
   revokeSeq(scope, seq) {
     const n = Number(seq);
     if (!scope || !Number.isSafeInteger(n)) return 0;
@@ -400,6 +437,15 @@ export class WindowSync {
     if (hasPart) extra += this.db.prepare('DELETE FROM whale_participation WHERE chat = ? AND seq = ?').run(s, n).changes;
     const hasTargets = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whale_day_targets'").get();
     if (hasTargets) extra += this.db.prepare('DELETE FROM whale_day_targets WHERE chat = ? AND seq = ?').run(s, n).changes;
+    const sigPrefix = `${s}:`;
+    for (const sub of this.oversizedNotified.values()) {
+      for (const sig of [...sub.keys()]) {
+        if (!sig.startsWith(sigPrefix)) continue;
+        const m = sig.slice(sigPrefix.length).match(/^(\d+)-(\d+):/);
+        if (m && n >= Number(m[1]) && n <= Number(m[2])) sub.delete(sig);
+      }
+    }
+    this.lastPrepared.clear();
     return d1.changes + d2.changes + extra;
   }
 
@@ -482,6 +528,7 @@ export class WindowSync {
     const mergedSet = new Set((Array.isArray(mergedSeqs) ? mergedSeqs : []).map(Number).filter(Number.isSafeInteger));
     const ph = windowInfo.scopeChats.map(() => '?').join(',');
     const useLegacySeen = windowInfo.generation === 0 && !windowInfo.compacted;
+    const checkPrevGen = windowInfo.generation > 0;
     const effectiveFresh = callerFresh === null
       ? (windowInfo.mode === 'new_window' || windowInfo.mode === 'compacted_window')
       : Boolean(callerFresh);
@@ -493,6 +540,11 @@ export class WindowSync {
         wt.source_sid, wt.turn_id, wt.confirmed AS wt_confirmed,
         p.sent AS p_sent,
         ws.seq AS ws_seen,
+        ${checkPrevGen ? `EXISTS(
+          SELECT 1 FROM whale_window_seen ws_prev
+          WHERE ws_prev.bot = ? AND ws_prev.identity = ? AND ws_prev.sid = ?
+            AND ws_prev.generation < ? AND ws_prev.seq = m.seq
+        )` : '0'} AS seen_prev_gen,
         ${useLegacySeen ? 'legacy_ws.seq' : 'NULL'} AS legacy_seen
       FROM messages m
       LEFT JOIN whale_window_turns wt ON wt.bot = ? AND wt.chat_id = m.chat_id AND wt.seq = m.seq
@@ -507,6 +559,7 @@ export class WindowSync {
         AND rv.mid IS NULL
       ORDER BY m.seq ASC
     `).all(
+      ...(checkPrevGen ? [String(bot), windowInfo.identity, String(sid), windowInfo.generation] : []),
       String(bot),
       String(bot),
       String(bot), windowInfo.identity, String(sid), windowInfo.generation,
@@ -526,7 +579,7 @@ export class WindowSync {
         if (r.chat_id === current.chat_id) directQuoteSeq = seq;
         continue;
       }
-      if (windowInfo.mode === 'return_window' || windowInfo.mode === 'continue_window') {
+      if (windowInfo.mode === 'return_window' || windowInfo.mode === 'continue_window' || windowInfo.mode === 'compacted_window') {
         if (windowInfo.floorSeq > 0 && seq < windowInfo.floorSeq) continue;
       }
       const isBot = r.is_bot === 1;
@@ -564,23 +617,35 @@ export class WindowSync {
         source_sid: String(r.source_sid || ''),
         turn_id: String(r.turn_id || ''),
         seen,
+        seenPrevGen: Boolean(r.seen_prev_gen),
         fields: [timeStr, speaker, cleanText],
         line,
         lineBytes: bytes(line) + 1,
       });
     }
 
+    const winKey = this._winKey(bot, windowInfo.identity, sid, windowInfo.generation);
+    const notifiedMap = this.oversizedNotified.get(winKey);
     const allExchanges = buildExchanges(filteredRows);
     const unseenExchanges = allExchanges
       .map((ex) => {
         const unseenMsgs = ex.messages.filter((m) => !m.seen);
         if (!unseenMsgs.length) return null;
+        const unseenBytes = unseenMsgs.reduce((sum, m) => sum + m.lineBytes, 0);
+        const unseenFirstSeq = unseenMsgs[0].seq;
+        const unseenLastSeq = unseenMsgs[unseenMsgs.length - 1].seq;
+        const neverSeen = unseenMsgs.some((m) => !m.seenPrevGen);
+        const isGap = windowInfo.mode !== 'new_window' && windowInfo.lastAckSeq > 0 && unseenLastSeq < windowInfo.lastAckSeq;
+        const sig = `${ex.chatId}:${unseenFirstSeq}-${unseenLastSeq}:${unseenBytes}`;
         return {
           ...ex,
           unseenMsgs,
-          unseenBytes: unseenMsgs.reduce((sum, m) => sum + m.lineBytes, 0),
-          unseenFirstSeq: unseenMsgs[0].seq,
-          unseenLastSeq: unseenMsgs[unseenMsgs.length - 1].seq,
+          unseenBytes,
+          unseenFirstSeq,
+          unseenLastSeq,
+          neverSeen,
+          isGap,
+          sig,
         };
       })
       .filter(Boolean);
@@ -590,81 +655,213 @@ export class WindowSync {
     const makeNotice = (omitted) =>
       `[跨窗口提示] 另有 ${omitted} 组较早未同步问答${digestAvailable ? '，可结合摘要或' : '，可用'} whale_recent_chat 回查`;
 
+    const isAlreadyNotifiedOversized = (ex) =>
+      ex.unseenBytes > cap && (notifiedMap?.get(ex.sig) ?? 0) >= cap;
+
+    const prevTurnServedNewerOverGap = (oldestWaitingGap) => {
+      if (windowInfo.mode === 'new_window' || windowInfo.lastAckSeq <= 0 || !oldestWaitingGap) return false;
+      const fState = this.fairnessState.get(winKey);
+      if (fState && fState.lastAckSeq === windowInfo.lastAckSeq) {
+        return fState.lastSyncMode === 'newest_only';
+      }
+      // Restart fallback using existing SQLite tables only
+      const row = this.db.prepare(`
+        SELECT ws.seq
+        FROM whale_window_seen ws
+        LEFT JOIN whale_window_turns wt
+          ON wt.bot = ws.bot AND wt.chat_id IN (${ph}) AND wt.seq = ws.seq
+        WHERE ws.bot = ? AND ws.identity = ? AND ws.sid = ? AND ws.generation = ?
+          AND ws.seq < ?
+          AND NOT (wt.source_sid = ? AND wt.role = 'assistant' AND ws.stamp = wt.stamp)
+          AND NOT (wt.source_sid = ? AND wt.turn_id != '' AND wt.turn_id = COALESCE((
+            SELECT t2.turn_id FROM whale_window_turns t2
+            WHERE t2.bot = ws.bot AND t2.chat_id = ? AND t2.seq = ?
+            LIMIT 1
+          ), ''))
+        ORDER BY ws.rowid DESC
+        LIMIT 1
+      `).get(
+        ...windowInfo.scopeChats,
+        String(bot), windowInfo.identity, String(sid), windowInfo.generation,
+        windowInfo.lastAckSeq,
+        String(sid),
+        String(sid),
+        String(current.chat_id), windowInfo.lastAckSeq,
+      );
+      return Boolean(row && Number(row.seq) > oldestWaitingGap.unseenLastSeq);
+    };
+
     let selected = [];
     let omittedExchanges = 0;
     let usedBytes = 0;
     let degradeReason = '';
     let fallbackItems = [];
     let noticeItem = null;
+    let noticeSuppressed = false;
+    let allOmittedAlreadyNotified = false;
+    let oversizedToNotify = [];
+    let fittableExchanges = [];
 
     const totalAllBytes = unseenExchanges.reduce((sum, ex) => sum + ex.unseenBytes, 0);
     if (candidateExchanges > 0 && cap > 0) {
       if (totalAllBytes <= cap) {
         selected = unseenExchanges.slice();
+        fittableExchanges = unseenExchanges.slice();
         usedBytes = totalAllBytes;
       } else {
-        // Reserve room for worst-case pending notice so we never exceed cap
-        const maxNoticeBytes = bytes(makeNotice(candidateExchanges)) + 1;
-        let left = Math.max(0, cap - maxNoticeBytes);
-        const prioritized = unseenExchanges.slice().sort(
-          (a, b) => Number(b.isComplete) - Number(a.isComplete) || b.unseenLastSeq - a.unseenLastSeq
-        );
-        for (const ex of prioritized) {
-          if (ex.unseenBytes <= left) {
-            selected.push(ex);
-            left -= ex.unseenBytes;
+        const fittable = unseenExchanges.filter((ex) => ex.unseenBytes <= cap);
+        fittableExchanges = fittable;
+        const oversized = unseenExchanges.filter((ex) => ex.unseenBytes > cap);
+        const unnotifiedOversized = oversized.filter((ex) => !isAlreadyNotifiedOversized(ex));
+
+        const pickWithBudget = (budget) => {
+          const pool = fittable.filter((ex) => ex.unseenBytes <= budget);
+          if (!pool.length) return [];
+          if (windowInfo.mode === 'new_window') {
+            const out = [];
+            let left = budget;
+            const ordered = pool.slice().sort(
+              (a, b) => Number(b.isComplete) - Number(a.isComplete) || b.unseenLastSeq - a.unseenLastSeq
+            );
+            for (const ex of ordered) {
+              if (ex.unseenBytes <= left) {
+                out.push(ex);
+                left -= ex.unseenBytes;
+              }
+            }
+            return out;
           }
+
+          const byNewest = pool.slice().sort(
+            (a, b) => Number(b.isComplete) - Number(a.isComplete) || b.unseenLastSeq - a.unseenLastSeq
+          );
+          const byOldestGap = pool.slice().sort(
+            (a, b) =>
+              Number(b.neverSeen) - Number(a.neverSeen) ||
+              Number(b.isGap) - Number(a.isGap) ||
+              Number(b.isComplete) - Number(a.isComplete) ||
+              a.unseenFirstSeq - b.unseenFirstSeq
+          );
+          const newest = byNewest[0];
+          const oldestWaitingGap = byOldestGap.find((ex) => ex.isGap && ex.neverSeen) || byOldestGap.find((ex) => ex.isGap) || null;
+          const gapFitsWithNewest = Boolean(
+            oldestWaitingGap && oldestWaitingGap !== newest && newest.unseenBytes + oldestWaitingGap.unseenBytes <= budget
+          );
+          const first = (!gapFitsWithNewest && oldestWaitingGap && oldestWaitingGap !== newest && prevTurnServedNewerOverGap(oldestWaitingGap))
+            ? oldestWaitingGap
+            : newest;
+
+          const out = [first];
+          const picked = new Set([first]);
+          let left = budget - first.unseenBytes;
+          let preferGap = first === newest;
+          while (true) {
+            const list = preferGap ? byOldestGap : byNewest;
+            let next = list.find((ex) => !picked.has(ex) && ex.unseenBytes <= left);
+            if (!next) {
+              const alt = preferGap ? byNewest : byOldestGap;
+              next = alt.find((ex) => !picked.has(ex) && ex.unseenBytes <= left);
+            }
+            if (!next) break;
+            out.push(next);
+            picked.add(next);
+            left -= next.unseenBytes;
+            preferGap = !preferGap;
+          }
+          return out;
+        };
+
+        const fittableTotal = fittable.reduce((sum, ex) => sum + ex.unseenBytes, 0);
+        const needNoticeReserve = fittableTotal > cap || unnotifiedOversized.length > 0;
+        const maxNoticeBytes = needNoticeReserve ? bytes(makeNotice(candidateExchanges)) + 1 : 0;
+        selected = pickWithBudget(Math.max(0, cap - maxNoticeBytes));
+        // Starvation guard: never let an oversized exchange's notice reserve block a fittable smaller exchange
+        if (selected.length === 0 && fittable.length > 0 && maxNoticeBytes > 0) {
+          selected = pickWithBudget(cap);
         }
-        omittedExchanges = candidateExchanges - selected.length;
+
+        const selectedSet = new Set(selected);
+        const omittedList = unseenExchanges.filter((ex) => !selectedSet.has(ex));
+        omittedExchanges = omittedList.length;
         usedBytes = selected.reduce((sum, ex) => sum + ex.unseenBytes, 0);
+        const unnotifiedOmitted = omittedList.filter((ex) => ex.unseenBytes <= cap || !isAlreadyNotifiedOversized(ex));
+        allOmittedAlreadyNotified = omittedExchanges > 0 && unnotifiedOmitted.length === 0;
+
         if (selected.length > 0 && omittedExchanges > 0) {
-          degradeReason = 'budget_overflow';
+          degradeReason = allOmittedAlreadyNotified ? 'oversized_notified' : 'budget_overflow';
         }
       }
 
       const selectedComplete = selected.filter((ex) => ex.isComplete).length;
-      if (selected.length === 0) {
-        degradeReason = 'no_complete_exchange_fits';
-        const target = unseenExchanges
-          .slice()
-          .sort((a, b) => Number(b.isComplete) - Number(a.isComplete) || b.unseenLastSeq - a.unseenLastSeq)[0];
-        const firstUser = target?.unseenMsgs.find((m) => !m.is_bot);
-        const firstBot = target?.unseenMsgs.find((m) => m.is_bot);
-        const noticeText = makeNotice(candidateExchanges);
-        const noticeBytes = bytes(noticeText) + 1;
+      const selectedSetForFallback = new Set(selected);
+      const omittedListForFallback = unseenExchanges.filter((ex) => !selectedSetForFallback.has(ex));
+      const unnotifiedOmitted = omittedListForFallback.filter((ex) => ex.unseenBytes <= cap || !isAlreadyNotifiedOversized(ex));
+      const unnotifiedOversized = omittedListForFallback.filter((ex) => ex.unseenBytes > cap && !isAlreadyNotifiedOversized(ex));
 
-        // If a single oversized Q&A has a user prompt that fits verbatim and a bot reply that can be excerpted,
-        // emit them non-ackably (zero seqs marked seen!) so neither text is lost silently.
-        if (firstUser && firstBot && firstUser.lineBytes <= cap) {
-          const userFit = { text: firstUser.line, excerpt: false };
-          const botRoom = cap - firstUser.lineBytes - (noticeBytes <= cap - firstUser.lineBytes ? noticeBytes : 0);
-          const botFit = fitRowVerbatimPrefix(firstBot.fields, botRoom - 1);
-          if (botFit) {
-            fallbackItems = [
-              {
-                seq: firstUser.seq,
-                text: userFit.text,
-                detail: true,
-                brief: false,
-                excerpt: false,
-                sync: true,
-                exchangeId: null,
-                ackable: false,
-              },
-              {
-                seq: firstBot.seq,
-                text: botFit.text,
-                detail: true,
-                brief: false,
-                excerpt: botFit.excerpt,
-                sync: true,
-                exchangeId: null,
-                ackable: false,
-              },
-            ];
-            usedBytes = firstUser.lineBytes + bytes(botFit.text) + 1;
-            omittedExchanges = candidateExchanges;
-            if (usedBytes + noticeBytes <= cap) {
+      if (selected.length === 0) {
+        if (allOmittedAlreadyNotified) {
+          degradeReason = 'oversized_notified';
+          noticeSuppressed = true;
+          usedBytes = 0;
+        } else {
+          degradeReason = 'no_complete_exchange_fits';
+          const targetPool = unnotifiedOmitted.length ? unnotifiedOmitted : unseenExchanges;
+          const target = targetPool
+            .slice()
+            .sort((a, b) => Number(b.isComplete) - Number(a.isComplete) || b.unseenLastSeq - a.unseenLastSeq)[0];
+          const firstUser = target?.unseenMsgs.find((m) => !m.is_bot);
+          const firstBot = target?.unseenMsgs.find((m) => m.is_bot);
+          const noticeText = makeNotice(candidateExchanges);
+          const noticeBytes = bytes(noticeText) + 1;
+
+          // If a single oversized Q&A has a user prompt that fits verbatim and a bot reply that can be excerpted,
+          // emit them non-ackably (zero seqs marked seen!) so neither text is lost silently.
+          if (firstUser && firstBot && firstUser.lineBytes <= cap) {
+            const userFit = { text: firstUser.line, excerpt: false };
+            const botRoom = cap - firstUser.lineBytes - (noticeBytes <= cap - firstUser.lineBytes ? noticeBytes : 0);
+            const botFit = fitRowVerbatimPrefix(firstBot.fields, botRoom - 1);
+            if (botFit) {
+              fallbackItems = [
+                {
+                  seq: firstUser.seq,
+                  text: userFit.text,
+                  detail: true,
+                  brief: false,
+                  excerpt: false,
+                  sync: true,
+                  exchangeId: null,
+                  ackable: false,
+                },
+                {
+                  seq: firstBot.seq,
+                  text: botFit.text,
+                  detail: true,
+                  brief: false,
+                  excerpt: botFit.excerpt,
+                  sync: true,
+                  exchangeId: null,
+                  ackable: false,
+                },
+              ];
+              usedBytes = firstUser.lineBytes + bytes(botFit.text) + 1;
+              omittedExchanges = candidateExchanges;
+              if (usedBytes + noticeBytes <= cap) {
+                noticeItem = {
+                  seq: null,
+                  text: noticeText,
+                  detail: false,
+                  brief: false,
+                  excerpt: false,
+                  sync: true,
+                  exchangeId: null,
+                  ackable: false,
+                };
+                usedBytes += noticeBytes;
+              }
+            }
+          }
+          if (!fallbackItems.length) {
+            if (noticeBytes <= cap) {
               noticeItem = {
                 seq: null,
                 text: noticeText,
@@ -675,12 +872,25 @@ export class WindowSync {
                 exchangeId: null,
                 ackable: false,
               };
-              usedBytes += noticeBytes;
+              usedBytes = noticeBytes;
+              omittedExchanges = candidateExchanges;
+            } else {
+              degradeReason = 'budget_exhausted';
+              omittedExchanges = candidateExchanges;
+              usedBytes = 0;
             }
           }
+          if ((noticeItem || fallbackItems.length) && unnotifiedOversized.length) {
+            oversizedToNotify = unnotifiedOversized.map((ex) => ({ sig: ex.sig, cap }));
+          }
         }
-        if (!fallbackItems.length) {
-          if (noticeBytes <= cap) {
+      } else if (omittedExchanges > 0) {
+        if (allOmittedAlreadyNotified) {
+          noticeSuppressed = true;
+        } else {
+          const noticeText = makeNotice(omittedExchanges);
+          const noticeBytes = bytes(noticeText) + 1;
+          if (usedBytes + noticeBytes <= cap) {
             noticeItem = {
               seq: null,
               text: noticeText,
@@ -691,29 +901,11 @@ export class WindowSync {
               exchangeId: null,
               ackable: false,
             };
-            usedBytes = noticeBytes;
-            omittedExchanges = candidateExchanges;
-          } else {
-            degradeReason = 'budget_exhausted';
-            omittedExchanges = candidateExchanges;
-            usedBytes = 0;
+            usedBytes += noticeBytes;
+            if (unnotifiedOversized.length) {
+              oversizedToNotify = unnotifiedOversized.map((ex) => ({ sig: ex.sig, cap }));
+            }
           }
-        }
-      } else if (omittedExchanges > 0) {
-        const noticeText = makeNotice(omittedExchanges);
-        const noticeBytes = bytes(noticeText) + 1;
-        if (usedBytes + noticeBytes <= cap) {
-          noticeItem = {
-            seq: null,
-            text: noticeText,
-            detail: false,
-            brief: false,
-            excerpt: false,
-            sync: true,
-            exchangeId: null,
-            ackable: false,
-          };
-          usedBytes += noticeBytes;
         }
       }
       void selectedComplete;
@@ -741,6 +933,32 @@ export class WindowSync {
     if (fallbackItems.length) items.push(...fallbackItems);
     if (noticeItem) items.push(noticeItem);
 
+    const fittableGapSeqs = new Set();
+    const fittableAllSeqs = new Set();
+    for (const ex of fittableExchanges) {
+      for (const m of ex.unseenMsgs) {
+        fittableAllSeqs.add(m.seq);
+        if (ex.isGap) fittableGapSeqs.add(m.seq);
+      }
+    }
+    const deliveredExSigs = new Map();
+    for (const ex of selected) {
+      for (const m of ex.unseenMsgs) deliveredExSigs.set(m.seq, ex.sig);
+    }
+    this._setBounded(
+      this.lastPrepared,
+      this._prepKey(bot, windowInfo.identity, sid, current.seq, windowInfo.generation),
+      {
+        directQuoteSeq: directQuoteSeq || 0,
+        fittableGapSeqs,
+        fittableAllSeqs,
+        oversizedToNotify,
+        capBytes: cap,
+        deliveredExSigs,
+      },
+      256,
+    );
+
     const selectedCompleteCount = selected.filter((ex) => ex.isComplete).length;
     const ackableCount = items.filter((it) => it.ackable && it.seq !== null).length;
 
@@ -760,6 +978,9 @@ export class WindowSync {
       fallbackExcerpt: fallbackItems.length > 0,
       degradeReason,
       digestReused: false,
+      noticeSuppressed,
+      suppressedOversizedExchanges: allOmittedAlreadyNotified ? omittedExchanges : 0,
+      fairGapPromoted: Boolean(selected.length > 0 && selected.some((ex) => ex.isGap) && windowInfo.mode !== 'new_window'),
     };
 
     windowInfo.directQuoteSeq = directQuoteSeq || 0;
@@ -789,7 +1010,30 @@ export class WindowSync {
     const ownSeqs = syntheticAnchor
       ? []
       : [...new Set([Number(current.seq), ...(mergedSeqs || []).map(Number)].filter(Number.isSafeInteger))];
-    const commitSeqs = [...new Set([...ownSeqs, ...(ackSeqs || []).map(Number)].filter(Number.isSafeInteger))];
+    const ackNums = [...new Set((ackSeqs || []).map(Number).filter(Number.isSafeInteger))];
+    const ackSet = new Set(ackNums);
+    const commitSeqs = [...new Set([...ownSeqs, ...ackNums])];
+    const prepMeta = this.lastPrepared.get(
+      this._prepKey(bot, windowInfo.identity, sid, current.seq, windowInfo.generation)
+    );
+    const didDeliverGap = prepMeta ? [...prepMeta.fittableGapSeqs].some((s) => ackSet.has(s)) : false;
+    const hasRemainingFittable = prepMeta
+      ? [...prepMeta.fittableAllSeqs].some((s) => !ackSet.has(s))
+      : (Number(omittedExchanges) > 0);
+    const syncOutcome = didDeliverGap
+      ? 'included_gap'
+      : (ackSet.size > 0 && hasRemainingFittable ? 'newest_only' : '');
+    const deliveredSigs = [];
+    if (prepMeta?.deliveredExSigs) {
+      const seenSig = new Set();
+      for (const s of ackNums) {
+        const sig = prepMeta.deliveredExSigs.get(s);
+        if (sig && !seenSig.has(sig)) {
+          seenSig.add(sig);
+          deliveredSigs.push(sig);
+        }
+      }
+    }
     this.pending.set(String(traceId), {
       traceId: String(traceId),
       bot: String(bot),
@@ -805,6 +1049,9 @@ export class WindowSync {
       stamp: Number(stamp ?? current.ts) || Math.floor(Date.now() / 1000),
       omittedExchanges: Number(omittedExchanges) || 0,
       earliestSelectedSeq: Number(earliestSelectedSeq) || 0,
+      syncOutcome,
+      oversizedToNotify: Array.isArray(prepMeta?.oversizedToNotify) ? prepMeta.oversizedToNotify : [],
+      deliveredSigs,
     });
     if (this.pending.size > 128) this.pending.delete(this.pending.keys().next().value);
     return true;
@@ -840,6 +1087,13 @@ export class WindowSync {
     const nowMs = Date.now();
     let applied = 0;
     let staleGeneration = false;
+    let committedGen = p.generation;
+    let committedLastAckSeq = p.currentSeq;
+
+    const hasMsgsAndRevoked = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").get() &&
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whale_revoked'").get()
+    );
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -853,13 +1107,16 @@ export class WindowSync {
         const isFirstAck = !existing || Number(existing.first_ack_at) === 0;
         const nextGen = Math.max(Number(existing?.generation ?? 0), p.generation);
         let nextFloorSeq = Number(existing?.created_seq ?? 0);
-        if (isFirstAck || p.compacted) {
+        // Only establish the initial historical boundary on first ack; never overwrite it on compaction/overflow.
+        if (isFirstAck) {
           if (p.omittedExchanges > 0 && p.earliestSelectedSeq > 0) {
             nextFloorSeq = p.earliestSelectedSeq;
           }
         }
         const firstAckAt = isFirstAck ? nowMs : Number(existing.first_ack_at);
         const lastAckSeq = Math.max(Number(existing?.last_ack_seq ?? 0), p.currentSeq);
+        committedGen = nextGen;
+        committedLastAckSeq = lastAckSeq;
 
         this.db.prepare(`
           INSERT INTO whale_window_state
@@ -874,6 +1131,14 @@ export class WindowSync {
             pending_compact = 0
         `).run(p.bot, p.identity, p.sid, nextGen, nextFloorSeq, firstAckAt, nowMs, lastAckSeq, Number(existing?.compacted_at ?? 0));
 
+        const isRevokedSeq = hasMsgsAndRevoked
+          ? this.db.prepare(`
+              SELECT 1 FROM messages m
+              INNER JOIN whale_revoked rv ON rv.scope = m.chat_id AND rv.mid = m.message_id
+              WHERE m.seq = ? LIMIT 1
+            `)
+          : null;
+
         const upsertTurn = this.db.prepare(`
           INSERT INTO whale_window_turns (bot, identity, chat_id, seq, role, source_sid, turn_id, stamp, confirmed)
           VALUES (?, ?, ?, ?, 'user', ?, ?, ?, 1)
@@ -883,6 +1148,7 @@ export class WindowSync {
             turn_id = excluded.turn_id
         `);
         for (const ownSeq of p.ownSeqs) {
+          if (isRevokedSeq?.get(ownSeq)) continue;
           upsertTurn.run(p.bot, p.identity, p.chatId, ownSeq, p.sid, p.traceId, p.stamp);
         }
 
@@ -890,6 +1156,7 @@ export class WindowSync {
           'INSERT OR IGNORE INTO whale_window_seen (bot, identity, sid, generation, seq, stamp) VALUES (?, ?, ?, ?, ?, ?)'
         );
         for (const s of p.commitSeqs) {
+          if (isRevokedSeq?.get(s)) continue;
           const info = insertSeen.run(p.bot, p.identity, p.sid, nextGen, s, p.stamp);
           applied += info.changes;
         }
@@ -901,6 +1168,37 @@ export class WindowSync {
     }
 
     if (staleGeneration) return { ok: true, staleGeneration: true, applied: 0 };
+    const winKey = this._winKey(p.bot, p.identity, p.sid, committedGen);
+    if (p.compacted) {
+      this._clearOversizedForPriorGens(p.bot, p.identity, p.sid, committedGen);
+    }
+    if (p.syncOutcome === 'newest_only' || p.syncOutcome === 'included_gap') {
+      this._setBounded(this.fairnessState, winKey, {
+        lastSyncMode: p.syncOutcome,
+        lastAckSeq: committedLastAckSeq,
+      }, 256);
+    }
+    if (p.oversizedToNotify?.length) {
+      let sub = this.oversizedNotified.get(winKey);
+      if (!sub) {
+        sub = new Map();
+        this._setBounded(this.oversizedNotified, winKey, sub, 256);
+      }
+      for (const { sig, cap } of p.oversizedToNotify) {
+        const prevCap = sub.get(sig) ?? 0;
+        if (cap > prevCap) {
+          if (sub.has(sig)) sub.delete(sig);
+          sub.set(sig, cap);
+        }
+        while (sub.size > 128) sub.delete(sub.keys().next().value);
+      }
+    }
+    if (p.deliveredSigs?.length) {
+      const sub = this.oversizedNotified.get(winKey);
+      if (sub) {
+        for (const sig of p.deliveredSigs) sub.delete(sig);
+      }
+    }
     this.pending.delete(tid);
     this.ackedTraces.add(tid);
     if (this.ackedTraces.size > 256) this.ackedTraces.delete(this.ackedTraces.values().next().value);

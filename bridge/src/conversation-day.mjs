@@ -350,9 +350,26 @@ export class ConversationDay {
   }
   stage(trace,bot,current,sid,seqs,today=[],meta={}){
     if(!trace||!sid||!number(bot))return
-    const nonAckable=new Set(today.filter(t=>t.ackable===false||t.seq===null||t.seq===undefined).map(t=>t.seq))
+    const seqSet=new Set((seqs||[]).filter(s=>s!==null&&s!==undefined).map(Number))
+    const nonAckable=new Set(today.filter(t=>t.ackable===false||(t.sync&&t.excerpt===true)||t.seq===null||t.seq===undefined).map(t=>t.seq))
+    // Enforce atomic exchange delivery: if any ackable seq in an exchangeId was omitted/truncated, do not mark the rest seen.
+    const exchangeGroups=new Map()
+    for(const t of today){
+      if(!t.sync||!t.exchangeId||t.ackable===false||t.excerpt===true||t.seq===null||t.seq===undefined)continue
+      let arr=exchangeGroups.get(t.exchangeId)
+      if(!arr){arr=[];exchangeGroups.set(t.exchangeId,arr)}
+      arr.push(Number(t.seq))
+    }
+    for(const groupSeqs of exchangeGroups.values()){
+      if(groupSeqs.some(s=>!seqSet.has(s))){
+        for(const s of groupSeqs)nonAckable.add(s)
+      }
+    }
     const ackableSeqs=(seqs||[]).filter(s=>s!==null&&s!==undefined&&!nonAckable.has(s))
-    const q=Number(meta.windowInfo?.directQuoteSeq)
+    let q=Number(meta.windowInfo?.directQuoteSeq)
+    if((!Number.isSafeInteger(q)||q<=0)&&meta.windowInfo){
+      q=this.windowSync.peekPreparedQuoteSeq({bot,windowInfo:meta.windowInfo,sid,currentSeq:current?.seq})
+    }
     const ackDirectQuote=Number.isSafeInteger(q)&&q>0&&meta.quoteClipped!==true&&meta.quoteMissing!==true
     const seen=new Set(meta.syntheticAnchor?ackableSeqs:[...ackableSeqs,current.seq])
     if(ackDirectQuote)seen.add(q)
@@ -361,7 +378,7 @@ export class ConversationDay {
     if(this.pending.size>128)this.pending.delete(this.pending.keys().next().value)
     if(meta.windowInfo){
       const ackSet=new Set(ackableSeqs)
-      const ackableSyncSeqs=today.filter(t=>t.sync&&t.ackable!==false&&t.seq!==null&&ackSet.has(t.seq)).map(t=>t.seq)
+      const ackableSyncSeqs=today.filter(t=>t.sync&&t.ackable!==false&&t.excerpt!==true&&t.seq!==null&&ackSet.has(t.seq)).map(t=>t.seq)
       const earliestSelectedSeq=ackableSyncSeqs.length?Math.min(...ackableSyncSeqs):0
       this.windowSync.stage({
         traceId:trace,
