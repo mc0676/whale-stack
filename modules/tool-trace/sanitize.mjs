@@ -15,6 +15,9 @@ const STATIC_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
 const TIMEOUT_ERROR_CODES = new Set([
   'ETIMEDOUT',
+  'ETIME',
+  'ESOCKETTIMEDOUT',
+  'ERR_TIMEOUT',
   'ABORT_TIMEOUT',
   'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_HEADERS_TIMEOUT',
@@ -25,6 +28,13 @@ const BLOCKED_ERROR_CODES = new Set([
   'EACCES',
   'EPERM',
   'ERR_BLOCKED',
+  'ERR_ACCESS_DENIED',
+]);
+
+const CANCELLED_ERROR_CODES = new Set([
+  'ABORT_ERR',
+  'ERR_ABORTED',
+  'ECANCELED',
 ]);
 
 export function isValidTs(v) {
@@ -75,7 +85,7 @@ export function classifyError(err) {
   const errName = typeof err.name === 'string' ? err.name : '';
   const errCode = typeof err.code === 'string' ? err.code : '';
 
-  if (errName === 'AbortError' || errCode === 'ABORT_ERR') {
+  if (errName === 'AbortError' || CANCELLED_ERROR_CODES.has(errCode)) {
     return ERROR_KINDS.CANCELLED;
   }
   if (errName === 'TimeoutError' || TIMEOUT_ERROR_CODES.has(errCode)) {

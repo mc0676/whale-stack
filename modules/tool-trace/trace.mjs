@@ -46,6 +46,7 @@ export function createToolTrace(options = {}) {
     duplicateStarts: 0,
     duplicateFinishes: 0,
     unknownFinishes: 0,
+    clockSkewFinishes: 0,
     emitErrors: 0,
     unobservable: 0,
   };
@@ -209,6 +210,11 @@ export function createToolTrace(options = {}) {
       finishedAt = safeNow();
     }
 
+    if (entry.startedAt !== null && finishedAt !== null && finishedAt < entry.startedAt) {
+      finishedAt = null;
+      counters.clockSkewFinishes += 1;
+    }
+
     return finalizeEntry(entry, state, finishedAt);
   }
 
@@ -254,6 +260,7 @@ export function createToolTrace(options = {}) {
       duplicateStarts: counters.duplicateStarts,
       duplicateFinishes: counters.duplicateFinishes,
       unknownFinishes: counters.unknownFinishes,
+      clockSkewFinishes: counters.clockSkewFinishes,
       emitErrors: counters.emitErrors,
       unobservable: counters.unobservable,
       pending: pending.size,
