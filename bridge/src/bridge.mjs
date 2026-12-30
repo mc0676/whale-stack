@@ -33,6 +33,7 @@ import { panelProxy, panelRequest, studioPage } from './operator-panels.mjs';
 import { SmallLlmClient } from './small-llm.mjs';
 import { WakePipeline } from './wake-pipeline.mjs';
 import { handleOperatorRoutes } from './http-routes.mjs';
+import { classifyOutboundRisk } from './delivery-audit-classifier.mjs';
 import {
   parseCommand,
   deriveSceneTag,
@@ -552,6 +553,7 @@ export class WhaleBridge {
         defaultModelCatalog: DEFAULT_MODEL_CATALOG,
         parseTargetNames,
         collectTargetUsage,
+        isLoopback,
       })) {
         return;
       }
@@ -1063,8 +1065,9 @@ export class WhaleBridge {
           return send(400, { error: 'valid chatId required' });
         }
         const now = this.now();
-        const text = String(body.text || '').trim();
-        if (!text) return send(200, { ok: true, skipped: true });
+        const rawText = String(body.text || '').trim();
+        if (!rawText) return send(200, { ok: true, skipped: true });
+        const chatType = chatId.startsWith('bili:') ? 'bili' : chatId.startsWith('group:') ? 'group' : 'private';
         const rawMid = String(body.messageId || '').trim();
         const msgKey = String(body.msgKey || '').trim();
         const dedupKey = String(body.dedupKey || '').trim();
@@ -1083,6 +1086,43 @@ export class WhaleBridge {
         const trace = rejected ? '' : (attr.trace || '');
         if (rejected) {
           this.logger.warn(`rejected conflicting/invalid attribution on /channel/outbound (${chatId}, reason=${rejectReason})`);
+          this.logger.audit({ chatId, action: 'attribution_rejected', reason: rejectReason });
+        }
+        // 统一出站净化：边界残留、内省块、思维过程标签与风险计数
+        let curText = rawText;
+        let chIntrospect = '';
+        if (this.cfg.behavior.outbound?.stripBoundaryLeakage !== false) {
+          const bRes = cleanOutboundMessage(curText);
+          if (bRes.changed) curText = typeof bRes.message === 'string' ? bRes.message : curText;
+        }
+        {
+          const ir = stripIntrospect(curText);
+          if (ir.changed) {
+            chIntrospect = ir.introspect || '';
+            curText = typeof ir.message === 'string' ? ir.message : curText;
+          }
+        }
+        if (chIntrospect) {
+          this.storage.recordIntrospect({ ts: now, chatId, sessionId: finalSid, text: chIntrospect });
+          if (!rejected && trace) this.control.setIntrospect(trace, chIntrospect);
+        }
+        {
+          const leak = sanitizeOutboundLeak(curText, { chatType });
+          if (leak.drop) {
+            this.logger.audit({ chatId, action: 'outbound_drop', dropReason: leak.reason, textLen: curText.length });
+            return send(200, { ok: true, skipped: true, dropped: true, dropReason: leak.reason });
+          }
+          if (leak.changed && typeof leak.message === 'string') curText = leak.message;
+        }
+        const text = curText.trim();
+        if (!text) {
+          const dropReason = chIntrospect ? 'silent_introspect' : 'empty_message';
+          this.logger.audit({ chatId, action: 'outbound_drop', dropReason, textLen: 0 });
+          return send(200, { ok: true, skipped: true, dropped: true, dropReason });
+        }
+        const risk = classifyOutboundRisk(text, { chatType });
+        if (risk.categories.length > 0) {
+          this.logger.warn(`outbound risk flagged on /channel/outbound (type=${chatType}, cats=${risk.categories.join(',')})`);
         }
         if (!rejected && trace && chatId.startsWith('bili:')) {
           const activeAuto = this.biliDelivery.hasActiveOrConfirmedAutoDelivery(trace);
@@ -1668,6 +1708,9 @@ export class WhaleBridge {
 
     const action = req?.action;
     const params = req?.params ?? {};
+    let sentChatId = '';
+    let sentTrace = '';
+    let sentEcho = null;
 
     if ((action === 'send_group_msg' || action === 'send_private_msg' || action === 'send_msg') && params.message !== undefined) {
       const inc = (k) => { if (this.counters) this.counters[k] = (this.counters[k] ?? 0) + 1; };
@@ -1711,8 +1754,8 @@ export class WhaleBridge {
           inc('outboundLeakDropped');
           if (chatId && introspect) {
             this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: '', text: introspect });
-            const dropTrace = this.control.outgoing(chatId, extractReplyId({ message: params.message }));
-            if (dropTrace) this.control.setIntrospect(dropTrace, introspect);
+            const dropTrace = this.control?.outgoing?.(chatId, extractReplyId({ message: params.message }));
+            if (dropTrace) this.control?.setIntrospect?.(dropTrace, introspect);
           }
           this.logger.warn(`dropped outbound ${leak.reason} (${chatId || action})`);
           this.logger.audit({ chatId, action: 'outbound_drop', dropReason: leak.reason, textLen: outboundText(params.message).length });
@@ -1737,6 +1780,8 @@ export class WhaleBridge {
         if ((!hasNonText && !plainAfter) || dots) {
           if (chatId && introspect) {
             this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: '', text: introspect });
+            const dropTrace = this.control?.outgoing?.(chatId, extractReplyId({ message: params.message }));
+            if (dropTrace) this.control?.setIntrospect?.(dropTrace, introspect);
           }
           const dropReason = dots
             ? 'tool_placeholder'
@@ -1803,9 +1848,12 @@ export class WhaleBridge {
       if (chatId) {
         const { full, summary } = summarizeSegments({ message: params.message });
         const outTrace = this.control.outgoing(chatId, extractReplyId({ message: params.message }));
+        sentChatId = chatId;
+        sentTrace = outTrace || '';
         if (req.echo !== undefined && req.echo !== null) {
+          sentEcho = String(req.echo);
           const candidate=this.attention.groups.get(chatId)?.focus?.candidate;
-          this.trackedOutbound.set(String(req.echo), { chatType, chatId, full, summary, cleaned: boundaryCleaned, cleanReasons, ts: this.now(),candidate,trace:outTrace });
+          this.trackedOutbound.set(sentEcho, { chatType, chatId, full, summary, cleaned: boundaryCleaned, cleanReasons, ts: this.now(),candidate,trace:outTrace });
           if (this.trackedOutbound.size > 300) {
             this.trackedOutbound.delete(this.trackedOutbound.keys().next().value);
           }
@@ -1853,7 +1901,15 @@ export class WhaleBridge {
 
     if (this.upstream && this.upstream.readyState === WebSocket.OPEN) {
       this.upstream.send(raw);
+      if (sentEcho === null && sentChatId && sentTrace) {
+        const tsNow = this.now();
+        this.control.result({ trace: sentTrace, chatId: sentChatId, ts: tsNow }, `no-echo-${tsNow}`, true);
+      }
     } else {
+      if (sentEcho !== null) this.trackedOutbound.delete(sentEcho);
+      if (sentChatId && sentTrace) {
+        this.control.result({ trace: sentTrace, chatId: sentChatId, ts: this.now() }, 'upstream-offline', false);
+      }
       this.logger.warn(`dropped outbound action ${action}: upstream offline`);
     }
   }
@@ -2761,7 +2817,11 @@ export class WhaleBridge {
           this.resolvePrimaryOwnerQQ() !== userId || (msg.sender?.user_id && String(msg.sender.user_id) !== userId)) return;
       this.counters.commandsHandled += 1;
       try {
-        this.camera ??= gatewayCamera(this, userId);
+        this.camera ??= gatewayCamera(this, userId, {
+          cleanOutboundMessage,
+          stripIntrospect,
+          sanitizeOutboundLeak,
+        });
         await this.camera.command(cameraAction);
       } catch {
         await this.sendDirectReply('private',chatId,'相机服务未配置。',{skipRecord:true});

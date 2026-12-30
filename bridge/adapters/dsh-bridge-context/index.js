@@ -199,14 +199,41 @@ export function apply(ctx, rawConfig = {}) {
     timeoutMs: cfg.biliDeliverTimeoutMs,
   });
   disposers.push(() => biliReply.dispose());
-  let observer,disposed=false;
+  let observer, disposed = false, obsFailed = false;
+  const pendingObs = [];
+  const pushPendingObs = (kind, args) => {
+    if (obsFailed || disposed || pendingObs.length >= 64) return;
+    pendingObs.push({ kind, args });
+  };
+  const emitObsEvent = (info, ev) => {
+    if (observer) {
+      try { observer.event(info, ev); } catch {}
+    } else {
+      pushPendingObs('event', [info, ev]);
+    }
+  };
+  const emitObsEnd = (info, outcome, session) => {
+    if (observer) {
+      try { observer.end(info, outcome, session); } catch {}
+    } else {
+      pushPendingObs('end', [info, outcome, session]);
+    }
+  };
   import('./tool-observer.mjs').then(({observeTools})=>{
-    if(!disposed)observer=observeTools(base,cfg.accessToken)
-  }).catch(()=>console.warn('[whale] observation module unavailable'));
-  disposers.push(()=>{disposed=true;observer?.close()});
+    if (disposed) { pendingObs.length = 0; return; }
+    observer = observeTools(base, cfg.accessToken);
+    const queued = pendingObs.splice(0, pendingObs.length);
+    for (const item of queued) {
+      try {
+        if (item.kind === 'event') observer.event(...item.args);
+        else if (item.kind === 'end') observer.end(...item.args);
+      } catch {}
+    }
+  }).catch(()=>{ obsFailed = true; pendingObs.length = 0; console.warn('[whale] observation module unavailable'); });
+  disposers.push(()=>{ disposed = true; pendingObs.length = 0; observer?.close(); });
   function close(info,outcome,session) {
     if(!info || live.get(info.sid)!==info)return
-    try{observer?.end(info,outcome,session)}catch{}
+    emitObsEnd(info,outcome,session)
     live.delete(info.sid)
     meter?.bind(info.sid,null)
     const {chatId,mid,traceId,silent}=info
@@ -218,7 +245,7 @@ export function apply(ctx, rawConfig = {}) {
   if(typeof ctx.on==='function')disposers.push(ctx.on('session/event',(session,event)=>{
     try{biliReply.onSessionEvent(session,event)}catch{}
     if(event?.type==='tool/call'||event?.type==='tool/result'){
-      try{observer?.event(live.get(session?.id),event)}catch{}
+      emitObsEvent(live.get(session?.id),event)
       return
     }
     if(session?.id && typeof event?.type==='string' && /^compaction\b|\/compact\b|session\/compact/i.test(event.type)){

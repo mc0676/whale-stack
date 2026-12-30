@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { WebSocket } from 'ws';
 import { readBudget } from './budget-view.mjs';
+import { auditSqliteReadOnly } from './delivery-audit.mjs';
 
 /**
  * Extracted read-only, diagnostic, status, and explicit model-route HTTP handlers.
@@ -9,7 +11,7 @@ import { readBudget } from './budget-view.mjs';
  * Note: reply-layer automatic small-model routing has been retired; /model-route only
  * serves explicit per-chat or global operator selections.
  */
-export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJsonBody, defaultModelCatalog, parseTargetNames, collectTargetUsage }) {
+export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJsonBody, defaultModelCatalog, parseTargetNames, collectTargetUsage, isLoopback = false }) {
   if (sub === '/status' && req.method === 'GET') {
     const dbStats = bridge.storage.stats();
     const mem = process.memoryUsage();
@@ -270,6 +272,45 @@ export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJs
     const traceId = url.searchParams.get('traceId') || '';
     const items = bridge.logger.tail({ type, lines, chatId, level, traceId });
     send(200, { type, count: items.length, items });
+    return true;
+  }
+
+  if (sub === '/audit/delivery' && req.method === 'GET') {
+    const hasToken = Boolean(bridge.cfg.http?.accessToken || bridge.cfg.downstream?.accessToken);
+    if (!isLoopback && !hasToken) {
+      send(403, { error: 'loopback or token required' });
+      return true;
+    }
+    const dbPath = bridge.cfg.storage?.dbPath;
+    if (!dbPath || dbPath === ':memory:') {
+      send(400, { error: 'sqlite db unavailable' });
+      return true;
+    }
+    const now = bridge.now();
+    const rawDays = url.searchParams.get('sinceDays');
+    let sinceMs = now - 86_400_000;
+    if (rawDays !== null && rawDays !== '') {
+      const parsedDays = Number(rawDays);
+      if (!Number.isFinite(parsedDays) || parsedDays < 0) {
+        send(400, { error: 'invalid sinceDays' });
+        return true;
+      }
+      if (parsedDays === 0) sinceMs = null;
+      else sinceMs = now - Math.min(30, Math.max(0.01, parsedDays)) * 86_400_000;
+    }
+    const rawSlow = Number(url.searchParams.get('slowMs') || 5000);
+    const slowMs = Number.isFinite(rawSlow) && rawSlow >= 1 ? Math.floor(rawSlow) : 5000;
+    const dataDir = path.dirname(dbPath);
+    const report = auditSqliteReadOnly({
+      gatewayDbPath: dbPath,
+      healthDbPath: path.join(dataDir, 'health-history.db'),
+      healthKeyPath: path.join(dataDir, 'health-history.key'),
+      auditLogDir: bridge.cfg.logging?.dir || '',
+      sinceMs,
+      slowMs,
+      now,
+    });
+    send(200, report);
     return true;
   }
 

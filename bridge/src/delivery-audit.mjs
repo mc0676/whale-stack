@@ -708,8 +708,26 @@ export function auditSqliteReadOnly({
   // 主动清空临时 text 字段引用
   for (const m of messages) m.text = '';
 
+  let oldestTurnAt = null;
+  let newestTurnAt = null;
+  for (const t of turns) {
+    const at = Number(t.at) || 0;
+    if (at <= 0) continue;
+    if (oldestTurnAt === null || at < oldestTurnAt) oldestTurnAt = at;
+    if (newestTurnAt === null || at > newestTurnAt) newestTurnAt = at;
+  }
+  const messagesBeforeTurnWindow = oldestTurnAt === null
+    ? 0
+    : messages.filter((m) => (Number(m.ts) || 0) > 0 && Number(m.ts) < oldestTurnAt - 60_000).length;
+
   return {
     ...report,
+    turnWindowCoverage: {
+      turnsCount: turns.length,
+      oldestTurnAt,
+      newestTurnAt,
+      messagesBeforeTurnWindow,
+    },
     inputs: {
       hasGatewayDb: Boolean(gatewayDbPath && fs.existsSync(gatewayDbPath)),
       hasHealthDb: Boolean(healthDbPath && fs.existsSync(healthDbPath)),

@@ -30,7 +30,14 @@ export async function shareVideo(bridge,body,closed=()=>false,build=buildVideoCa
   try {
     const result=await bridge.callUpstream(group?'send_group_msg':'send_private_msg',
       {[group?'group_id':'user_id']:Number(ctx.id),message});
-    if(result?.message_id!=null)return {status:'sent'};
+    if(result?.message_id!=null){
+      bridge.control?.result?.(
+        {trace:body.traceId,chatId:body.chatId,ts:typeof bridge.now==='function'?bridge.now():Date.now()},
+        String(result.message_id),
+        true,
+      );
+      return {status:'sent'};
+    }
   } catch {}
   return fail('submission_unconfirmed');
 }

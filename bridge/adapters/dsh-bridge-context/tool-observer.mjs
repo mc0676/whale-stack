@@ -24,7 +24,7 @@ export function observeTools(base,token,send=async body=>{
       if(!link)return;
       routing.delete(id);
       link.pending.delete(link.raw);
-      return send({traceId:link.traceId,call:id,name,state,startedAt,finishedAt});
+      return send({traceId:link.traceId,call:id,name,state,startedAt,finishedAt,...(link.retryOf?{retryOf:link.retryOf}:{})});
     }});
   const timer=setInterval(()=>trace.sweep(),60000);
   timer.unref();
@@ -38,10 +38,12 @@ export function observeTools(base,token,send=async body=>{
       if(!turn){turn={id:randomUUID(),seen:new Map(),pending:new Map()};turns.set(info,turn)}
       if(turn.seen.has(raw)||turn.seen.size>=1024)return;
       const id=randomUUID();
+      const rawRetry=typeof d.retryOf==='string'&&d.retryOf.trim()?d.retryOf.trim():'';
+      const retryOf=rawRetry&&turn.seen.has(rawRetry)?turn.seen.get(rawRetry):null;
       if(!trace.start({id,turnId:turn.id,name:d.name}).accepted){warn();return}
       turn.seen.set(raw,id);
       turn.pending.set(raw,id);
-      routing.set(id,{traceId:info.traceId,pending:turn.pending,raw});
+      routing.set(id,{traceId:info.traceId,pending:turn.pending,raw,retryOf});
     }else if(e.type==='tool/result'){
       const id=turn?.pending.get(raw);
       if(!id)return;

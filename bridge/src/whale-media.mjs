@@ -2,6 +2,33 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { stripBoundaryLeakage } from './filters.mjs';
+
+export function sanitizeMediaAnswer(raw, fallback = '', sanitizers = null) {
+  let msg = String(raw ?? '');
+  if (!msg.trim()) return fallback;
+  if (sanitizers?.cleanOutboundMessage) {
+    const res = sanitizers.cleanOutboundMessage(msg);
+    msg = typeof res.message === 'string' ? res.message : msg;
+  } else {
+    msg = stripBoundaryLeakage(msg);
+  }
+  if (sanitizers?.stripIntrospect) {
+    const ir = sanitizers.stripIntrospect(msg);
+    msg = typeof ir.message === 'string' ? ir.message : msg;
+  } else {
+    msg = msg.replace(/<内省>[\s\S]*?<\/内省>/g, '').replace(/<\/?内省>/g, '');
+  }
+  if (sanitizers?.sanitizeOutboundLeak) {
+    const leak = sanitizers.sanitizeOutboundLeak(msg, { chatType: 'private' });
+    if (leak.drop) return fallback;
+    msg = typeof leak.message === 'string' ? leak.message : msg;
+  } else {
+    msg = msg.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').replace(/<\/?think(?:ing)?>/gi, '');
+  }
+  const cleaned = msg.trim();
+  return cleaned || fallback;
+}
 
 export function cameraCommand(msg, prefix) {
   if (!prefix || msg.post_type !== 'message' || msg.message_type !== 'private') return;
@@ -87,8 +114,8 @@ export async function describe({jpeg,question,history=[]}, keyFile, signal, tran
 }
 
 export class CameraAdapter {
-  constructor({request, read, charge, send, allowed, audit, base}) {
-    Object.assign(this,{request,read,charge,send,allowed,audit,base});
+  constructor({request, read, charge, send, allowed, audit, base, sanitizers = null}) {
+    Object.assign(this,{request,read,charge,send,allowed,audit,base,sanitizers});
     this.serial=Promise.resolve();
   }
   command(action) {
@@ -133,8 +160,10 @@ export class CameraAdapter {
             result.limit=true;
             this.audit('quota');
           } else {
-            result.answer=await this.read(input,active);
-            result.ok=true;
+            const rawAns=await this.read(input,active);
+            const safeAns=sanitizeMediaAnswer(rawAns,'',this.sanitizers);
+            if(safeAns){result.answer=safeAns;result.ok=true;}
+            else{result.answer='这句没能回答，请再试一次。';result.ok=false;}
           }
         } catch {
           this.audit(active.aborted?'interrupted':'read_error');
@@ -158,9 +187,14 @@ export class CameraAdapter {
       let answer='';
       try {
         if (this.charge()) {
-          answer=await this.read(photo,signal);
-          text=(photo.jpeg?'相机':'语音')+' · '+answer;
-          this.audit('recognized');
+          const rawAns=await this.read(photo,signal);
+          answer=sanitizeMediaAnswer(rawAns,'',this.sanitizers);
+          if(answer){
+            text=(photo.jpeg?'相机':'语音')+' · '+answer;
+            this.audit('recognized');
+          }else{
+            this.audit('sanitized_empty');
+          }
         } else {
           text='相机与语音问答次数已达上限。';
           this.audit('quota');
@@ -185,14 +219,14 @@ export class CameraAdapter {
   }
 }
 
-export function gatewayCamera(bridge, uid) {
+export function gatewayCamera(bridge, uid, sanitizers = null) {
   const cfg = JSON.parse(fs.readFileSync('/etc/whale-media/bridge.json','utf8'));
   const base = new URL(cfg.base);
   if (base.protocol!=='https:' || !base.pathname.endsWith('/')) throw Error('media_origin');
   const allowed=()=>!bridge.closed && !bridge.cfg.behavior.dryRun &&
     bridge.cfg.behavior.adminUsers?.length===1 && bridge.resolvePrimaryOwnerQQ()===uid;
   return new CameraAdapter({
-    base:base.href,allowed,
+    base:base.href,allowed,sanitizers,
     request:(...args)=>control('/run/whale-media/control.sock',...args),
     charge:()=>reserve(path.join(path.dirname(bridge.cfg.storage.dbPath),'camera-usage.db')),
     read:(photo,signal)=>describe(photo,cfg.keyFile,signal,fetch,
