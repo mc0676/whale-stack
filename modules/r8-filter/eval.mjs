@@ -1,6 +1,7 @@
 import { adaptUnifiedInput } from './adapter.mjs';
 import { DECISIONS } from './constants.mjs';
 import { filterContent } from './filter.mjs';
+import { guardOutbound } from './outbound.mjs';
 import { reviewEvent } from './review.mjs';
 
 export function evaluateBatch(cases = []) {
@@ -33,6 +34,8 @@ export function evaluateBatch(cases = []) {
       result = filterContent(item.input);
     } else if (mode === 'unified') {
       result = adaptUnifiedInput(item.input, item.trustedContext);
+    } else if (mode === 'outbound') {
+      result = guardOutbound(item.input);
     } else {
       result = reviewEvent(item.input, item.targetDomain);
     }

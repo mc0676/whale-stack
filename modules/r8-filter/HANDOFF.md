@@ -4,30 +4,46 @@
 
 ## 1. 模块结构
 
-- `constants.mjs`：固定枚举（`CHANNELS`、`DECISIONS`、`TRUST_LEVELS`、`FACT_BOUNDARIES`、`REASON_CODES`、`LIMITS`、`SENSITIVE_KEYS`、`AUTHORITY_CLAIM_KEYS`）。
-- `contract.mjs`：信封校验、域三元组归一化、C0/DEL/C1/BiDi/孤立代理项与可见字符校验（`hasVisibleText`）及多媒体多描述归一化。
-- `rules.mjs`：离线规则检测（完整隔离键跨域判定、指令混入与 BiDi 欺骗、权限声明）。
-- `redact.mjs`：文本与嵌套结构化对象局部遮蔽、跨段拼接敏感区定位遮蔽（`redactCrossParts`）及跨域抽象提示生成。
-- `filter.mjs`：旧入口 `createCognitiveFilter(options)` / `filterContent(rawInput, options)`。
-- `review.mjs`：三模块联合验收纯离线接口 `reviewEvent(e, targetDomain)`。
-- `adapter.mjs`：面向 `qq`/`bili`/`web`/`tool_result` 的纯离线统一输入适配 `adaptUnifiedInput(rawPayload, trustedContext)`（仅采信 `trustedContext`，内容/引用/媒体自报域冲突保守阻断；分别校验分段文本、嵌套引用作者与各媒体描述；联合扫描跨段/跨字段拼接泄漏与注入，单段与汇总均不留敏感值；限制总长度上限）。
-- `eval.mjs`：批量风险召回与误伤评估 `evaluateBatch(cases)`（仅输出计数与枚举，不留原文）。
+- `constants.mjs` / `contract.mjs` / `rules.mjs` / `redact.mjs` / `filter.mjs`：旧入口 `createCognitiveFilter` / `filterContent` 与基础域隔离、可见性及跨段敏感扫描。
+- `review.mjs`：三模块联合验收接口 `reviewEvent(e, targetDomain)`。
+- `adapter.mjs`：面向 `qq`/`bili`/`web`/`tool_result` 的统一输入适配 `adaptUnifiedInput(rawPayload, trustedContext)`。
+- `outbound.mjs`：纯离线外发防护 `guardOutbound(input, options)` 与流式并发防护 `createOutboundGuard(options)`（内省标记嵌套剥离、全半角模型边界标签、异常堆栈与工具错误剥离、合法技术讨论与代码块保留、未判明片段暂留不抢发、坏尾/断流/超限保守阻断及并发回合隔离）。
+- `eval.mjs`：批量风险召回与误伤评估 `evaluateBatch(cases)`。
 - `index.mjs`：统一导出全部新旧接口。
-- `test/filter.test.mjs`、`test/review.test.mjs`、`test/unified.test.mjs`：纯抽象夹具离线单测。
 
-## 2. 离线验收结果
+## 2. 统一输入与外发防护用法
+
+```js
+import { adaptUnifiedInput, createOutboundGuard, guardOutbound } from './modules/r8-filter/index.mjs';
+
+// 1) 统一输入（来源与权限仅由调用方 trustedContext 提供）
+const inbound = adaptUnifiedInput(
+  { segments: [{ kind: 'text', text: '抽象文本' }], media: [{ kind: 'image', description: '图表描述' }] },
+  { platform: 'qq', eventId: 'evt-1', at: 1735689600000, sourceDomain: { kind: 'group_chat', domainId: 'd1', sessionId: 's1' } },
+);
+
+// 2) 多段外发防护
+const multiOut = guardOutbound({ parts: ['第一段回复', '第二段回复'] });
+
+// 3) 流式外发防护（隔离并发回合，坏尾/断流不抢发）
+const streamGuard = createOutboundGuard({ maxActiveTurns: 128, maxBufferChars: 32768 });
+const chunkRes = streamGuard.push('turn-1', '流式分块内容');
+const endRes = streamGuard.flush('turn-1'); // 异常中断调用 streamGuard.abort('turn-1')
+```
+
+## 3. 离线验收结果
 
 环境：Node `v24.16.0`（Windows PowerShell），纯抽象夹具。
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 22 | pass 22 | fail 0 | skipped 0`
+- 结果：`tests 27 | pass 27 | fail 0 | skipped 0`（约 313 ms）
 - 已覆盖：
-  - 旧入口（11 项）：四通道正常通过、完整隔离键防越域、单边缺 `sessionId`/`unknown` 保守阻断、跨域白名单防绕过、多描述媒体逐项校验、摘要/嵌套敏感键脱敏与异常降级。
-  - `reviewEvent`（6 项）：白名单冻结复制、缺失/非法/未知字段阻断、分隔符拼接碰撞与跨域阻断、元数据及正文隐私回归、40 组正常样本与 Emoji ZWJ/组合字符/多语言零误伤、纯 `U+200B`/零宽/控制字符/孤立代理项阻断。
-  - `adaptUnifiedInput` 与 `evaluateBatch`（5 项）：`qq`/`bili`/`web`/`tool_result` 仅采信可信上下文；`password=` + `DEMOFLAGabcdef1234` 等 2/3 段切分与跨字段拼接泄漏遮蔽、跨段注入阻断；`private_chat` 内 `quote.sourceDomain` 报同编号 `group_chat` 及媒体/嵌套引用域冲突保守阻断；正常分段零误伤、60 段性能 < 100 ms、超限降级及批量风险/误伤评估。
+  - 旧入口（11 项）与 `reviewEvent`（6 项）：四通道通过、完整隔离键防越域、白名单冻结复制、拼接碰撞阻断、零宽/控制字符阻断与多语言/Emoji 零误伤。
+  - `adaptUnifiedInput` 与 `evaluateBatch`（5 项）：`qq`/`bili`/`web`/`tool_result` 仅采信可信上下文、跨段/跨字段拼接秘密遮蔽、引用/媒体域冲突保守阻断、嵌套引用、60 段性能与超限降级。
+  - `guardOutbound` 与 `createOutboundGuard`（5 项）：全半角与嵌套 `<think>`/`<thought>`/`【思考过程】`、模型边界标签（`<|im_start|>`/`＜｜begin▁of▁sentence｜＞` 等）、JS/Python 异常堆栈与工具错误剥离、合法代码块与技术讨论保留、全字符切点流式暂留、断流 `abort` 丢弃坏尾、并发乱序回合隔离、回合数/缓冲区超限阻断及批量风险召回 `100%`/误伤 `0%` 评估。
 
-## 3. 剩余风险与未覆盖项
+## 4. 剩余风险与未覆盖项
 
-- **未接真实桥与宿主**：尚未接入 `bridge/` 或 DSH 宿主生命周期进行联合验收。
+- **未接真实桥与宿主**：尚未接入 `bridge/` 或 DSH 宿主生命周期进行联合验收，线上策略未做任何修改。
 - **未测真实历史样本**：仅基于离线抽象夹具验证，尚无服务器隔离副本上的真实 QQ 历史事件召回率/误伤率数据。
-- **规则边界**：提示注入与敏感字段依赖确定性正则/键名规则，对语义隐晦的间接注入、词内穿插零宽字符混淆或非标准自定义密钥前缀存在漏检风险。
+- **规则边界**：依赖确定性规则与深度计数扫描，对未列入清单的自定义推理标记名、语义隐晦的间接泄漏或极长跨块堆栈边界仍存在漏检风险。

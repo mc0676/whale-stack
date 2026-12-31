@@ -34,3 +34,5 @@ export { REVIEW_DOMAIN_KINDS, REVIEW_EVENT_VERSION, reviewEvent } from './review
 export { UNIFIED_PLATFORMS, adaptUnifiedInput } from './adapter.mjs';
 
 export { evaluateBatch } from './eval.mjs';
+
+export { createOutboundGuard, guardOutbound } from './outbound.mjs';

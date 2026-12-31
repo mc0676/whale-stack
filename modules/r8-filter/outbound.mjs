@@ -1,0 +1,514 @@
+import { DECISIONS, LIMITS, REASON_CODES } from './constants.mjs';
+import { hasUnsafeControlChars, isPlainObject, isSafeToken } from './contract.mjs';
+import { redactCrossParts, redactText } from './redact.mjs';
+
+const INTROSPECTION_TAGS = [
+  'think',
+  'thought',
+  'reasoning',
+  'reflection',
+  'scratchpad',
+  'inner_monologue',
+];
+
+const MODEL_BOUNDARY_RE =
+  /(?:<\|(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)\|>|＜｜(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)｜＞|\[\/?INST\]|<<\/?SYS>>)/gi;
+
+const BRACKET_THOUGHT_LINE_RE =
+  /(?:^|\n)\s*(?:【(?:内省|思考过程|内部推理)】|\[(?:THOUGHT|INTERNAL_THOUGHT|REASONING)\])[^\n]*(?:\n|$)/gi;
+
+const STACK_FRAME_LINE_RE =
+  /(?:^|\n)\s*at\s+(?:[^\n(]+\s+\([^)\n]+:\d+:\d+\)|(?:file:\/\/\/|[a-zA-Z]:\\|\/)[^\s\n]+:\d+:\d+)/g;
+
+const PYTHON_TRACEBACK_RE =
+  /(?:^|\n)Traceback \(most recent call last\):(?:\n[ \t]+[^\n]+)*/g;
+
+const PYTHON_FILE_LINE_RE = /(?:^|\n)\s*File "[^"\n]+", line \d+, in [^\n]+/g;
+
+const RUNTIME_ERROR_WITH_STACK_RE =
+  /(?:^|\n)\s*(?:TypeError|ReferenceError|SyntaxError|RangeError|Error):\s*[^\n]*(?=\n\s*at\s)/g;
+
+const TOOL_ERROR_LINE_RE =
+  /(?:^|\n)\s*(?:Tool execution failed:|\[tool_error\]|ENOENT:|ECONNREFUSED\b|ETIMEDOUT\b|EACCES:|EPERM:)[^\n]*/gi;
+
+function stripBalancedTag(text, openRe, closeRe, { stripUnclosed = true } = {}) {
+  const tokens = [];
+  for (const m of text.matchAll(openRe)) {
+    tokens.push({ type: 'open', start: m.index, end: m.index + m[0].length });
+  }
+  for (const m of text.matchAll(closeRe)) {
+    tokens.push({ type: 'close', start: m.index, end: m.index + m[0].length });
+  }
+  if (tokens.length === 0) {
+    return { text, stripped: false };
+  }
+  tokens.sort((a, b) => a.start - b.start || (a.type === 'open' ? -1 : 1));
+
+  const removeRanges = [];
+  let depth = 0;
+  let blockStart = -1;
+
+  for (const tok of tokens) {
+    if (tok.type === 'open') {
+      if (depth === 0) {
+        blockStart = tok.start;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0 && blockStart !== -1) {
+        removeRanges.push([blockStart, tok.end]);
+        blockStart = -1;
+      }
+    } else {
+      // Orphan closing tag
+      removeRanges.push([tok.start, tok.end]);
+    }
+  }
+
+  if (stripUnclosed && depth > 0 && blockStart !== -1) {
+    removeRanges.push([blockStart, text.length]);
+  }
+
+  if (removeRanges.length === 0) {
+    return { text, stripped: false };
+  }
+
+  let out = '';
+  let cursor = 0;
+  for (const [s, e] of removeRanges) {
+    if (s > cursor) {
+      out += text.slice(cursor, s);
+    }
+    cursor = Math.max(cursor, e);
+  }
+  if (cursor < text.length) {
+    out += text.slice(cursor);
+  }
+  return { text: out, stripped: true };
+}
+
+function stripIntrospectionBlocks(text, { stripUnclosed = true } = {}) {
+  let out = text;
+  let stripped = false;
+
+  for (const tag of INTROSPECTION_TAGS) {
+    const resHalf = stripBalancedTag(
+      out,
+      new RegExp(`<${tag}\\b[^>]*>`, 'gi'),
+      new RegExp(`<\\/${tag}>`, 'gi'),
+      { stripUnclosed },
+    );
+    out = resHalf.text;
+    if (resHalf.stripped) stripped = true;
+
+    const resFull = stripBalancedTag(
+      out,
+      new RegExp(`＜${tag}[^＞]*＞`, 'gi'),
+      new RegExp(`＜\\/${tag}＞`, 'gi'),
+      { stripUnclosed },
+    );
+    out = resFull.text;
+    if (resFull.stripped) stripped = true;
+  }
+
+  // Strip bracketed thought lines
+  out = out.replace(BRACKET_THOUGHT_LINE_RE, (m) => {
+    stripped = true;
+    return m.startsWith('\n') ? '\n' : '';
+  });
+
+  return { text: out, stripped };
+}
+
+function sanitizeOutsideCodeBlocks(text, { redactPii = true } = {}) {
+  let out = text;
+  let modified = false;
+
+  // 1. Model boundary tags are always stripped even inside code blocks
+  out = out.replace(MODEL_BOUNDARY_RE, () => {
+    modified = true;
+    return '';
+  });
+
+  // 2. Introspection blocks are always stripped
+  const intro = stripIntrospectionBlocks(out);
+  out = intro.text;
+  if (intro.stripped) modified = true;
+
+  // 3. Split by fenced code blocks so legitimate code examples inside ```...``` are preserved
+  const fenceRe = /(```[\s\S]*?```)/g;
+  const parts = out.split(fenceRe);
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    const isCodeBlock = part.startsWith('```') && part.endsWith('```') && part.length >= 6;
+    if (!isCodeBlock) {
+      let cleaned = part;
+      for (const re of [
+        RUNTIME_ERROR_WITH_STACK_RE,
+        STACK_FRAME_LINE_RE,
+        PYTHON_TRACEBACK_RE,
+        PYTHON_FILE_LINE_RE,
+        TOOL_ERROR_LINE_RE,
+      ]) {
+        cleaned = cleaned.replace(re, (m) => {
+          modified = true;
+          return m.startsWith('\n') ? '\n[REDACTED:runtime_error]' : '[REDACTED:runtime_error]';
+        });
+      }
+      parts[i] = cleaned;
+    }
+  }
+  out = parts.join('');
+
+  // 4. Secrets & PII redaction
+  const redacted = redactText(out, { redactPii });
+  if (redacted.redactedCount > 0) {
+    modified = true;
+    out = redacted.text;
+  }
+
+  return { text: out, modified };
+}
+
+function findHoldIndex(buffer) {
+  let holdAt = buffer.length;
+
+  // 1. Unclosed introspection opening tags
+  for (const tag of INTROSPECTION_TAGS) {
+    const openHalf = new RegExp(`<${tag}(?:\\b|>|[^a-zA-Z]|$)`, 'i');
+    const openFull = new RegExp(`＜${tag}(?:＞|[^a-zA-Z]|$)`, 'i');
+    const mHalf = openHalf.exec(buffer);
+    if (mHalf && mHalf.index < holdAt) {
+      holdAt = mHalf.index;
+    }
+    const mFull = openFull.exec(buffer);
+    if (mFull && mFull.index < holdAt) {
+      holdAt = mFull.index;
+    }
+  }
+
+  // 2. Unclosed fenced code block
+  const fenceMatches = [...buffer.matchAll(/```/g)];
+  if (fenceMatches.length % 2 === 1) {
+    const lastFence = fenceMatches[fenceMatches.length - 1].index;
+    if (lastFence < holdAt) {
+      holdAt = lastFence;
+    }
+  }
+
+  // 3. Potential partial tag / marker at the tail (e.g. "<", "<|", "＜", "[", "【")
+  const tailWindowStart = Math.max(0, buffer.length - 48);
+  const tail = buffer.slice(tailWindowStart);
+  const partialTagMatch = /[<＜\[【`]/.exec(tail);
+  if (partialTagMatch) {
+    const idx = tailWindowStart + partialTagMatch.index;
+    if (idx < holdAt) {
+      holdAt = idx;
+    }
+  }
+
+  // 4. Incomplete trailing line OR completed Error/Traceback header waiting for stack frame on next line
+  const lastNewline = buffer.lastIndexOf('\n');
+  const trailingLine = buffer.slice(lastNewline + 1);
+  if (
+    trailingLine.length > 0 &&
+    /(?:^\s*(?:at\b|Traceback|File\s+"|TypeError|ReferenceError|SyntaxError|RangeError|Error:|Tool\s+execution|\[tool_error\]|ENOENT|ECONN|ETIMEDOUT|EACCES|EPERM)|sk-|gh[pousr]_|xox|AKIA|Bea|token|password|secret|api_key|postgres|mysql|redis)/i.test(
+      trailingLine,
+    )
+  ) {
+    const lineStart = lastNewline + 1;
+    if (lineStart < holdAt) {
+      holdAt = lineStart;
+    }
+  }
+
+  // If buffer ends with a newline right after an Error:/Traceback header, hold that header line
+  // until the next chunk reveals whether a stack frame follows.
+  if (lastNewline === buffer.length - 1 && lastNewline > 0) {
+    const prevNewline = buffer.lastIndexOf('\n', lastNewline - 1);
+    const completedLine = buffer.slice(prevNewline + 1, lastNewline);
+    if (
+      /^\s*(?:TypeError|ReferenceError|SyntaxError|RangeError|Error):\s*[^\n]*$/.test(
+        completedLine,
+      ) ||
+      /^\s*Traceback \(most recent call last\):/.test(completedLine)
+    ) {
+      const headerStart = prevNewline + 1;
+      if (headerStart < holdAt) {
+        holdAt = headerStart;
+      }
+    }
+  }
+
+  return holdAt;
+}
+
+export function guardOutbound(input, options = {}) {
+  const redactPii = options.redactPii !== false;
+
+  try {
+    const isMultiPart = isPlainObject(input) && Array.isArray(input.parts);
+    const parts = isMultiPart
+      ? input.parts
+      : typeof input === 'string'
+        ? [input]
+        : null;
+
+    if (!parts || parts.some((p) => typeof p !== 'string')) {
+      return Object.freeze({
+        decision: DECISIONS.BLOCK,
+        text: '[BLOCKED_BY_R8_FILTER]',
+        parts: Object.freeze([]),
+        reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      });
+    }
+
+    const totalLen = parts.reduce((acc, p) => acc + p.length, 0);
+    if (totalLen > LIMITS.MAX_TEXT_LENGTH * 2) {
+      return Object.freeze({
+        decision: DECISIONS.BLOCK,
+        text: '[BLOCKED_BY_R8_FILTER]',
+        parts: Object.freeze([]),
+        reasons: Object.freeze([REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED]),
+      });
+    }
+
+    for (const p of parts) {
+      if (hasUnsafeControlChars(p)) {
+        return Object.freeze({
+          decision: DECISIONS.BLOCK,
+          text: '[BLOCKED_BY_R8_FILTER]',
+          parts: Object.freeze([]),
+          reasons: Object.freeze([REASON_CODES.INSTRUCTION_INJECTION_DETECTED]),
+        });
+      }
+    }
+
+    // Cross-part check first so split <think> / boundary tags / secrets across parts are caught
+    const joined = parts.join('');
+    const crossCheck = sanitizeOutsideCodeBlocks(joined, { redactPii });
+
+    const sanitizedParts = [];
+    let anyModified = crossCheck.modified;
+    for (const p of parts) {
+      const res = sanitizeOutsideCodeBlocks(p, { redactPii });
+      if (res.modified) anyModified = true;
+      sanitizedParts.push(res.text);
+    }
+
+    // Also run cross-part secret redaction across sanitizedParts
+    if (sanitizedParts.length > 1) {
+      const crossSecret = redactCrossParts(sanitizedParts, { redactPii });
+      if (crossSecret.redactedCount > 0) {
+        anyModified = true;
+        for (let i = 0; i < sanitizedParts.length; i += 1) {
+          sanitizedParts[i] = crossSecret.texts[i];
+        }
+      }
+    }
+
+    // If cross-part joined had introspection/boundary stripped that individual parts didn't catch,
+    // use crossCheck.text as the unified safe text.
+    const finalText = crossCheck.modified ? crossCheck.text : sanitizedParts.join('');
+    const decision = anyModified ? DECISIONS.REDACT : DECISIONS.PASS;
+
+    return Object.freeze({
+      decision,
+      text: finalText,
+      parts: Object.freeze(sanitizedParts),
+      reasons: Object.freeze([
+        anyModified ? REASON_CODES.SENSITIVE_FIELD_REDACTED : REASON_CODES.CLEAN,
+      ]),
+    });
+  } catch {
+    return Object.freeze({
+      decision: DECISIONS.BLOCK,
+      text: '[BLOCKED_BY_R8_FILTER]',
+      parts: Object.freeze([]),
+      reasons: Object.freeze([REASON_CODES.INTERNAL_ERROR_DEGRADED]),
+    });
+  }
+}
+
+export function createOutboundGuard(options = {}) {
+  const maxActiveTurns = Number.isInteger(options.maxActiveTurns) && options.maxActiveTurns > 0
+    ? options.maxActiveTurns
+    : 128;
+  const maxBufferChars = Number.isInteger(options.maxBufferChars) && options.maxBufferChars > 0
+    ? options.maxBufferChars
+    : LIMITS.MAX_TEXT_LENGTH;
+  const redactPii = options.redactPii !== false;
+
+  const turns = new Map();
+  const closedTurnIds = [];
+  const closedSet = new Set();
+
+  function markClosed(turnId) {
+    turns.delete(turnId);
+    if (!closedSet.has(turnId)) {
+      closedSet.add(turnId);
+      closedTurnIds.push(turnId);
+      if (closedTurnIds.length > 512) {
+        const evicted = closedTurnIds.shift();
+        closedSet.delete(evicted);
+      }
+    }
+  }
+
+  function push(turnId, chunk) {
+    if (!isSafeToken(turnId) || typeof chunk !== 'string') {
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      });
+    }
+    if (closedSet.has(turnId)) {
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      });
+    }
+    if (hasUnsafeControlChars(chunk)) {
+      markClosed(turnId);
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.INSTRUCTION_INJECTION_DETECTED]),
+      });
+    }
+
+    let turn = turns.get(turnId);
+    if (!turn) {
+      if (turns.size >= maxActiveTurns) {
+        return Object.freeze({
+          emitted: '',
+          decision: DECISIONS.BLOCK,
+          heldLength: 0,
+          reasons: Object.freeze([REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED]),
+        });
+      }
+      turn = { buffer: '', modified: false };
+      turns.set(turnId, turn);
+    }
+
+    turn.buffer += chunk;
+    if (turn.buffer.length > maxBufferChars) {
+      markClosed(turnId);
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED]),
+      });
+    }
+
+    // Strip any complete paired introspection/boundary tags first (keep unclosed tags held)
+    const pairedBoundary = turn.buffer.replace(MODEL_BOUNDARY_RE, () => {
+      turn.modified = true;
+      return '';
+    });
+    turn.buffer = pairedBoundary;
+
+    const pairedIntro = stripIntrospectionBlocks(turn.buffer, { stripUnclosed: false });
+    if (pairedIntro.stripped) {
+      turn.buffer = pairedIntro.text;
+      turn.modified = true;
+    }
+
+    const holdAt = findHoldIndex(turn.buffer);
+    const safePrefix = turn.buffer.slice(0, holdAt);
+    turn.buffer = turn.buffer.slice(holdAt);
+
+    if (safePrefix.length === 0) {
+      return Object.freeze({
+        emitted: '',
+        decision: 'hold',
+        heldLength: turn.buffer.length,
+        reasons: Object.freeze([REASON_CODES.CLEAN]),
+      });
+    }
+
+    const sanitized = sanitizeOutsideCodeBlocks(safePrefix, { redactPii });
+    if (sanitized.modified) {
+      turn.modified = true;
+    }
+
+    return Object.freeze({
+      emitted: sanitized.text,
+      decision: sanitized.modified || turn.modified ? DECISIONS.REDACT : DECISIONS.PASS,
+      heldLength: turn.buffer.length,
+      reasons: Object.freeze([
+        sanitized.modified || turn.modified
+          ? REASON_CODES.SENSITIVE_FIELD_REDACTED
+          : REASON_CODES.CLEAN,
+      ]),
+    });
+  }
+
+  function flush(turnId) {
+    if (!isSafeToken(turnId) || closedSet.has(turnId)) {
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      });
+    }
+    const turn = turns.get(turnId);
+    if (!turn) {
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.PASS,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.CLEAN]),
+      });
+    }
+    const remaining = turn.buffer;
+    const wasModified = turn.modified;
+    markClosed(turnId);
+
+    const sanitized = sanitizeOutsideCodeBlocks(remaining, { redactPii });
+    const modified = wasModified || sanitized.modified;
+
+    return Object.freeze({
+      emitted: sanitized.text,
+      decision: modified ? DECISIONS.REDACT : DECISIONS.PASS,
+      heldLength: 0,
+      reasons: Object.freeze([
+        modified ? REASON_CODES.SENSITIVE_FIELD_REDACTED : REASON_CODES.CLEAN,
+      ]),
+    });
+  }
+
+  function abort(turnId) {
+    if (!isSafeToken(turnId)) {
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      });
+    }
+    markClosed(turnId);
+    return Object.freeze({
+      emitted: '',
+      decision: DECISIONS.BLOCK,
+      heldLength: 0,
+      reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+    });
+  }
+
+  return Object.freeze({
+    push,
+    flush,
+    abort,
+    cancel: abort,
+    activeCount: () => turns.size,
+  });
+}
