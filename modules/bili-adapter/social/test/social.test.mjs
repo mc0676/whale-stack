@@ -6,6 +6,7 @@ import {
   install,
   createSocialService,
   createFeedbackTracker,
+  evaluateActivity,
   createSocialPolicy,
   createModerationQueue,
   isOwnerActor,
@@ -172,6 +173,7 @@ test('createBiliAdapter integration: enforces read-only public boundary, scene i
   const dir = turn.snapshot().directory
   const expectedRead = [
     TOOL_NAMES.notifications,
+    TOOL_NAMES.notificationsFilter,
     TOOL_NAMES.comments,
     TOOL_NAMES.dynamics,
     TOOL_NAMES.sharePreview,
@@ -198,7 +200,7 @@ test('createBiliAdapter integration: enforces read-only public boundary, scene i
     version: 1,
     id: 'act-notifs',
     name: TOOL_NAMES.notifications,
-    args: { kind: 'all', limit: 10, unreadOnly: false },
+    args: {},
   })
   assert.equal(notifs.total, 3)
   assert.equal(notifs.ownerCount, 2)
@@ -706,7 +708,7 @@ test('plain mock service injection and missing service fail cleanly without cras
       version: 1,
       id: 'e1',
       name: TOOL_NAMES.notifications,
-      args: { kind: 'all', limit: 5, unreadOnly: false },
+      args: {},
     }),
     { code: 'service_unavailable' },
   )
@@ -720,15 +722,21 @@ test('plain mock service injection and missing service fail cleanly without cras
   assert.equal(emptyStatus.policy.publicQuotaConfigured, false)
   emptyAdapter.dispose()
 
-  // Plain mock object (QA-style service) works automatically with fail-closed public lock.
+  // Minimal plain mock implementing `service.notifications`: empty-args `bili.social_notifications` calls it directly,
+  // and `bili.social_notifications_filter` preserves advanced filtering.
+  let notificationsCalls = 0
   const plainMock = {
     ownerId: 'owner-qa',
     selfId: 'self-qa',
-    async listNotifications() {
+    async notifications() {
+      notificationsCalls += 1
       return [
-        { id: 'n-qa-1', kind: 'reply', authorId: 'owner-qa', unread: true, text: 'QA owner reply' },
+        { id: 'n-qa-1', kind: 'reply', authorId: 'owner-qa', subjectId: 'video-qa', subjectKind: 'video', unread: true, text: 'QA owner reply' },
         { id: 'n-qa-2', kind: 'mention', authorId: 'peer-qa', unread: false, text: 'QA peer mention' },
       ]
+    },
+    async listComments({ subjectId }) {
+      return subjectId === 'video-qa' ? [{ id: 'c-qa-1', authorId: 'owner-qa', text: 'Linked comment' }] : []
     },
   }
   const qaAdapter = createBiliAdapter({
@@ -736,18 +744,72 @@ test('plain mock service injection and missing service fail cleanly without cras
     services: { social: plainMock },
     policy: () => true,
   })
-  const qaTurn = qaAdapter.start(makeEvent(), { turnId: 't-qa', scene: 'social' })
-  qaTurn.whale_open([TOOL_NAMES.notifications])
+  const qaTurn = qaAdapter.start(makeEvent([]), { turnId: 't-qa', scene: 'social' })
+  qaTurn.whale_open([TOOL_NAMES.notifications, TOOL_NAMES.notificationsFilter, TOOL_NAMES.comments])
+  const allNotifs = await qaTurn.call({
+    version: 1,
+    id: 'q0',
+    name: TOOL_NAMES.notifications,
+    args: {},
+  })
+  assert.equal(notificationsCalls, 1)
+  assert.equal(allNotifs.total, 2)
+  assert.equal(allNotifs.ownerCount, 1)
+
+  // Resource returned by empty-args notifications is bound in the turn for subsequent ref calls.
+  const linkedComments = await qaTurn.call({
+    version: 1,
+    id: 'q0-comments',
+    name: TOOL_NAMES.comments,
+    args: { subject: 'video-qa', limit: 5 },
+  })
+  assert.equal(linkedComments.total, 1)
+  assert.equal(linkedComments.items[0].isOwner, true)
+
+  // Advanced filtering via bili.social_notifications_filter calls the same service.notifications backend.
   const unread = await qaTurn.call({
     version: 1,
     id: 'q1',
-    name: TOOL_NAMES.notifications,
+    name: TOOL_NAMES.notificationsFilter,
     args: { kind: 'reply', limit: 10, unreadOnly: true },
   })
+  assert.equal(notificationsCalls, 2)
   assert.equal(unread.total, 1)
   assert.equal(unread.items[0].id, 'n-qa-1')
   assert.equal(unread.items[0].isOwner, true)
   qaAdapter.dispose()
+
+  // Empty `{ items: [] }` response from minimal mock also works cleanly.
+  let emptyCalls = 0
+  const minimalAdapter = createBiliAdapter({
+    plugins: { social: install },
+    services: {
+      social: {
+        async notifications() {
+          emptyCalls += 1
+          return { items: [] }
+        },
+      },
+    },
+    policy: () => true,
+  })
+  const minTurn = minimalAdapter.start(makeEvent([]), { turnId: 't-min', scene: 'social' })
+  minTurn.whale_open([TOOL_NAMES.notifications])
+  const minRes = await minTurn.call({ version: 1, id: 'm-empty', name: TOOL_NAMES.notifications, args: {} })
+  assert.equal(emptyCalls, 1)
+  assert.equal(minRes.total, 0)
+  assert.deepEqual(minRes.items, [])
+  minimalAdapter.dispose()
+
+  // Invalid config properties (e.g. function passed as quietAfterDays) remain strictly rejected.
+  assert.throws(
+    () => createBiliAdapter({
+      plugins: { social: install },
+      services: { social: { quietAfterDays: async () => 3 } },
+      policy: () => true,
+    }),
+    { code: 'invalid_quiet_days' },
+  )
 })
 
 test('moderation queue unit boundaries: queue capacity eviction and owner revocation', () => {
@@ -844,3 +906,128 @@ test('concurrent publish race guard, failed transport rollback, daily quota roll
   assert.equal(service.getStatus().policy.quotas.dynamic.used, 0)
 })
 
+test('evaluateActivity pure function: owner private chat, Bili DM, prior feedback, and strict exclusions', () => {
+  const now = BASE_TIME
+
+  // 1. Owner private chat (QQ / local private chat) keeps activity normal even if prior feedback & first share are old.
+  const privateChat = evaluateActivity({
+    ownerId: 'owner-1',
+    selfId: 'self-1',
+    now,
+    firstShareAt: now - 10 * DAY_MS,
+    priorFeedbackAt: now - 9 * DAY_MS,
+    activities: [
+      { actorId: 'owner-1', channel: 'qq_private', kind: 'message', at: now - 1 * DAY_MS },
+    ],
+  })
+  assert.equal(privateChat.active, true)
+  assert.equal(privateChat.band, 'normal')
+  assert.equal(privateChat.daysSinceInteraction, 1)
+  assert.equal(privateChat.lastActiveSource, 'owner_private_chat')
+  assert.equal(privateChat.acceptedCount, 2) // prior_feedback + owner_private_chat
+
+  // 2. Owner Bili DM resets silence band and clears askedOnce.
+  const dmActive = evaluateActivity({
+    ownerId: 'owner-1',
+    selfId: 'self-1',
+    now,
+    firstShareAt: now - 10 * DAY_MS,
+    askedAt: now - 3 * DAY_MS,
+    activities: [
+      { actorId: 'owner-1', channel: 'bili_dm', kind: 'message', at: now - 2 * DAY_MS },
+    ],
+  })
+  assert.equal(dmActive.active, true)
+  assert.equal(dmActive.band, 'normal')
+  assert.equal(dmActive.daysSinceInteraction, 2)
+  assert.equal(dmActive.lastActiveSource, 'owner_dm')
+  assert.equal(dmActive.askedOnce, false)
+
+  // 3. Prior feedback alone drives quiet (3..6d) and paused (>=7d) bands cleanly.
+  const priorQuiet = evaluateActivity({
+    ownerId: 'owner-1',
+    now,
+    priorFeedbackAt: now - 4 * DAY_MS,
+    askedAt: now - 1 * DAY_MS,
+    activities: [],
+  })
+  assert.equal(priorQuiet.active, false)
+  assert.equal(priorQuiet.band, 'quiet')
+  assert.equal(priorQuiet.daysSinceInteraction, 4)
+  assert.equal(priorQuiet.lastActiveSource, 'prior_feedback')
+  assert.equal(priorQuiet.askedOnce, true)
+
+  const priorPaused = evaluateActivity({
+    ownerId: 'owner-1',
+    now,
+    priorFeedbackAt: now - 8 * DAY_MS,
+    activities: [],
+  })
+  assert.equal(priorPaused.active, false)
+  assert.equal(priorPaused.band, 'paused')
+  assert.equal(priorPaused.daysSinceInteraction, 8)
+
+  // 4. All exclusion categories MUST NOT reset owner silence clock.
+  const excludedOnly = evaluateActivity({
+    ownerId: 'owner-1',
+    selfId: 'self-1',
+    now,
+    firstShareAt: now - 8 * DAY_MS,
+    activities: [
+      // Non-owner DM with spoofed isOwner flag -> excluded (not_owner)
+      { actorId: 'peer-1', isOwner: true, channel: 'bili_dm', kind: 'message', at: now - 1000 },
+      // Non-owner private chat -> excluded (not_owner)
+      { actorId: 'peer-2', channel: 'qq_private', kind: 'message', at: now - 1000 },
+      // Owner speaking in group chat -> excluded (excluded_channel)
+      { actorId: 'owner-1', channel: 'qq_group', kind: 'message', at: now - 1000 },
+      // Self / bot outbound message -> excluded (self_or_outbound)
+      { actorId: 'self-1', channel: 'bili_dm', kind: 'message', at: now - 1000 },
+      { actorId: 'owner-1', channel: 'qq_private', kind: 'message', outbound: true, at: now - 1000 },
+      // System / scheduler / wake / heartbeat -> excluded
+      { actorId: 'owner-1', channel: 'scheduler', kind: 'wake', at: now - 1000 },
+      { actorId: 'owner-1', channel: 'qq_private', kind: 'heartbeat', at: now - 1000 },
+      // Recalled owner message -> excluded (recalled)
+      { actorId: 'owner-1', channel: 'qq_private', kind: 'message', recalled: true, at: now - 1000 },
+      // Weak owner signal (like) -> counted in weakSignalCount, excluded from active clock
+      { actorId: 'owner-1', channel: 'bili_like', kind: 'like', at: now - 1000 },
+      // Invalid & future timestamps -> excluded
+      { actorId: 'owner-1', channel: 'bili_dm', kind: 'message', at: 0 },
+      { actorId: 'owner-1', channel: 'bili_dm', kind: 'message', at: now + 60_000 },
+    ],
+  })
+  assert.equal(excludedOnly.active, false)
+  assert.equal(excludedOnly.band, 'paused')
+  assert.equal(excludedOnly.daysSinceInteraction, 8)
+  assert.equal(excludedOnly.lastActiveAt, null)
+  assert.equal(excludedOnly.acceptedCount, 0)
+  assert.equal(excludedOnly.weakSignalCount, 1)
+  assert.equal(excludedOnly.excludedCount, 11)
+  const reasons = excludedOnly.excluded.map((e) => e.reason)
+  assert.deepEqual(reasons, [
+    'not_owner',
+    'not_owner',
+    'excluded_channel',
+    'self_or_outbound',
+    'self_or_outbound',
+    'excluded_channel',
+    'excluded_kind',
+    'recalled',
+    'weak_signal',
+    'invalid_time',
+    'future_time',
+  ])
+
+  // 5. Unconfigured ownerId fails closed for actor activities.
+  const noOwner = evaluateActivity({
+    ownerId: null,
+    now,
+    firstShareAt: now - 8 * DAY_MS,
+    activities: [
+      { actorId: 'owner-1', channel: 'bili_dm', kind: 'message', at: now - 1000 },
+    ],
+  })
+  assert.equal(noOwner.ownerConfigured, false)
+  assert.equal(noOwner.acceptedCount, 0)
+  assert.equal(noOwner.excluded[0].reason, 'not_owner')
+  assert.equal(noOwner.band, 'paused')
+})

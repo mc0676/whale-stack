@@ -23,13 +23,26 @@ export const INTERACTION_CHANNELS = Object.freeze([
   'bili_dynamic',
   'bili_dm',
   'bili_like',
+  'dm',
   'qq',
+  'qq_private',
+  'private_chat',
+  'local_chat',
+  'owner_chat',
+  'feedback',
   'host',
 ])
 
 const STRONG_SET = new Set(STRONG_SIGNAL_KINDS)
 const WEAK_SET = new Set(WEAK_SIGNAL_KINDS)
 const CHANNEL_SET = new Set(INTERACTION_CHANNELS)
+
+const ACTIVE_PRIVATE_CHAT_CHANNELS = new Set(['qq', 'qq_private', 'private_chat', 'local_chat', 'owner_chat'])
+const ACTIVE_DM_CHANNELS = new Set(['bili_dm', 'dm'])
+const ACTIVE_FEEDBACK_CHANNELS = new Set(['bili_comment', 'bili_mention', 'bili_dynamic', 'feedback', 'host'])
+const ACTIVE_STRONG_KINDS = new Set([...STRONG_SIGNAL_KINDS, 'chat', 'dm', 'feedback', 'react'])
+const EXCLUDED_CHANNELS = new Set(['qq_group', 'group', 'group_chat', 'live', 'live_danmaku', 'system', 'scheduler', 'cron'])
+const EXCLUDED_KINDS = new Set(['system', 'wake', 'heartbeat', 'auto', 'recalled'])
 
 /**
  * Normalize an actor ID into a clean non-empty string, or return null if invalid.
@@ -70,6 +83,175 @@ export function classifyActor(actorId, { ownerId = null, selfId = null } = {}) {
 function sanitizeNote(note) {
   if (typeof note !== 'string') return ''
   return note.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
+}
+
+function bandFromDays(days, quietAfterDays, pauseAfterDays) {
+  if (days < quietAfterDays) return 'normal'
+  if (days < pauseAfterDays) return 'quiet'
+  return 'paused'
+}
+
+/**
+ * Pure, deterministic evaluation of cross-channel owner activity.
+ *
+ * Recognizes:
+ * - Owner private chat (`qq_private` / `private_chat` / `qq` / `local_chat` / `owner_chat`)
+ * - Owner Bili DM (`bili_dm` / `dm`)
+ * - Prior owner feedback/reactions (`priorFeedbackAt`, `feedback`, `bili_comment`, `bili_mention`, `bili_dynamic`)
+ *
+ * Explicitly excludes:
+ * - Non-owner actors (never trusts spoofed `isOwner` flags; fail-closed when `ownerId` is unset)
+ * - Self/bot or outbound messages (`selfId`, `outbound: true`, `direction: 'outbound'`)
+ * - Group chats, live rooms, system/scheduler events (`qq_group`, `group`, `live`, `system`, `scheduler`)
+ * - Recalled or automated events (`recalled: true`, `wake`, `heartbeat`, `system`, `auto`)
+ * - Weak passive signals (`like`, `reaction`, `favorite`, `bili_like`) — tracked only as `weakSignalCount`
+ * - Invalid or future timestamps
+ */
+export function evaluateActivity({
+  ownerId = null,
+  selfId = null,
+  now = Date.now(),
+  quietAfterDays = 3,
+  pauseAfterDays = 7,
+  firstShareAt = null,
+  priorFeedbackAt = null,
+  askedAt = null,
+  activities = [],
+} = {}) {
+  const normalizedOwner = normalizeActorId(ownerId)
+  const normalizedSelf = normalizeActorId(selfId)
+  check(Number.isSafeInteger(now) && now > 0, 'invalid_time')
+  check(Number.isSafeInteger(quietAfterDays) && quietAfterDays >= 1, 'invalid_quiet_days')
+  check(Number.isSafeInteger(pauseAfterDays) && pauseAfterDays > quietAfterDays, 'invalid_pause_days')
+  check(Array.isArray(activities), 'invalid_activities')
+
+  const accepted = []
+  const excluded = []
+  let lastActiveAt = null
+  let lastActiveSource = null
+  let weakSignalCount = 0
+
+  function considerStrong(source, channel, kind, at) {
+    accepted.push(Object.freeze({ source, channel, kind, at }))
+    if (lastActiveAt === null || at >= lastActiveAt) {
+      lastActiveAt = at
+      lastActiveSource = source
+    }
+  }
+
+  // Evaluate prior legacy/recorded owner feedback timestamp if provided.
+  if (priorFeedbackAt !== null && priorFeedbackAt !== undefined) {
+    if (!Number.isSafeInteger(priorFeedbackAt) || priorFeedbackAt <= 0) {
+      excluded.push(Object.freeze({ index: -1, channel: 'feedback', kind: 'prior_feedback', reason: 'invalid_time' }))
+    } else if (priorFeedbackAt > now) {
+      excluded.push(Object.freeze({ index: -1, channel: 'feedback', kind: 'prior_feedback', reason: 'future_time' }))
+    } else {
+      considerStrong('prior_feedback', 'feedback', 'feedback', priorFeedbackAt)
+    }
+  }
+
+  for (let index = 0; index < activities.length; index += 1) {
+    const item = activities[index]
+    if (!item || typeof item !== 'object') {
+      excluded.push(Object.freeze({ index, channel: null, kind: null, reason: 'invalid_entry' }))
+      continue
+    }
+
+    const channel = typeof item.channel === 'string' ? item.channel.trim().toLowerCase() : ''
+    const kind = typeof item.kind === 'string' && item.kind.trim()
+      ? item.kind.trim().toLowerCase()
+      : 'message'
+
+    if (item.recalled === true || kind === 'recalled') {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'recalled' }))
+      continue
+    }
+
+    if (item.outbound === true || item.direction === 'outbound') {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'self_or_outbound' }))
+      continue
+    }
+
+    const role = classifyActor(item.actorId, { ownerId: normalizedOwner, selfId: normalizedSelf })
+    if (role === 'self') {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'self_or_outbound' }))
+      continue
+    }
+    if (role !== 'owner') {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'not_owner' }))
+      continue
+    }
+
+    if (EXCLUDED_CHANNELS.has(channel)) {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'excluded_channel' }))
+      continue
+    }
+
+    if (EXCLUDED_KINDS.has(kind)) {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'excluded_kind' }))
+      continue
+    }
+
+    const at = item.at
+    if (!Number.isSafeInteger(at) || at <= 0) {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'invalid_time' }))
+      continue
+    }
+    if (at > now) {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'future_time' }))
+      continue
+    }
+
+    if (channel === 'bili_like' || WEAK_SET.has(kind)) {
+      weakSignalCount += 1
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'weak_signal' }))
+      continue
+    }
+
+    if (!ACTIVE_STRONG_KINDS.has(kind)) {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'excluded_kind' }))
+      continue
+    }
+
+    if (ACTIVE_PRIVATE_CHAT_CHANNELS.has(channel)) {
+      considerStrong('owner_private_chat', channel, kind, at)
+    } else if (ACTIVE_DM_CHANNELS.has(channel)) {
+      considerStrong('owner_dm', channel, kind, at)
+    } else if (ACTIVE_FEEDBACK_CHANNELS.has(channel)) {
+      considerStrong('owner_feedback', channel, kind, at)
+    } else {
+      excluded.push(Object.freeze({ index, channel, kind, reason: 'excluded_channel' }))
+    }
+  }
+
+  const validFirstShare = Number.isSafeInteger(firstShareAt) && firstShareAt > 0 && firstShareAt <= now
+    ? firstShareAt
+    : null
+  const anchorAt = lastActiveAt ?? validFirstShare
+  const daysSinceInteraction = anchorAt !== null && now > anchorAt
+    ? Math.floor((now - anchorAt) / DAY_MS)
+    : 0
+  const band = bandFromDays(daysSinceInteraction, quietAfterDays, pauseAfterDays)
+  const validAsked = Number.isSafeInteger(askedAt) && askedAt > 0 && askedAt <= now ? askedAt : null
+  const askedOnce = Boolean(validAsked !== null && (lastActiveAt === null || validAsked > lastActiveAt))
+
+  return Object.freeze({
+    ownerConfigured: normalizedOwner !== null,
+    active: band === 'normal',
+    band,
+    daysSinceInteraction,
+    quietAfterDays,
+    pauseAfterDays,
+    lastActiveAt,
+    lastActiveSource,
+    anchorAt,
+    askedOnce,
+    acceptedCount: accepted.length,
+    weakSignalCount,
+    excludedCount: excluded.length,
+    accepted: Object.freeze(accepted),
+    excluded: Object.freeze(excluded),
+  })
 }
 
 /**

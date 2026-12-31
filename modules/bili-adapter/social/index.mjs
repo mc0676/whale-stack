@@ -4,6 +4,7 @@ import { resolveSocialService } from './service.mjs'
 export { createSocialService, resolveSocialService } from './service.mjs'
 export {
   createFeedbackTracker,
+  evaluateActivity,
   normalizeActorId,
   isOwnerActor,
   classifyActor,
@@ -27,6 +28,7 @@ export {
 
 export const TOOL_NAMES = Object.freeze({
   notifications: 'bili.social_notifications',
+  notificationsFilter: 'bili.social_notifications_filter',
   comments: 'bili.social_comments',
   dynamics: 'bili.social_dynamics',
   sharePreview: 'bili.social_share_preview',
@@ -72,6 +74,27 @@ export function install({ register, service } = {}) {
     {
       name: TOOL_NAMES.notifications,
       description: 'List Bili social notifications with unified owner classification',
+      scenes: ['social'],
+      effect: 'read',
+      params: {},
+    },
+    async (ctx) => {
+      const result = await social.notifications({ signal: ctx.signal })
+      rememberAll(ctx, result.resources)
+      return Object.freeze({
+        items: result.items,
+        total: result.total,
+        ownerCount: result.ownerCount,
+        unreadCount: result.unreadCount,
+        feedbackBand: result.feedbackBand,
+      })
+    },
+  )
+
+  register(
+    {
+      name: TOOL_NAMES.notificationsFilter,
+      description: 'Filter Bili social notifications by kind, limit and unread state',
       scenes: ['social'],
       effect: 'read',
       params: { kind: 'text', limit: 'int', unreadOnly: 'bool' },

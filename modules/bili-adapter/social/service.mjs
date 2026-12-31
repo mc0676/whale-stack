@@ -24,6 +24,10 @@ function canonicalResource(kind, id) {
   })
 }
 
+function isProtocolToken(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,127}$/.test(value)
+}
+
 function clampLimit(limit, fallback = 20, max = 50) {
   if (!Number.isSafeInteger(limit) || limit <= 0) return fallback
   return Math.min(limit, max)
@@ -184,13 +188,19 @@ export function createSocialService({
 
   async function listNotifications({ kind = 'all', limit = 20, unreadOnly = false, signal } = {}) {
     check(NOTIFICATION_KINDS.has(kind), 'invalid_notification_kind')
-    check(typeof transport.listNotifications === 'function', 'service_unavailable')
+    const hasNotifications = typeof transport.notifications === 'function'
+    const hasListNotifications = typeof transport.listNotifications === 'function'
+    check(hasNotifications || hasListNotifications, 'service_unavailable')
     if (signal?.aborted) check(false, 'aborted')
 
     const max = clampLimit(limit, 20, 50)
-    const raw = await transport.listNotifications({ kind, limit: max, unreadOnly: Boolean(unreadOnly), signal })
+    const opts = { kind, limit: max, unreadOnly: Boolean(unreadOnly), signal }
+    const raw = hasNotifications
+      ? await transport.notifications(opts)
+      : await transport.listNotifications(opts)
     if (signal?.aborted) check(false, 'aborted')
-    const list = Array.isArray(raw) ? raw.slice(0, max) : []
+    const rawList = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : [])
+    const list = rawList.slice(0, max)
 
     let ownerCount = 0
     let unreadCount = 0
@@ -240,7 +250,7 @@ export function createSocialService({
         }
       }
 
-      if (!emittedResourceIds.has(id)) {
+      if (isProtocolToken(id) && !emittedResourceIds.has(id)) {
         emittedResourceIds.add(id)
         resources.push(canonicalResource('notification', id))
       }
@@ -254,7 +264,7 @@ export function createSocialService({
       })
 
       if (subjectId && subjectId !== id) {
-        if (!emittedResourceIds.has(subjectId)) {
+        if (isProtocolToken(subjectId) && !emittedResourceIds.has(subjectId)) {
           emittedResourceIds.add(subjectId)
           resources.push(canonicalResource(subjectKind, subjectId))
         }
@@ -793,6 +803,7 @@ export function createSocialService({
   return Object.freeze({
     [SOCIAL_SERVICE_BRAND]: true,
     // Read APIs
+    notifications: listNotifications,
     listNotifications,
     listComments,
     listDynamics,
