@@ -29,7 +29,7 @@ export function parseTimestamp(value) {
 }
 
 export function makePartitionKey(sourceDomain, permissionScope) {
-  return `${sourceDomain}\0${permissionScope}`;
+  return JSON.stringify([sourceDomain, permissionScope]);
 }
 
 export function normalizePolicy(rawPolicy = {}) {

@@ -63,7 +63,7 @@ function determineEpistemic(items, minIndependentForFact, hasConflict = false) {
 }
 
 function makeTopicGroupKey(subjectId, topicKey) {
-  return `${subjectId ?? ''}\0${topicKey ?? ''}`;
+  return JSON.stringify([subjectId ?? null, topicKey ?? null]);
 }
 
 /**
@@ -590,7 +590,7 @@ export function analyzeMemoryDeepening(input = {}) {
         });
         continue;
       }
-      const gKey = `${ev.category}\0${makeTopicGroupKey(ev.subjectId, ev.topicKey)}`;
+      const gKey = JSON.stringify([ev.category, ev.subjectId ?? null, ev.topicKey ?? null]);
       if (!groups.has(gKey)) {
         groups.set(gKey, []);
       }
@@ -733,7 +733,7 @@ export function analyzeMemoryDeepening(input = {}) {
   // Per-partition summary (strictly isolated counts)
   const byPartition = {};
   for (const pk of allPartitions) {
-    const [sourceDomain, permissionScope] = pk.split('\0');
+    const [sourceDomain, permissionScope] = JSON.parse(pk);
     const partSuggestions = suggestions.filter(
       (s) => s.sourceDomain === sourceDomain && s.permissionScope === permissionScope,
     );

@@ -19,3 +19,9 @@ export {
 } from './validate.mjs';
 
 export { analyzeMemoryDeepening } from './engine.mjs';
+
+export {
+  REVIEWED_DOMAIN_KINDS,
+  analyzeReviewed,
+  validateReviewedEvent,
+} from './reviewed.mjs';
