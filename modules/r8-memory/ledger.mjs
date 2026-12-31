@@ -3,10 +3,11 @@
  *
  * Supports:
  *  - Per-partition incremental ingestion of `reviewEvent` results ({ decision, event })
- *  - Retraction with tombstone replay protection (prevents resurrected facts)
+ *  - Retraction with tombstone replay protection + monotonic eviction cutoff watermarks
+ *    (prevents resurrected facts even under tombstone/topic/partition capacity eviction)
  *  - Conservative conflict handling (conflicted topics are withheld from `interests`)
- *  - Explicit forgetting & expiration policy (event/fact TTL and tombstone TTL)
- *  - Bounded JSON-serializable snapshots storing only hashes & metadata (zero raw chat text)
+ *  - Explicit forgetting & expiration policy (event/fact TTL and tombstone TTL) + clock-rollback safety
+ *  - Atomic, bounded JSON-serializable snapshots storing only hashes & metadata (zero raw chat text)
  *  - Strict isolation by (domain.kind, domain.domainId, domain.sessionId, scopeId, subjectId)
  */
 
@@ -33,6 +34,10 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 function isNonEmptyString(val) {
   return typeof val === 'string' && val.trim().length > 0;
+}
+
+function isNonNegativeSafeInt(val) {
+  return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0;
 }
 
 function compareStrings(a, b) {
@@ -111,8 +116,9 @@ export function createReviewedLedger(options = {}) {
   const limits = normalizeLimits(opts.limits);
   const policy = normalizeLedgerPolicy(opts.policy);
 
-  // Map<partitionKey, { domain, scopeId, subjectId, lastActivityTs, topics: Map<topicKey, Map<eventId, { eventId, timestamp, valueHash }>>, tombstones: Map<eventId, number> }>
   const partitions = new Map();
+  let globalCutoffTs = 0;
+  let lastObservedAsOf = 0;
 
   function getOrCreatePartition(domain, scopeId, subjectId) {
     const pk = makeFullPartitionKey(domain, scopeId, subjectId);
@@ -122,6 +128,7 @@ export function createReviewedLedger(options = {}) {
         scopeId,
         subjectId,
         lastActivityTs: 0,
+        cutoffTs: 0,
         topics: new Map(),
         tombstones: new Map(),
       });
@@ -130,7 +137,7 @@ export function createReviewedLedger(options = {}) {
   }
 
   function evictPartitionBounds(partition) {
-    // Bound events per topic (keep newest timestamps, break ties deterministically by eventId)
+    // 1. Bound events per topic (advance topic/partition cutoff if events are evicted)
     for (const [topicKey, eventsMap] of partition.topics.entries()) {
       if (eventsMap.size > limits.maxEventsPerTopic) {
         const sorted = [...eventsMap.values()].sort(
@@ -138,6 +145,9 @@ export function createReviewedLedger(options = {}) {
         );
         const toRemove = sorted.length - limits.maxEventsPerTopic;
         for (let i = 0; i < toRemove; i++) {
+          if (sorted[i].timestamp > partition.cutoffTs) {
+            partition.cutoffTs = sorted[i].timestamp;
+          }
           eventsMap.delete(sorted[i].eventId);
         }
       }
@@ -146,7 +156,7 @@ export function createReviewedLedger(options = {}) {
       }
     }
 
-    // Bound topics per partition (evict oldest latest-timestamp topic)
+    // 2. Bound topics per partition (evict oldest latest-timestamp topic and advance cutoff)
     if (partition.topics.size > limits.maxTopicsPerPartition) {
       const topicEntries = [...partition.topics.entries()].map(([topicKey, eventsMap]) => {
         let maxTs = 0;
@@ -158,18 +168,25 @@ export function createReviewedLedger(options = {}) {
       topicEntries.sort((a, b) => a.maxTs - b.maxTs || compareStrings(a.topicKey, b.topicKey));
       const toRemove = topicEntries.length - limits.maxTopicsPerPartition;
       for (let i = 0; i < toRemove; i++) {
+        if (topicEntries[i].maxTs > partition.cutoffTs) {
+          partition.cutoffTs = topicEntries[i].maxTs;
+        }
         partition.topics.delete(topicEntries[i].topicKey);
       }
     }
 
-    // Bound tombstones per partition (evict oldest retractedAt)
+    // 3. Bound tombstones per partition (evict oldest retractedAt and advance cutoff!)
     if (partition.tombstones.size > limits.maxTombstonesPerPartition) {
       const sorted = [...partition.tombstones.entries()].sort(
         (a, b) => a[1] - b[1] || compareStrings(a[0], b[0]),
       );
       const toRemove = sorted.length - limits.maxTombstonesPerPartition;
       for (let i = 0; i < toRemove; i++) {
-        partition.tombstones.delete(sorted[i][0]);
+        const [evictedId, evictedAt] = sorted[i];
+        if (evictedAt > partition.cutoffTs) {
+          partition.cutoffTs = evictedAt;
+        }
+        partition.tombstones.delete(evictedId);
       }
     }
   }
@@ -183,25 +200,33 @@ export function createReviewedLedger(options = {}) {
     entries.sort((a, b) => a.lastActivityTs - b.lastActivityTs || compareStrings(a.pk, b.pk));
     const toRemove = entries.length - limits.maxPartitions;
     for (let i = 0; i < toRemove; i++) {
+      const p = partitions.get(entries[i].pk);
+      if (p) {
+        globalCutoffTs = Math.max(globalCutoffTs, p.cutoffTs, p.lastActivityTs);
+      }
       partitions.delete(entries[i].pk);
     }
   }
 
   /**
-   * Explicit forgetting & expiration pass as of `asOf`.
+   * Explicit forgetting & expiration pass using monotonic effectiveAsOf.
    */
   function prune(rawAsOf) {
     const asOf = rawAsOf !== undefined ? parseTimestamp(rawAsOf) : Date.now();
     if (asOf === null) {
       throw new Error('Invalid asOf timestamp');
     }
+    const clockRollback = asOf < lastObservedAsOf;
+    const effectiveAsOf = Math.max(lastObservedAsOf, asOf);
+    lastObservedAsOf = effectiveAsOf;
+
     let expiredEvents = 0;
     let expiredTombstones = 0;
 
     for (const [pk, partition] of partitions.entries()) {
       for (const [topicKey, eventsMap] of partition.topics.entries()) {
         for (const [eventId, ev] of eventsMap.entries()) {
-          if (asOf - ev.timestamp >= policy.factStaleAfterMs) {
+          if (effectiveAsOf - ev.timestamp >= policy.factStaleAfterMs) {
             eventsMap.delete(eventId);
             expiredEvents++;
           }
@@ -212,18 +237,28 @@ export function createReviewedLedger(options = {}) {
       }
 
       for (const [eventId, retractedAt] of partition.tombstones.entries()) {
-        if (asOf - retractedAt >= policy.tombstoneTtlMs) {
+        if (effectiveAsOf - retractedAt >= policy.tombstoneTtlMs) {
+          if (retractedAt > partition.cutoffTs) {
+            partition.cutoffTs = retractedAt;
+          }
           partition.tombstones.delete(eventId);
           expiredTombstones++;
         }
       }
 
-      if (partition.topics.size === 0 && partition.tombstones.size === 0) {
+      if (
+        partition.topics.size === 0 &&
+        partition.tombstones.size === 0 &&
+        partition.cutoffTs === 0
+      ) {
+        partitions.delete(pk);
+      } else if (partition.topics.size === 0 && partition.tombstones.size === 0) {
+        globalCutoffTs = Math.max(globalCutoffTs, partition.cutoffTs);
         partitions.delete(pk);
       }
     }
 
-    return { asOf, expiredEvents, expiredTombstones };
+    return { asOf, effectiveAsOf, clockRollback, expiredEvents, expiredTombstones };
   }
 
   function computeTopicStatus(eventsMap, asOf) {
@@ -309,17 +344,17 @@ export function createReviewedLedger(options = {}) {
       rejectedReviewed: [],
       futureEvents: [],
       retractedReplayBlocked: [],
+      cutoffRejected: [],
       duplicateEvents: [],
       conflictedTopics: [],
+      clockRollback: pruneStats.clockRollback,
       expiredPruned: pruneStats,
     };
 
-    // Validate pass rows first and sort deterministically so input order never changes outcome
     const validEvents = [];
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (!row || typeof row !== 'object' || row.decision !== 'pass') {
-        // Non-pass decisions leave zero trace
         continue;
       }
       const res = validateReviewedEvent(row.event);
@@ -359,15 +394,29 @@ export function createReviewedLedger(options = {}) {
     const touchedConflictedTopics = new Set();
 
     for (const ev of validEvents) {
-      const { pk, partition } = getOrCreatePartition(ev.domain, ev.scopeId, ev.subjectId);
+      const pk = makeFullPartitionKey(ev.domain, ev.scopeId, ev.subjectId);
+      const existingPart = partitions.get(pk);
+      const effectiveCutoff = Math.max(globalCutoffTs, existingPart ? existingPart.cutoffTs : 0);
 
-      if (partition.tombstones.has(ev.eventId)) {
+      if (existingPart && existingPart.tombstones.has(ev.eventId)) {
         diagnostics.retractedReplayBlocked.push({
           eventId: ev.eventId,
           code: 'retracted_replay_blocked',
         });
         continue;
       }
+
+      if (effectiveCutoff > 0 && ev.timestamp <= effectiveCutoff) {
+        diagnostics.cutoffRejected.push({
+          eventId: ev.eventId,
+          timestamp: ev.timestamp,
+          cutoffTs: effectiveCutoff,
+          code: 'stale_or_evicted_cutoff_rejected',
+        });
+        continue;
+      }
+
+      const { partition } = getOrCreatePartition(ev.domain, ev.scopeId, ev.subjectId);
 
       if (!partition.topics.has(ev.topicKey)) {
         partition.topics.set(ev.topicKey, new Map());
@@ -424,6 +473,8 @@ export function createReviewedLedger(options = {}) {
       summary: {
         partitionCount: partitions.size,
         interestCount: interests.length,
+        globalCutoffTs,
+        lastObservedAsOf,
         advisoryOnly: true,
         mutatesFormalMemory: false,
       },
@@ -436,10 +487,13 @@ export function createReviewedLedger(options = {}) {
     if (asOf === null) {
       throw new Error('Invalid asOf timestamp');
     }
+    const clockRollback = asOf < lastObservedAsOf;
+    lastObservedAsOf = Math.max(lastObservedAsOf, asOf);
 
     const diagnostics = {
       rejectedRetractions: [],
       futureRetractions: [],
+      clockRollback,
       retractedCount: 0,
     };
 
@@ -468,7 +522,8 @@ export function createReviewedLedger(options = {}) {
       }
 
       const { partition } = getOrCreatePartition(meta.domain, meta.scopeId, meta.subjectId);
-      partition.tombstones.set(targetId, ts);
+      const prevTombstone = partition.tombstones.get(targetId) || 0;
+      partition.tombstones.set(targetId, Math.max(prevTombstone, ts));
       if (ts > partition.lastActivityTs) {
         partition.lastActivityTs = ts;
       }
@@ -520,6 +575,7 @@ export function createReviewedLedger(options = {}) {
           scopeId: p.scopeId,
           subjectId: p.subjectId,
           lastActivityTs: p.lastActivityTs,
+          cutoffTs: p.cutoffTs,
           topics,
           tombstones,
         };
@@ -529,6 +585,8 @@ export function createReviewedLedger(options = {}) {
       version: 1,
       policy: { ...policy },
       limits: { ...limits },
+      globalCutoffTs,
+      lastObservedAsOf,
       partitions: sortedPartitions,
     };
   }
@@ -541,19 +599,45 @@ export function createReviewedLedger(options = {}) {
       throw new Error('Invalid ledger snapshot: partitions must be an array');
     }
 
-    partitions.clear();
+    const nextGlobalCutoff =
+      rawSnapshot.globalCutoffTs !== undefined ? rawSnapshot.globalCutoffTs : 0;
+    const nextLastObservedAsOf =
+      rawSnapshot.lastObservedAsOf !== undefined ? rawSnapshot.lastObservedAsOf : 0;
+    if (!isNonNegativeSafeInt(nextGlobalCutoff) || !isNonNegativeSafeInt(nextLastObservedAsOf)) {
+      throw new Error('Invalid ledger snapshot: malformed watermark timestamps');
+    }
+
+    const stagedPartitions = new Map();
 
     for (const rawPart of rawSnapshot.partitions) {
       const meta = validateDomainScopeSubject(rawPart);
       if (!meta) {
         throw new Error('Invalid ledger snapshot: malformed partition metadata');
       }
-      const { partition } = getOrCreatePartition(meta.domain, meta.scopeId, meta.subjectId);
-      partition.lastActivityTs =
-        typeof rawPart.lastActivityTs === 'number' && Number.isFinite(rawPart.lastActivityTs)
-          ? rawPart.lastActivityTs
-          : 0;
+      const lastActivityTs = rawPart.lastActivityTs !== undefined ? rawPart.lastActivityTs : 0;
+      const cutoffTs = rawPart.cutoffTs !== undefined ? rawPart.cutoffTs : 0;
+      if (!isNonNegativeSafeInt(lastActivityTs) || !isNonNegativeSafeInt(cutoffTs)) {
+        throw new Error('Invalid ledger snapshot: malformed partition timestamps');
+      }
 
+      const pk = makeFullPartitionKey(meta.domain, meta.scopeId, meta.subjectId);
+      if (stagedPartitions.has(pk)) {
+        throw new Error('Invalid ledger snapshot: duplicate partition');
+      }
+
+      const partition = {
+        domain: { ...meta.domain },
+        scopeId: meta.scopeId,
+        subjectId: meta.subjectId,
+        lastActivityTs,
+        cutoffTs,
+        topics: new Map(),
+        tombstones: new Map(),
+      };
+
+      if (rawPart.topics !== undefined && !Array.isArray(rawPart.topics)) {
+        throw new Error('Invalid ledger snapshot: topics must be an array');
+      }
       if (Array.isArray(rawPart.topics)) {
         for (const t of rawPart.topics) {
           if (!t || !isNonEmptyString(t.topicKey) || !Array.isArray(t.events)) {
@@ -584,6 +668,9 @@ export function createReviewedLedger(options = {}) {
         }
       }
 
+      if (rawPart.tombstones !== undefined && !Array.isArray(rawPart.tombstones)) {
+        throw new Error('Invalid ledger snapshot: tombstones must be an array');
+      }
       if (Array.isArray(rawPart.tombstones)) {
         for (const tb of rawPart.tombstones) {
           if (
@@ -599,9 +686,17 @@ export function createReviewedLedger(options = {}) {
         }
       }
 
-      evictPartitionBounds(partition);
+      stagedPartitions.set(pk, partition);
     }
 
+    // Atomic commit after full validation succeeds
+    partitions.clear();
+    for (const [pk, p] of stagedPartitions.entries()) {
+      partitions.set(pk, p);
+      evictPartitionBounds(p);
+    }
+    globalCutoffTs = nextGlobalCutoff;
+    lastObservedAsOf = nextLastObservedAsOf;
     evictGlobalPartitionBound();
   }
 
