@@ -388,7 +388,7 @@ export function createLifePlanner(options = {}) {
       .sort((a, b) => {
         const scoreA = a.priority + (a.topicId ? (state.interests.get(a.topicId)?.score ?? 0) * 20 : 0);
         const scoreB = b.priority + (b.topicId ? (state.interests.get(b.topicId)?.score ?? 0) * 20 : 0);
-        return scoreB - scoreA || a.timestamp - b.timestamp;
+        return scoreB - scoreA || a.timestamp - b.timestamp || a.taskId.localeCompare(b.taskId);
       });
 
     for (const task of candidateTasks) {
@@ -454,7 +454,7 @@ export function createLifePlanner(options = {}) {
     // 6. Interest-driven suggestion or self-directed study
     const sortedInterests = Array.from(state.interests.values())
       .filter((item) => item.timestamp <= now)
-      .sort((a, b) => b.score - a.score);
+      .sort((a, b) => b.score - a.score || b.timestamp - a.timestamp || a.topicId.localeCompare(b.topicId));
 
     for (const interest of sortedInterests) {
       if (

@@ -119,6 +119,10 @@ function validateReviewedContext(context) {
   const remainingMicroCny = assertFiniteNumber(context.remainingMicroCny, 'context.remainingMicroCny', { min: 0 });
   const studyCostMicroCny = assertFiniteNumber(context.studyCostMicroCny, 'context.studyCostMicroCny', { min: 0 });
   const interacting = assertBoolean(context.interacting, 'context.interacting');
+  const maxInputInterests =
+    context.maxInputInterests !== undefined
+      ? assertFiniteNumber(context.maxInputInterests, 'context.maxInputInterests', { min: 1 })
+      : 20_000;
 
   return {
     domain,
@@ -129,6 +133,7 @@ function validateReviewedContext(context) {
     remainingMicroCny,
     studyCostMicroCny,
     interacting,
+    maxInputInterests,
   };
 }
 
@@ -140,8 +145,13 @@ export function planReviewed(interests, context) {
   if (!Array.isArray(interests)) {
     throw new TypeError('interests must be an array');
   }
-  const validatedInterests = interests.map((item, idx) => validateReviewedInterest(item, idx));
   const ctx = validateReviewedContext(context);
+  if (interests.length > ctx.maxInputInterests) {
+    throw new RangeError(
+      `interests length (${interests.length}) exceeds maxInputInterests (${ctx.maxInputInterests})`
+    );
+  }
+  const validatedInterests = interests.map((item, idx) => validateReviewedInterest(item, idx));
 
   const planner = createLifePlanner({ now: ctx.now });
   const ctxDomainKey = makeCollisionFreeKey([ctx.domain.kind, ctx.domain.domainId, ctx.domain.sessionId]);

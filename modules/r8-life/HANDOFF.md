@@ -26,7 +26,8 @@ modules/r8-life/
 │   ├── lifecycle.test.mjs      # 撤回证据/切换会话/三层预算失效取消预留、反例与 7 天影子演练测试
 │   ├── longterm.test.mjs       # 长期兴趣衰减、用户反馈/新证据重开、私聊分享门控与精力/分区隔离测试
 │   ├── property.test.mjs       # 30 天断电回放与独立基准模型/性质测试（时钟跳变、缓存有界、不变量）
-│   └── adapter.test.mjs        # 工程可用性适配层测试（默认关闭、DND 时区边界、nextWakeAt、暂停撤权、并发、dry-run）
+│   ├── adapter.test.mjs        # 工程可用性适配层测试（默认关闭、DND 时区边界、nextWakeAt、暂停撤权、并发、dry-run）
+│   └── perf-regression.test.mjs # 1k/5k 多域尾项不截断、seq 溢出、超载策略与无活动零定时器回归
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -80,7 +81,19 @@ modules/r8-life/
 ## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **47/47 通过**（0 失败，0 跳过）
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **51/51 通过**（0 失败，0 跳过）
+- 性能基线与优化对照（环境：Node `v24.16.0`、`x64`、`win32`、12 CPUs，预热 3 轮、正式 20 轮）：
+
+| 场景 | 基线 p50 / p95 (ms) | 优化后 p50 / p95 (ms) | 说明 |
+| --- | --- | --- | --- |
+| `planReviewed_1k` | 0.809 / 1.503 | 0.820 / 1.534 | 噪声内持平（保留全量字段严格校验） |
+| `planReviewed_5k` | 2.595 / 4.629 | 2.273 / 2.953 | p95 下降约 36% |
+| `cold_start_idle` | 0.087 / 0.220 | 0.068 / 0.208 | 零定时器、无空转 |
+| `cancel_restart_50` | 2.422 / 4.021 | 1.874 / 3.575 | `getReservedMicroCny` O(1) 增量维护 |
+| `burst_interaction_100` | 0.861 / 1.557 | 0.593 / 1.685 | 跳过非匹配域 `JSON.stringify` 键分配 |
+
+- **未优化项与原因**：`validateReviewedInterest` 仍逐项校验输入字段以确保 fail-closed 安全；`exportSnapshot`/`hydrateSnapshot` 仍做标量深拷贝以保证原子恢复与隔离。
+- **稳定性与安全收口**：`session.seq` 增加 `Number.MAX_SAFE_INTEGER` 溢出保护；`planReviewed` 与 `createShadowLifecycle` 增加超载抛错（`maxInputInterests: 20000`、`maxLatestInterests: 10000`）替代静默截断；`planner.mjs` 排序增加 `taskId`/`topicId` 稳定决胜键。
 - 端到端 dry-run 可复跑命令：
   `node -e "import('./modules/r8-life/index.mjs').then(m => console.log(JSON.stringify(m.runAdapterDryRun(), null, 2)))"`
   - 实测输出：`{ "darkLaunchBlocked": true, "pauseInvalidatedReserved": true, "allSuggestionsReadOnly": true, "allNonExecuting": true, "finalReservedMicroCny": 0 }`

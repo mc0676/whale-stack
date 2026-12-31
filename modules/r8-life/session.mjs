@@ -90,6 +90,8 @@ export function createReviewedSession(options = {}) {
 
   let seq = 0;
   let lastDecisionAt = null;
+  let totalReservedMicroCny = 0;
+  let reservedByPartition = new Map();
   let proposals = new Map();
   let inFlightTopics = new Map();
   let cooldowns = new Map();
@@ -284,11 +286,40 @@ export function createReviewedSession(options = {}) {
     };
   }
 
+  function adjustReservedCounters(partitionKey, delta) {
+    if (delta === 0) return;
+    totalReservedMicroCny += delta;
+    const prev = reservedByPartition.get(partitionKey) ?? 0;
+    const next = prev + delta;
+    if (next <= 0) {
+      reservedByPartition.delete(partitionKey);
+    } else {
+      reservedByPartition.set(partitionKey, next);
+    }
+  }
+
   function hydrate(snapshot) {
     // Atomic: validate completely before swapping any live reference
     const validated = validateAndBuildFromSnapshot(snapshot);
+    const nextReservedByPartition = new Map();
+    let nextTotalReserved = 0;
+    for (const p of validated.nextProposals.values()) {
+      if (
+        (p.status === SESSION_PROPOSAL_STATUSES.PENDING ||
+          p.status === SESSION_PROPOSAL_STATUSES.CONFIRMED) &&
+        p.reservedMicroCny > 0
+      ) {
+        nextTotalReserved += p.reservedMicroCny;
+        nextReservedByPartition.set(
+          p.partitionKey,
+          (nextReservedByPartition.get(p.partitionKey) ?? 0) + p.reservedMicroCny
+        );
+      }
+    }
     seq = validated.nextSeq;
     lastDecisionAt = validated.nextLastDecisionAt;
+    totalReservedMicroCny = nextTotalReserved;
+    reservedByPartition = nextReservedByPartition;
     proposals = validated.nextProposals;
     inFlightTopics = validated.nextInFlight;
     cooldowns = validated.nextCooldowns;
@@ -327,7 +358,10 @@ export function createReviewedSession(options = {}) {
   }
 
   function releaseProposalResources(proposal, { setCooldown = false, now = null } = {}) {
-    proposal.reservedMicroCny = 0;
+    if (proposal.reservedMicroCny > 0) {
+      adjustReservedCounters(proposal.partitionKey, -proposal.reservedMicroCny);
+      proposal.reservedMicroCny = 0;
+    }
     if (inFlightTopics.get(proposal.topicLockKey) === proposal.proposalId) {
       inFlightTopics.delete(proposal.topicLockKey);
     }
@@ -358,17 +392,8 @@ export function createReviewedSession(options = {}) {
   }
 
   function getReservedMicroCny(partitionKey = null) {
-    let total = 0;
-    for (const proposal of proposals.values()) {
-      if (
-        (proposal.status === SESSION_PROPOSAL_STATUSES.PENDING ||
-          proposal.status === SESSION_PROPOSAL_STATUSES.CONFIRMED) &&
-        (partitionKey === null || proposal.partitionKey === partitionKey)
-      ) {
-        total += proposal.reservedMicroCny;
-      }
-    }
-    return total;
+    if (partitionKey === null) return totalReservedMicroCny;
+    return reservedByPartition.get(partitionKey) ?? 0;
   }
 
   function propose(interests, context) {
@@ -427,12 +452,15 @@ export function createReviewedSession(options = {}) {
         continue;
       }
 
-      const itemPartition =
-        item.domain && item.scopeId && item.subjectId
-          ? makePartitionKey(item.domain, item.scopeId, item.subjectId)
-          : null;
+      const matchesCtxPartition =
+        item.domain &&
+        item.domain.kind === context.domain.kind &&
+        item.domain.domainId === context.domain.domainId &&
+        item.domain.sessionId === context.domain.sessionId &&
+        item.scopeId === context.scopeId &&
+        item.subjectId === context.subjectId;
 
-      if (itemPartition === partitionKey && typeof item.topicKey === 'string' && item.topicKey.trim()) {
+      if (matchesCtxPartition && typeof item.topicKey === 'string' && item.topicKey.trim()) {
         const topicLockKey = makeTopicLockKey(partitionKey, item.topicKey);
         if (inFlightTopics.has(topicLockKey)) {
           sawCooldownOrInFlight = true;
@@ -493,8 +521,11 @@ export function createReviewedSession(options = {}) {
       max: Number.MAX_SAFE_INTEGER,
     });
     const totalAfterReserve = getReservedMicroCny() + cost;
-    if (!Number.isSafeInteger(totalAfterReserve) && totalAfterReserve > Number.MAX_SAFE_INTEGER) {
+    if (!Number.isSafeInteger(totalAfterReserve) || totalAfterReserve > Number.MAX_SAFE_INTEGER) {
       throw new RangeError('Total reservedMicroCny overflow');
+    }
+    if (seq >= Number.MAX_SAFE_INTEGER) {
+      throw new RangeError('seq overflow');
     }
 
     const topicKey = assertNonEmptyString(decision.topicId, 'topicKey');
@@ -528,6 +559,7 @@ export function createReviewedSession(options = {}) {
     };
 
     proposals.set(proposalId, record);
+    adjustReservedCounters(partitionKey, cost);
     inFlightTopics.set(topicLockKey, proposalId);
     dedupe.set(dedupeKey, now + cfg.dedupeWindowMs);
     enforceBounds();

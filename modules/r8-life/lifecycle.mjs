@@ -132,7 +132,7 @@ export function createShadowLifecycle(options = {}) {
     options.shareCooldownMs ?? options.sessionOptions?.cooldownMs ?? 30 * 60 * 1000;
   const maxEvidenceTopics = options.maxEvidenceTopics ?? 200;
   const maxEventsPerTopic = options.maxEventsPerTopic ?? 100;
-  const maxLatestInterests = options.maxLatestInterests ?? 200;
+  const maxLatestInterests = options.maxLatestInterests ?? 10_000;
   const maxFeedbackTopics = options.maxFeedbackTopics ?? 200;
   const maxShareCooldowns = options.maxShareCooldowns ?? 500;
 
@@ -191,7 +191,12 @@ export function createShadowLifecycle(options = {}) {
     if (!Array.isArray(interests)) {
       throw new TypeError('interests must be an array');
     }
-    return interests.slice(0, maxLatestInterests).map((item) => {
+    if (interests.length > maxLatestInterests) {
+      throw new RangeError(
+        `interests length (${interests.length}) exceeds maxLatestInterests (${maxLatestInterests})`
+      );
+    }
+    return interests.map((item) => {
       const domain = validateReviewedDomain(item.domain, 'interest.domain');
       const scopeId = assertNonEmptyString(item.scopeId, 'interest.scopeId');
       const subjectId = assertNonEmptyString(item.subjectId, 'interest.subjectId');
