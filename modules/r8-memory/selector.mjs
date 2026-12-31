@@ -150,14 +150,18 @@ function cloneQuote(rawQuote) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function scoreCandidate(item, asOf, query) {
-  let score = CATEGORY_PRIORITY[item.category] ?? 0;
-
+function buildQueryContext(query) {
   const topicSet = new Set(Array.isArray(query.topicKeys) ? query.topicKeys : []);
   const subjectSet = new Set(Array.isArray(query.subjectIds) ? query.subjectIds : []);
   const keywords = Array.isArray(query.keywords)
     ? query.keywords.filter(isNonEmptyString).map((k) => k.toLowerCase())
     : [];
+  return { topicSet, subjectSet, keywords };
+}
+
+function scoreCandidate(item, asOf, queryCtx) {
+  let score = CATEGORY_PRIORITY[item.category] ?? 0;
+  const { topicSet, subjectSet, keywords } = queryCtx;
 
   const topicMatched = topicSet.has(item.topicKey);
   if (topicMatched) score += 500;
@@ -462,6 +466,7 @@ export function selectMemorySuggestions(input = {}) {
       compareStrings(JSON.stringify(a.value), JSON.stringify(b.value)),
   );
 
+  const queryCtx = buildQueryContext(query);
   const seenDedupeKeys = new Set();
   const deduped = [];
 
@@ -484,7 +489,7 @@ export function selectMemorySuggestions(input = {}) {
       continue;
     }
     seenDedupeKeys.add(dedupeKey);
-    const { score, isChatter } = scoreCandidate(item, asOf, query);
+    const { score, isChatter } = scoreCandidate(item, asOf, queryCtx);
     deduped.push({ ...item, score, isChatter });
   }
 
@@ -496,8 +501,9 @@ export function selectMemorySuggestions(input = {}) {
       compareStrings(a.id, b.id),
   );
 
-  // 4. Select under strict UTF-8 byte budget & anti-chatter cap, preserving quote integrity
+  // 4. Select under strict UTF-8 byte budget (O(1) incremental byte accounting) & anti-chatter cap
   const selected = [];
+  let runningBytes = 0;
   let chatterSelected = 0;
 
   for (const item of deduped) {
@@ -526,20 +532,22 @@ export function selectMemorySuggestions(input = {}) {
       advisoryOnly: true,
     };
 
-    const candidateArrayBytes = utf8Bytes(JSON.stringify([...selected, outputItem]));
-    if (candidateArrayBytes > byteBudget) {
+    const itemBytes = utf8Bytes(JSON.stringify(outputItem));
+    const nextBytes = selected.length === 0 ? 2 + itemBytes : runningBytes + 1 + itemBytes;
+    if (nextBytes > byteBudget) {
       recordOmission({
         id: item.id,
         category: item.category,
         subjectId: item.subjectId,
         topicKey: item.topicKey,
-        byteSize: utf8Bytes(JSON.stringify(outputItem)),
+        byteSize: itemBytes,
         reason: OMISSION_REASONS.BYTE_BUDGET_EXCEEDED,
       });
       continue;
     }
 
     selected.push(outputItem);
+    runningBytes = nextBytes;
     if (item.isChatter) {
       chatterSelected++;
     }
@@ -552,7 +560,7 @@ export function selectMemorySuggestions(input = {}) {
       compareStrings(a.topicKey ?? '', b.topicKey ?? ''),
   );
 
-  const usedBytes = selected.length === 0 ? 0 : utf8Bytes(JSON.stringify(selected));
+  const usedBytes = runningBytes;
   const eligibleInScope = deduped.length;
   const totalInputCandidates = candidates.length;
 

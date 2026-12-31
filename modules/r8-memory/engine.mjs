@@ -481,25 +481,61 @@ export function analyzeMemoryDeepening(input = {}) {
       }
     }
 
-    // 3b. Match active evidence against existing memories
+    // 3b. Index active evidence for O(1) lookup per memory
+    const evidenceByTargetMemId = new Map();
+    const evidenceBySubjectTopic = new Map();
+    for (const ev of activeEvidence) {
+      if (ev.targetMemoryId) {
+        if (!evidenceByTargetMemId.has(ev.targetMemoryId)) {
+          evidenceByTargetMemId.set(ev.targetMemoryId, []);
+        }
+        evidenceByTargetMemId.get(ev.targetMemoryId).push(ev);
+      }
+      if (ev.supersedesMemoryId && ev.supersedesMemoryId !== ev.targetMemoryId) {
+        if (!evidenceByTargetMemId.has(ev.supersedesMemoryId)) {
+          evidenceByTargetMemId.set(ev.supersedesMemoryId, []);
+        }
+        evidenceByTargetMemId.get(ev.supersedesMemoryId).push(ev);
+      }
+      if (ev.topicKey !== null) {
+        const stKey = makeTopicGroupKey(ev.subjectId, ev.topicKey);
+        if (!evidenceBySubjectTopic.has(stKey)) {
+          evidenceBySubjectTopic.set(stKey, []);
+        }
+        evidenceBySubjectTopic.get(stKey).push(ev);
+      }
+    }
+
     for (const mem of memories) {
       if (handledMemoryIds.has(mem.memoryId)) continue;
 
-      const matching = activeEvidence.filter((ev) => {
-        if (ev.targetMemoryId === mem.memoryId || ev.supersedesMemoryId === mem.memoryId) {
-          return true;
-        }
-        if (
-          mem.topicKey !== null &&
-          ev.topicKey === mem.topicKey &&
-          ev.subjectId === mem.subjectId
-        ) {
-          return true;
-        }
-        return false;
-      });
+      const byTarget = evidenceByTargetMemId.get(mem.memoryId);
+      const byTopic =
+        mem.topicKey !== null
+          ? evidenceBySubjectTopic.get(makeTopicGroupKey(mem.subjectId, mem.topicKey))
+          : undefined;
 
-      if (matching.length === 0) continue;
+      if (!byTarget && !byTopic) continue;
+
+      let matching;
+      if (byTarget && byTopic) {
+        const seenMatchIds = new Set();
+        matching = [];
+        for (const ev of byTarget) {
+          if (!seenMatchIds.has(ev.eventId)) {
+            seenMatchIds.add(ev.eventId);
+            matching.push(ev);
+          }
+        }
+        for (const ev of byTopic) {
+          if (!seenMatchIds.has(ev.eventId)) {
+            seenMatchIds.add(ev.eventId);
+            matching.push(ev);
+          }
+        }
+      } else {
+        matching = byTarget || byTopic;
+      }
 
       const memKnownIds = new Set(mem.evidenceEventIds);
       const fresh = matching.filter((ev) => !memKnownIds.has(ev.eventId));
@@ -771,39 +807,44 @@ export function analyzeMemoryDeepening(input = {}) {
     }
   }
 
+  // Single-pass O(S) suggestion aggregation by type and partition
+  const byType = {
+    [SUGGESTION_TYPES.CONSOLIDATION]: 0,
+    [SUGGESTION_TYPES.DECAY]: 0,
+    [SUGGESTION_TYPES.CORRECTION]: 0,
+    [SUGGESTION_TYPES.PERSON_IMPRESSION]: 0,
+  };
+  const suggestionCountByPk = new Map();
+  for (const s of suggestions) {
+    if (s.type in byType) {
+      byType[s.type]++;
+    }
+    const pk = JSON.stringify([s.sourceDomain, s.permissionScope]);
+    suggestionCountByPk.set(pk, (suggestionCountByPk.get(pk) || 0) + 1);
+  }
+
   // Per-partition summary (strictly isolated counts)
   const byPartition = {};
   for (const pk of allPartitions) {
     const [sourceDomain, permissionScope] = JSON.parse(pk);
-    const partSuggestions = suggestions.filter(
-      (s) => s.sourceDomain === sourceDomain && s.permissionScope === permissionScope,
-    );
+    const retractedSet = retractionsByPartition.get(pk) || new Set();
+    let independentActiveEvidence = 0;
+    for (const ev of validEvidenceByPartition.get(pk) || []) {
+      if (!retractedSet.has(ev.eventId) && !(ev.validUntil !== null && asOf > ev.validUntil)) {
+        independentActiveEvidence++;
+      }
+    }
     byPartition[`${sourceDomain}|${permissionScope}`] = {
       sourceDomain,
       permissionScope,
-      totalSuggestions: partSuggestions.length,
-      independentActiveEvidence: (validEvidenceByPartition.get(pk) || []).filter(
-        (ev) =>
-          !(retractionsByPartition.get(pk) || new Set()).has(ev.eventId) &&
-          !(ev.validUntil !== null && asOf > ev.validUntil),
-      ).length,
+      totalSuggestions: suggestionCountByPk.get(pk) || 0,
+      independentActiveEvidence,
     };
   }
 
   const summary = {
     totalSuggestions: suggestions.length,
-    byType: {
-      [SUGGESTION_TYPES.CONSOLIDATION]: suggestions.filter(
-        (s) => s.type === SUGGESTION_TYPES.CONSOLIDATION,
-      ).length,
-      [SUGGESTION_TYPES.DECAY]: suggestions.filter((s) => s.type === SUGGESTION_TYPES.DECAY).length,
-      [SUGGESTION_TYPES.CORRECTION]: suggestions.filter(
-        (s) => s.type === SUGGESTION_TYPES.CORRECTION,
-      ).length,
-      [SUGGESTION_TYPES.PERSON_IMPRESSION]: suggestions.filter(
-        (s) => s.type === SUGGESTION_TYPES.PERSON_IMPRESSION,
-      ).length,
-    },
+    byType,
     byPartition,
     partitionsAnalyzed: allPartitions.length,
     advisoryOnly: true,
