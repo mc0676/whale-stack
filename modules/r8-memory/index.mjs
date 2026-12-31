@@ -36,4 +36,5 @@ export {
   OMISSION_REASONS,
   SELECTOR_CATEGORIES,
   selectMemorySuggestions,
+  toTrustedScope,
 } from './selector.mjs';

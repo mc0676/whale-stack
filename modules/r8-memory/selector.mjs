@@ -3,14 +3,17 @@
  *
  * Selects structured advisory memory items within a trusted session scope
  * under a strict UTF-8 byte budget, preserving quote integrity, suppressing
- * high-frequency chatter, deduplicating, and tracing all omissions.
+ * high-frequency chatter, deduplicating, withholding conflicts conservatively,
+ * and tracing all omissions deterministically.
  *
  * Never mutates actual injection or weights.
  */
 
 import { parseTimestamp } from './validate.mjs';
+import { REVIEWED_DOMAIN_KINDS } from './reviewed.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const ALLOWED_DOMAIN_KINDS = new Set(Object.values(REVIEWED_DOMAIN_KINDS));
 
 export const SELECTOR_CATEGORIES = Object.freeze({
   FACT: 'fact',
@@ -27,6 +30,7 @@ export const OMISSION_REASONS = Object.freeze({
   UNVERIFIED_OR_RECALL: 'unverified_or_recall',
   FUTURE_BEYOND_AS_OF: 'future_beyond_as_of',
   OUTDATED: 'outdated',
+  CONFLICT_WITHHELD: 'conflict_withheld',
   DUPLICATE: 'duplicate',
   CHATTER_SUPPRESSED: 'chatter_suppressed',
   BYTE_BUDGET_EXCEEDED: 'byte_budget_exceeded',
@@ -52,6 +56,89 @@ function compareStrings(a, b) {
 
 function utf8Bytes(str) {
   return Buffer.byteLength(str, 'utf8');
+}
+
+function valuesEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Normalize either new `{ domain: { kind, domainId, sessionId }, scopeId, subjectId? }`
+ * or legacy `{ sourceDomain, permissionScope, subjectId? }` into a collision-free trusted scope
+ * aligned with `createReviewedLedger` and `analyzeReviewed`.
+ */
+export function toTrustedScope(rawScope) {
+  if (!rawScope || typeof rawScope !== 'object') {
+    throw new Error('Invalid trustedScope: must be an object');
+  }
+
+  const subjectId = isNonEmptyString(rawScope.subjectId) ? rawScope.subjectId.trim() : null;
+
+  if (rawScope.domain && typeof rawScope.domain === 'object') {
+    const { kind, domainId, sessionId } = rawScope.domain;
+    if (
+      !ALLOWED_DOMAIN_KINDS.has(kind) ||
+      !isNonEmptyString(domainId) ||
+      !isNonEmptyString(sessionId) ||
+      !isNonEmptyString(rawScope.scopeId)
+    ) {
+      throw new Error('Invalid trustedScope: malformed domain triplet or scopeId');
+    }
+    const cleanDomain = Object.freeze({
+      kind,
+      domainId: domainId.trim(),
+      sessionId: sessionId.trim(),
+    });
+    const cleanScopeId = rawScope.scopeId.trim();
+    return Object.freeze({
+      sourceDomain: JSON.stringify([cleanDomain.kind, cleanDomain.domainId, cleanDomain.sessionId]),
+      permissionScope: cleanScopeId,
+      domain: cleanDomain,
+      scopeId: cleanScopeId,
+      subjectId,
+    });
+  }
+
+  if (!isNonEmptyString(rawScope.sourceDomain) || !isNonEmptyString(rawScope.permissionScope)) {
+    throw new Error('Invalid trustedScope: sourceDomain and permissionScope are required');
+  }
+
+  return Object.freeze({
+    sourceDomain: rawScope.sourceDomain.trim(),
+    permissionScope: rawScope.permissionScope.trim(),
+    domain: null,
+    scopeId: null,
+    subjectId,
+  });
+}
+
+function extractCandidateScope(raw) {
+  if (raw.domain && typeof raw.domain === 'object') {
+    const { kind, domainId, sessionId } = raw.domain;
+    if (
+      !ALLOWED_DOMAIN_KINDS.has(kind) ||
+      !isNonEmptyString(domainId) ||
+      !isNonEmptyString(sessionId) ||
+      !isNonEmptyString(raw.scopeId)
+    ) {
+      return null;
+    }
+    return {
+      sourceDomain: JSON.stringify([kind, domainId.trim(), sessionId.trim()]),
+      permissionScope: raw.scopeId.trim(),
+    };
+  }
+  if (isNonEmptyString(raw.sourceDomain) && isNonEmptyString(raw.permissionScope)) {
+    return {
+      sourceDomain: raw.sourceDomain.trim(),
+      permissionScope: raw.permissionScope.trim(),
+    };
+  }
+  return null;
 }
 
 function cloneQuote(rawQuote) {
@@ -100,7 +187,7 @@ function scoreCandidate(item, asOf, query) {
 export function selectMemorySuggestions(input = {}) {
   const {
     asOf: rawAsOf,
-    trustedScope,
+    trustedScope: rawTrustedScope,
     query = {},
     byteBudget = 4096,
     maxChatterItems = 2,
@@ -112,14 +199,8 @@ export function selectMemorySuggestions(input = {}) {
   if (asOf === null) {
     throw new Error('Invalid asOf timestamp');
   }
-  if (
-    !trustedScope ||
-    typeof trustedScope !== 'object' ||
-    !isNonEmptyString(trustedScope.sourceDomain) ||
-    !isNonEmptyString(trustedScope.permissionScope)
-  ) {
-    throw new Error('Invalid trustedScope: sourceDomain and permissionScope are required');
-  }
+  const trusted = toTrustedScope(rawTrustedScope);
+
   if (!Number.isInteger(byteBudget) || byteBudget < 0) {
     throw new Error('Invalid byteBudget: must be a non-negative integer');
   }
@@ -127,8 +208,6 @@ export function selectMemorySuggestions(input = {}) {
     throw new TypeError('candidates must be an array');
   }
 
-  const trustedDomain = trustedScope.sourceDomain.trim();
-  const trustedPerm = trustedScope.permissionScope.trim();
   const retractedSet = new Set(
     Array.isArray(retractedEventIds)
       ? retractedEventIds.filter(isNonEmptyString).map((s) => s.trim())
@@ -149,7 +228,7 @@ export function selectMemorySuggestions(input = {}) {
 
   const inScopeCandidates = [];
 
-  // 1. Validate boundaries (retraction, scope isolation, verification, time)
+  // 1. Filter by retraction & trustedScope FIRST (prevents out-of-scope IDs from poisoning in-scope)
   for (let i = 0; i < candidates.length; i++) {
     const raw = candidates[i];
     if (!raw || typeof raw !== 'object' || !isNonEmptyString(raw.id)) {
@@ -180,11 +259,15 @@ export function selectMemorySuggestions(input = {}) {
       continue;
     }
 
+    const candScope = extractCandidateScope(raw);
+    const candSubjectId = isNonEmptyString(raw.subjectId) ? raw.subjectId.trim() : null;
+    const subjectMismatch = trusted.subjectId !== null && candSubjectId !== trusted.subjectId;
+
     if (
-      !isNonEmptyString(raw.sourceDomain) ||
-      !isNonEmptyString(raw.permissionScope) ||
-      raw.sourceDomain.trim() !== trustedDomain ||
-      raw.permissionScope.trim() !== trustedPerm
+      !candScope ||
+      candScope.sourceDomain !== trusted.sourceDomain ||
+      candScope.permissionScope !== trusted.permissionScope ||
+      subjectMismatch
     ) {
       crossDomainBlocked++;
       recordOmission({
@@ -241,9 +324,9 @@ export function selectMemorySuggestions(input = {}) {
 
     inScopeCandidates.push({
       id,
-      sourceDomain: trustedDomain,
-      permissionScope: trustedPerm,
-      subjectId: isNonEmptyString(raw.subjectId) ? raw.subjectId.trim() : null,
+      sourceDomain: trusted.sourceDomain,
+      permissionScope: trusted.permissionScope,
+      subjectId: candSubjectId,
       topicKey: raw.topicKey.trim(),
       category: raw.category,
       value: raw.value,
@@ -254,43 +337,135 @@ export function selectMemorySuggestions(input = {}) {
     });
   }
 
-  // 2. Deterministic sort before deduplication (keep newest representative)
-  inScopeCandidates.sort((a, b) => b.timestamp - a.timestamp || compareStrings(a.id, b.id));
+  // 2. Deterministic sort before conflict & deduplication (permutation-invariant)
+  inScopeCandidates.sort(
+    (a, b) =>
+      b.timestamp - a.timestamp ||
+      compareStrings(a.id, b.id) ||
+      compareStrings(JSON.stringify(a.value), JSON.stringify(b.value)),
+  );
 
-  // Track latest correction timestamp per (subjectId, topicKey) to supersede older wrong facts/speculations
-  const latestCorrectionTsByTopic = new Map();
+  // 2a. Same-ID conflict & duplicate check
+  const byId = new Map();
   for (const item of inScopeCandidates) {
-    if (item.category === SELECTOR_CATEGORIES.CORRECTED) {
-      const tKey = JSON.stringify([item.subjectId, item.topicKey]);
-      const prev = latestCorrectionTsByTopic.get(tKey) ?? -1;
-      if (item.timestamp > prev) {
-        latestCorrectionTsByTopic.set(tKey, item.timestamp);
+    if (!byId.has(item.id)) byId.set(item.id, []);
+    byId.get(item.id).push(item);
+  }
+
+  const afterIdCheck = [];
+  for (const items of byId.values()) {
+    const distinctVals = [];
+    for (const it of items) {
+      if (!distinctVals.some((v) => valuesEqual(v, it.value))) {
+        distinctVals.push(it.value);
       }
     }
+    if (distinctVals.length > 1) {
+      for (const it of items) {
+        recordOmission({
+          id: it.id,
+          category: it.category,
+          subjectId: it.subjectId,
+          topicKey: it.topicKey,
+          reason: OMISSION_REASONS.CONFLICT_WITHHELD,
+        });
+      }
+      continue;
+    }
+    // Same id & same value -> keep first (newest), omit rest as duplicate
+    afterIdCheck.push(items[0]);
+    for (let i = 1; i < items.length; i++) {
+      duplicatesRemoved++;
+      recordOmission({
+        id: items[i].id,
+        category: items[i].category,
+        subjectId: items[i].subjectId,
+        topicKey: items[i].topicKey,
+        reason: OMISSION_REASONS.DUPLICATE,
+      });
+    }
   }
+
+  // 2b. Correction superseding & same-(subjectId, topicKey) conflict withholding
+  const bySubjectTopic = new Map();
+  for (const item of afterIdCheck) {
+    const stKey = JSON.stringify([item.subjectId, item.topicKey]);
+    if (!bySubjectTopic.has(stKey)) bySubjectTopic.set(stKey, []);
+    bySubjectTopic.get(stKey).push(item);
+  }
+
+  const afterConflictCheck = [];
+  for (const items of bySubjectTopic.values()) {
+    const corrections = items.filter((it) => it.category === SELECTOR_CATEGORIES.CORRECTED);
+    let active = items;
+
+    if (corrections.length > 0) {
+      const latestCorrTs = Math.max(...corrections.map((c) => c.timestamp));
+      const kept = [];
+      for (const it of items) {
+        if (
+          (it.category === SELECTOR_CATEGORIES.FACT ||
+            it.category === SELECTOR_CATEGORIES.SPECULATION) &&
+          it.timestamp <= latestCorrTs
+        ) {
+          recordOmission({
+            id: it.id,
+            category: it.category,
+            subjectId: it.subjectId,
+            topicKey: it.topicKey,
+            reason: OMISSION_REASONS.OUTDATED,
+          });
+        } else {
+          kept.push(it);
+        }
+      }
+      active = kept;
+    }
+
+    // Check conflicts per category within the same (subjectId, topicKey)
+    // (e.g. an open_todo and an explicit_remember on the same topicKey do not conflict with each other,
+    //  whereas two facts or two corrections with different values on the same topicKey do conflict).
+    const byCategory = new Map();
+    for (const it of active) {
+      if (!byCategory.has(it.category)) byCategory.set(it.category, []);
+      byCategory.get(it.category).push(it);
+    }
+
+    for (const catItems of byCategory.values()) {
+      const distinctVals = [];
+      for (const it of catItems) {
+        if (!distinctVals.some((v) => valuesEqual(v, it.value))) {
+          distinctVals.push(it.value);
+        }
+      }
+      if (distinctVals.length > 1) {
+        for (const it of catItems) {
+          recordOmission({
+            id: it.id,
+            category: it.category,
+            subjectId: it.subjectId,
+            topicKey: it.topicKey,
+            reason: OMISSION_REASONS.CONFLICT_WITHHELD,
+          });
+        }
+        continue;
+      }
+      afterConflictCheck.push(...catItems);
+    }
+  }
+
+  // 2c. Value/evidence deduplication
+  afterConflictCheck.sort(
+    (a, b) =>
+      b.timestamp - a.timestamp ||
+      compareStrings(a.id, b.id) ||
+      compareStrings(JSON.stringify(a.value), JSON.stringify(b.value)),
+  );
 
   const seenDedupeKeys = new Set();
   const deduped = [];
 
-  for (const item of inScopeCandidates) {
-    if (
-      item.category === SELECTOR_CATEGORIES.FACT ||
-      item.category === SELECTOR_CATEGORIES.SPECULATION
-    ) {
-      const tKey = JSON.stringify([item.subjectId, item.topicKey]);
-      const corrTs = latestCorrectionTsByTopic.get(tKey);
-      if (corrTs !== undefined && item.timestamp <= corrTs) {
-        recordOmission({
-          id: item.id,
-          category: item.category,
-          subjectId: item.subjectId,
-          topicKey: item.topicKey,
-          reason: OMISSION_REASONS.OUTDATED,
-        });
-        continue;
-      }
-    }
-
+  for (const item of afterConflictCheck) {
     const dedupeKey = JSON.stringify([
       item.category,
       item.subjectId,
@@ -370,6 +545,13 @@ export function selectMemorySuggestions(input = {}) {
     }
   }
 
+  omitted.sort(
+    (a, b) =>
+      compareStrings(a.reason, b.reason) ||
+      compareStrings(a.id, b.id) ||
+      compareStrings(a.topicKey ?? '', b.topicKey ?? ''),
+  );
+
   const usedBytes = selected.length === 0 ? 0 : utf8Bytes(JSON.stringify(selected));
   const eligibleInScope = deduped.length;
   const totalInputCandidates = candidates.length;
@@ -379,8 +561,11 @@ export function selectMemorySuggestions(input = {}) {
     byteBudget,
     usedBytes,
     trustedScope: {
-      sourceDomain: trustedDomain,
-      permissionScope: trustedPerm,
+      sourceDomain: trusted.sourceDomain,
+      permissionScope: trusted.permissionScope,
+      ...(trusted.domain ? { domain: trusted.domain } : {}),
+      ...(trusted.scopeId ? { scopeId: trusted.scopeId } : {}),
+      ...(trusted.subjectId ? { subjectId: trusted.subjectId } : {}),
     },
     selected,
     omitted,
