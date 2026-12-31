@@ -9,13 +9,15 @@ modules/r8-life/
 ├── TASK.md                  # 任务卡
 ├── index.mjs                # 统一对外导出
 ├── constants.mjs            # 冻结枚举（LIFE_ACTIONS, TASK_STATUSES, PERMISSION_SCOPES, REASON_CODES, DEFAULTS）
-├── validate.mjs             # 抽象数据约定校验（sourceDomain, eventId, timestamp, permissionScope）
-├── state.mjs                # 纯内存状态、兴趣衰减、去重表、冷却表与 JSON 快照导出/恢复
-├── planner.mjs              # createLifePlanner() 决策引擎（打断恢复、预算门控、兴趣变化、只出建议）
+├── validate.mjs                # 抽象数据约定校验（sourceDomain, eventId, timestamp, permissionScope）
+├── reviewed.mjs                # 三模块联合验收离线接口：validateReviewedEvent() 与 planReviewed()
+├── state.mjs                   # 纯内存状态、兴趣衰减、去重表、冷却表与 JSON 快照导出/恢复
+├── planner.mjs                 # createLifePlanner() 决策引擎（打断恢复、预算门控、兴趣变化、只出建议）
 ├── test/
-│   ├── life.test.mjs        # 核心单测（无计划、用户优先、打断恢复、去重、预算耗尽、兴趣变化、冷却/权限/校验）
-│   └── replay.test.mjs      # 离线全生命周期回放（学习 -> 打断 -> 快照重启 -> 恢复 -> 预算耗尽 -> 休息 -> 分享建议）
-└── HANDOFF.md               # 本文档
+│   ├── life.test.mjs           # 核心单测（无计划、用户优先、打断恢复、去重、预算耗尽、兴趣变化、冷却/权限/校验）
+│   ├── replay.test.mjs         # 离线全生命周期回放（学习 -> 打断 -> 快照重启 -> 恢复 -> 预算耗尽 -> 休息 -> 分享建议）
+│   └── reviewed.test.mjs       # 三模块联合验收契约单测（公共事件校验、完整域/许可/预算/独立事件门槛、防拼接碰撞）
+└── HANDOFF.md                  # 本文档
 ```
 
 ## 2. 输入输出与抽象数据约定
@@ -35,6 +37,10 @@ modules/r8-life/
 - `setCooldown({ key, until, reason })` / `completeTask(taskId, { now, progress })`
 - `exportSnapshot()` / `hydrateSnapshot(snapshot)`
 
+联合验收接口（`index.mjs` 导出，保留全部旧入口）：
+- `validateReviewedEvent(e)`：校验 `e = { version: 1, eventId, timestamp (>0), domain: { kind: 'group_chat' | 'private_chat', domainId, sessionId }, scopeId, subjectId, topicKey, value }`，拒绝非法或缺字段。
+- `planReviewed(interests, context)`：复用 `createLifePlanner()`，仅在 `allowStudy === true`、完整域（`kind` + `domainId` + `sessionId`）与 `scopeId`/`subjectId` 精确匹配、`eventIds` 含至少 2 条独立事件、`timestamp <= now` 且预算足够时才建议 `continue_study`；其余拒绝/延后且绝不分享（不输出 `suggest_private_share`），返回含 `action` 且明确 `willExecute: false`、`executeSend: false`、`sideEffects: false`。内部键采用 `JSON.stringify([...])` 避免分隔符拼接碰撞。
+
 输出（`decide(now)`）：
 - 动作枚举 `LIFE_ACTIONS`：`respond_user` | `rest` | `defer` | `continue_study` | `suggest_private_share` | `idle`
 - 所有决策固定携带 `sideEffects: false`、`executeSend: false`、`backgroundTaskStarted: false`。
@@ -43,8 +49,8 @@ modules/r8-life/
 ## 3. 离线验收结果
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- `node --test modules/r8-life/test/*.test.mjs`：14/14 通过（0 失败，0 跳过）
-  - 覆盖：无计划 `idle`、用户交互优先、打断与跨重启恢复、事件/任务/分享去重与跨域同标识隔离、到期才生效（未来任务/兴趣不提前激活）、乱序老状态不覆盖新精力/预算/交互/兴趣、快照恢复后的时间回退保护与许可边界、自主预算耗尽延后与 `respond_user` 隔离、兴趣衰减与转移、冷却与许可范围门控、低精力休息、标量契约校验。
+- `node --test modules/r8-life/test/*.test.mjs`：19/19 通过（0 失败，0 跳过）
+  - 覆盖：无计划 `idle`、用户交互优先、打断与跨重启恢复、事件/任务/分享去重与跨域同标识隔离、到期才生效（未来任务/兴趣不提前激活）、乱序老状态不覆盖新精力/预算/交互/兴趣、快照恢复后的时间回退保护与许可边界、自主预算耗尽延后与 `respond_user` 隔离、兴趣衰减与转移、冷却与许可范围门控、低精力休息、标量契约校验，以及 `validateReviewedEvent` / `planReviewed` 三模块联合验收契约。
 
 ## 4. 未覆盖项与剩余风险
 

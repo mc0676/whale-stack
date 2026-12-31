@@ -19,6 +19,14 @@ export {
 } from './state.mjs';
 
 export {
+  REVIEWED_DOMAIN_KINDS,
+  makeCollisionFreeKey,
+  planReviewed,
+  validateReviewedDomain,
+  validateReviewedEvent,
+} from './reviewed.mjs';
+
+export {
   canPrivateShareWithScope,
   canStudyWithScope,
   normalizePermissionScope,
