@@ -112,14 +112,15 @@ test('primitives reject getters, symbols, non-plain objects, control/BiDi chars,
   const withSym = { id: 'a', [Symbol('secret')]: 1 }
   assert.throws(() => fields(withSym, ['id']), { code: 'invalid_fields' })
 
-  // Non-plain object rejection
-  for (const bad of [null, undefined, [], new Date(), new Map(), 'str', 123]) {
+  // Non-plain object rejection (including null-prototype external objects per v1 baseline)
+  const nullProto = Object.assign(Object.create(null), { id: 'ok' })
+  for (const bad of [null, undefined, [], new Date(), new Map(), 'str', 123, nullProto]) {
     assert.throws(() => fields(bad, ['id']), { code: 'invalid_fields' })
   }
-
-  // Null-prototype plain objects work safely (e.g. parsed JSON maps)
-  const nullProto = Object.assign(Object.create(null), { id: 'ok' })
-  assert.doesNotThrow(() => fields(nullProto, ['id']))
+  assert.throws(() => event(Object.assign(Object.create(null), baseEvent)), { code: 'invalid_fields' })
+  assert.throws(() => resource(Object.assign(Object.create(null), baseVideo)), { code: 'invalid_fields' })
+  assert.throws(() => event({ ...baseEvent, content: [Object.assign(Object.create(null), { type: 'text', text: 'x' })] }), { code: 'invalid_fields' })
+  assert.throws(() => event({ ...baseEvent, content: [Object.create(null)] }), { code: 'invalid_segment' })
   check(true)
   assert.throws(() => check(false, 'custom_err'), { code: 'custom_err' })
 })
@@ -212,7 +213,9 @@ test('event supports multi-platform types, optional threading fields, and defens
   // Sparse array & NUL byte & lone surrogate rejection
   const sparse = []
   sparse[1] = { type: 'text', text: 'x' }
-  assert.throws(() => event({ ...baseEvent, content: sparse }), { code: 'invalid_content' })
+  assert.throws(() => event({ ...baseEvent, content: sparse }), { code: 'invalid_segment' })
+  assert.throws(() => event({ ...baseEvent, content: [null] }), { code: 'invalid_segment' })
+  assert.throws(() => event({ ...baseEvent, content: [{ type: 'raw' }] }), { code: 'invalid_segment' })
   assert.throws(() => event({ ...baseEvent, content: [{ type: 'text', text: 'a\u0000b' }] }), { code: 'invalid_text' })
   assert.throws(() => event({ ...baseEvent, content: [{ type: 'text', text: 'bad\udc00' }] }), { code: 'invalid_text' })
   assert.throws(() => event({ ...baseEvent, schemaMinor: -1 }), { code: 'unsupported_version' })
@@ -289,12 +292,15 @@ test('embedded content preserves cross-platform provenance, enforces depth/size 
   }
   assert.throws(() => event({ ...baseEvent, content: [depth4] }), { code: 'embed_too_deep' })
 
-  // Empty embed rejected unless truncated: true
-  assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'quote' }] }), { code: 'empty_embed' })
+  // Empty embed & invalid embed kind report invalid_segment (v1 baseline compatibility)
+  assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed' }] }), { code: 'invalid_segment' })
+  assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', raw: 'x' }] }), { code: 'invalid_segment' })
+  assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'quote' }] }), { code: 'invalid_segment' })
+  assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'quote', truncated: 'yes' }] }), { code: 'invalid_segment' })
   assert.doesNotThrow(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'forward', truncated: true }] }))
 
-  // Invalid embed kind & authority/URL smuggling rejected
-  assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'iframe', title: 'x' }] }), { code: 'invalid_embed' })
+  // Invalid embed kind reports invalid_segment; authority/URL smuggling on valid-kind embed reports invalid_fields
+  assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'iframe', title: 'x' }] }), { code: 'invalid_segment' })
   assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'card', title: 'x', owner: true }] }), { code: 'invalid_fields' })
   assert.throws(() => event({ ...baseEvent, content: [{ type: 'embed', kind: 'card', title: 'x', url: 'https://x' }] }), { code: 'invalid_fields' })
   assert.throws(() => event({
@@ -505,12 +511,14 @@ test('capability, action, validateRefBinding, and actionResult enforce routing/t
   }, searchCap)
   assert.ok(Object.is(act2.args.page, 0))
 
-  // Missing required param, whitespace-only text, NUL byte, negative int, wrong version rejected
+  // Missing required param, whitespace-only text, NUL byte, negative int, wrong version rejected (v1 baseline: invalid_action)
   assert.throws(() => action({ version: 1, id: 'a', name: searchCap.name, args: { folder: 'fld-1' } }, searchCap), { code: 'missing_param' })
   assert.throws(() => action({ version: 1, id: 'a', name: searchCap.name, args: { query: '   ', folder: 'fld-1' } }, searchCap), { code: 'invalid_text' })
   assert.throws(() => action({ version: 1, id: 'a', name: searchCap.name, args: { query: 'a\u0000b', folder: 'fld-1' } }, searchCap), { code: 'invalid_text' })
   assert.throws(() => action({ version: 1, id: 'a', name: searchCap.name, args: { query: 'x', page: -1, folder: 'fld-1' } }, searchCap), { code: 'invalid_integer' })
-  assert.throws(() => action({ version: 2, id: 'a', name: searchCap.name, args: { query: 'x', folder: 'fld-1' } }, searchCap), { code: 'unsupported_version' })
+  assert.throws(() => action({ version: 2, id: 'a', name: searchCap.name, args: { query: 'x', folder: 'fld-1' } }, searchCap), { code: 'invalid_action' })
+  assert.throws(() => action({ version: 0, id: 'a', name: searchCap.name, args: { query: 'x', folder: 'fld-1' } }, searchCap), { code: 'invalid_action' })
+  assert.throws(() => action({ version: 1, id: 'a', name: 'bili.other', args: { query: 'x', folder: 'fld-1' } }, searchCap), { code: 'invalid_action' })
   assert.throws(() => action({ version: 1, id: 'a', name: searchCap.name, args: {} }, null), { code: 'invalid_capability' })
 
   // validateRefBinding enforces refKinds & platform boundary
@@ -871,4 +879,3 @@ test('adversarial payloads: __proto__ JSON smuggling, byte/segment truncation, a
   assert.ok(Buffer.byteLength(JSON.stringify(projectedHuge)) <= LIMITS.maxEventBytes)
   assert.ok(projectedHuge.content.length >= 1)
 })
-

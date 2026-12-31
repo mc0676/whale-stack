@@ -133,8 +133,7 @@ export function check(ok, code = 'invalid') {
 
 function isPlainObject(value) {
   if (!value || typeof value !== 'object') return false
-  const proto = Object.getPrototypeOf(value)
-  if (proto !== Object.prototype && proto !== null) return false
+  if (Object.getPrototypeOf(value) !== Object.prototype) return false
   if (Object.getOwnPropertySymbols(value).length > 0) return false
   return true
 }
@@ -275,9 +274,14 @@ function normalizeResourceSegment(x) {
 }
 
 function normalizeEmbedSegment(x, parentPlatform, depth, counter) {
+  const kindDesc = Object.getOwnPropertyDescriptor(x, 'kind')
+  check(!kindDesc || (!('get' in kindDesc) && !('set' in kindDesc)), 'invalid_fields')
+  check(
+    Object.hasOwn(x, 'kind') && typeof x.kind === 'string' && EMBED_KINDS.includes(x.kind),
+    'invalid_segment'
+  )
   check(depth <= LIMITS.maxEmbedDepth, 'embed_too_deep')
   fields(x, ['type', 'kind', 'platform', 'id', 'title', 'author', 'resource', 'content', 'truncated'])
-  check(typeof x.kind === 'string' && EMBED_KINDS.includes(x.kind), 'invalid_embed')
   const embedPlatform = x.platform !== undefined ? name(x.platform) : parentPlatform
   const out = { type: 'embed', kind: x.kind, platform: embedPlatform }
   if (x.id !== undefined) out.id = token(x.id)
@@ -288,7 +292,7 @@ function normalizeEmbedSegment(x, parentPlatform, depth, counter) {
     out.content = normalizeSegments(x.content, embedPlatform, depth, counter)
   }
   if (x.truncated !== undefined) {
-    check(typeof x.truncated === 'boolean', 'invalid_embed')
+    check(typeof x.truncated === 'boolean', 'invalid_segment')
     out.truncated = x.truncated
   }
   const hasPayload =
@@ -296,27 +300,29 @@ function normalizeEmbedSegment(x, parentPlatform, depth, counter) {
     out.resource !== undefined ||
     (Array.isArray(out.content) && out.content.length > 0) ||
     out.truncated === true
-  check(hasPayload, 'empty_embed')
+  check(hasPayload, 'invalid_segment')
   return Object.freeze(out)
 }
 
 function normalizeSegments(list, currentPlatform, depth, counter) {
-  checkDenseArray(list, 'invalid_content')
-  check(list.length <= LIMITS.maxSegments, 'invalid_content')
+  check(Array.isArray(list) && list.length <= LIMITS.maxSegments, 'invalid_content')
   const out = []
   for (let i = 0; i < list.length; i++) {
     counter.total += 1
     check(counter.total <= LIMITS.maxTotalSegments, 'invalid_content')
+    check(Object.hasOwn(list, i), 'invalid_segment')
     const x = list[i]
-    check(isPlainObject(x), 'invalid_segment')
-    checkNoAccessors(x)
-    if (x.type === 'text') {
+    check(x && typeof x === 'object' && !Array.isArray(x), 'invalid_segment')
+    const typeDesc = Object.getOwnPropertyDescriptor(x, 'type')
+    check(!typeDesc || (!('get' in typeDesc) && !('set' in typeDesc)), 'invalid_fields')
+    const segType = Object.hasOwn(x, 'type') ? x.type : undefined
+    if (segType === 'text') {
       out.push(normalizeTextSegment(x))
-    } else if (x.type === 'mention') {
+    } else if (segType === 'mention') {
       out.push(normalizeMentionSegment(x))
-    } else if (x.type === 'resource') {
+    } else if (segType === 'resource') {
       out.push(normalizeResourceSegment(x))
-    } else if (x.type === 'embed') {
+    } else if (segType === 'embed') {
       out.push(normalizeEmbedSegment(x, currentPlatform, depth + 1, counter))
     } else {
       check(false, 'invalid_segment')
@@ -473,8 +479,12 @@ export function action(input, def) {
     'invalid_capability'
   )
   fields(input, ['version', 'id', 'name', 'args', 'idempotencyKey'])
-  checkMajorVersion(input.version)
-  check(input.name === def.name, 'invalid_action')
+  check(
+    Number.isSafeInteger(input.version) &&
+      SUPPORTED_VERSIONS.includes(input.version) &&
+      input.name === def.name,
+    'invalid_action'
+  )
   const paramKeys = Object.keys(def.params)
   const optionalSet = new Set(Array.isArray(def.optionalParams) ? def.optionalParams : [])
   const args = {}

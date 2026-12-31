@@ -7,10 +7,10 @@
 ## 1. 设计不变量（Invariants）
 
 1. **纯数据与深冻结**：所有协议构造器都执行防御性浅/深拷贝并递归 `Object.freeze`，调用方后续修改输入对象不会污染已校验载荷；修改返回值在严格模式下必抛异常。
-2. **封闭字段白名单与防 TOCTOU**：`fields()` 仅接受纯对象（`Object.prototype` 或 `null` 原型），拒绝 Symbol 键、getter/setter 访问器、原型污染键（`__proto__` / `constructor` / `prototype`）与未声明字段。
+2. **封闭字段白名单与防 TOCTOU**：`fields()` 仅接受标准纯对象（`Object.getPrototypeOf(value) === Object.prototype`，严格拒绝 `Object.create(null)`、数组、类实例等非标准原型对象），同时拒绝 Symbol 键、getter/setter 访问器、原型污染键（`__proto__` / `constructor` / `prototype`）与未声明字段。
 3. **无权柄载荷（Zero Authority in Payloads）**：入站事件、嵌入内容、资源句柄与动作参数**严禁**携带权限声明（`owner`、`isOwner`、`admin`、`role`、`scope`、`trusted`）、路由目标（`target`、`chatId`、`conversationId`、`sessionId`、`replyTo`）或原始凭据/外链（`token`、`cookie`、`apiKey`、`url`）。权限始终由本地可信策略层根据可信配置计算。
 4. **资源即不透明句柄（Opaque Capability Handles）**：`Resource` 只描述 `(platform, kind, id)` 及可选结构关系，不携带 URL 或凭据，由各平台注入的本地 `service` 解析，阻断 SSRF 与跨会话越权。
-5. **版本严格失效关闭（Fail-Closed）**：主版本号 `version` 仅接受 `SUPPORTED_VERSIONS`（当前为 `[1]`）；未知主版本（如 `0`、`2`、非整数）一律抛出 `unsupported_version`。
+5. **版本严格失效关闭（Fail-Closed）**：主版本号 `version` 仅接受 `SUPPORTED_VERSIONS`（当前为 `[1]`）；`resource` / `event` / `capability` / `actionResult` 遇到不支持主版本时抛出 `unsupported_version`，`action()` 保持 `v1.0` 基线兼容在版本或名称不匹配时统一抛出 `invalid_action`。
 
 ---
 
@@ -22,7 +22,7 @@
 | `name(v)` | `string`，匹配 `/^[a-z][a-z0-9_-]{0,31}$/`（1–32 字符，**不含 `:` 与大写**） | `invalid_name` |
 | `label(v)` | `string`，长度 `<= 120`，无 C0/DEL/C1 控制字符与 BiDi 欺骗符（`\u202a-\u202e`、`\u2066-\u2069`），且为合法 UTF-16（`isWellFormed()`） | `invalid_label` |
 | `check(ok, code)` | 断言辅助，失败抛出带 `.code` 属性的 `Error` | `code`（默认 `invalid`） |
-| `fields(obj, keys)` | 纯对象 + 无访问器 + 无 Symbol 键 + 所有键属于 `keys` | `invalid_fields` |
+| `fields(obj, keys)` | 标准纯对象（`Object.prototype`）+ 无访问器 + 无 Symbol 键 + 所有键属于 `keys` | `invalid_fields` |
 
 ### 协议限额（`LIMITS`）
 
@@ -132,7 +132,7 @@
 }
 ```
 
-- 校验 `def` 合法、`input.version === 1`、`input.name === def.name`。
+- 校验 `def` 合法、`input.version === 1` 且 `input.name === def.name`（不匹配统一抛出 `invalid_action`，与 `v1.0` 基线一致）。
 - `args` 严格匹配 `def.params` 白名单：非 `optionalParams` 的参数必传（`missing_param`）；`int` 为非负安全整数（`-0` 归一化为 `0`）；`text` 去空白后非空且 `<= 8192` 字符；`ref` 合法 `token`。
 - `args` 序列化 `<= 16384` 字节（`args_too_large`）；可选 `idempotencyKey`（`token`）。
 
@@ -175,7 +175,7 @@
 ```
 
 - **来源继承（Provenance）**：`embed.platform` 缺省时继承外层作用域的 `platform`；显式传入时独立保留真实提供方（如外层 `qq` 事件内嵌 `bili` 卡片，卡片内深层 `quote` 继承 `bili`）。
-- **非空约束**：至少包含非空 `title`、`resource`、非空 `content` 或 `truncated: true` 之一，否则抛出 `empty_embed`。
+- **非空与结构约束**：缺失或非法 `kind`、非布尔 `truncated`、空 `embed`（未含非空 `title` / `resource` / 非空 `content` / `truncated: true`）、稀疏数组空洞及未知段类型统一抛出 `invalid_segment`（兼容 `v1.0` 基线）；合法 `kind` 的 `embed` 若携带越权/外链字段则抛出 `invalid_fields`。
 - **递归与规模护栏**：最大嵌套深度 `LIMITS.maxEmbedDepth = 3`（超限抛出 `embed_too_deep`），整棵事件树总分段 `<= 128`，总字节 `<= 65536`。
 - **权威隔离**：`embed` 与 `embed.author` 均不可携带权限/路由/URL 字段；`embed.author` 仅为非权威引用署名，永不覆盖外层 `event.sender`。
 - **遍历与提取**：提供 `walkContent(content, visitor, { platform })` 与 `extractResources(evtOrContent)`，跨嵌套提取去重资源并检测同 key 冲突（`resource_conflict`）。
@@ -200,7 +200,7 @@
 1. **版本协商**：
    - `isVersionCompatible(version, supported = [1])`
    - `negotiateVersion(offered, supported = [1])`：选择双方共同支持的最高主版本号，不兼容返回 `null`。
-2. **严格主版本边界**：`resource` / `event` / `action` / `actionResult` 仅接受 `version === 1`；`capability` 支持省略 `version`（兼容 `v1.0`）或显式 `version: 1`，其余主版本一律抛出 `unsupported_version`。
+2. **严格主版本边界**：`resource` / `event` / `actionResult` 仅接受 `version === 1`（否则抛 `unsupported_version`）；`capability` 支持省略 `version`（兼容 `v1.0`）或显式 `version: 1`（否则抛 `unsupported_version`）；`action` 仅接受 `version === 1` 且 `name === def.name`（否则按 `v1.0` 基线抛 `invalid_action`）。
 3. **旧版迁移（`v0 -> v1`）**：
    - `migrateResource(input)`：将缺省/`0` 版本的 `provider` → `platform`、`title` → `label` 升级为标准 `v1`。
    - `migrateEvent(input)`：将缺省/`0` 版本的 `timestamp` → `at`、`channel` → `conversation`、`user` → `sender`、`text` 简写 → `content`，并递归迁移嵌套 `resource`/`embed`。
