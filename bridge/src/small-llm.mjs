@@ -22,6 +22,8 @@ export class SmallLlmClient {
     env = process.env,
     limits = {},
     defaultTimeoutMs = 30_000,
+    providerAlerts = null,
+    defaultProvider = '',
   } = {}) {
     this.llmPath = llmPath;
     this.logger = logger;
@@ -30,6 +32,8 @@ export class SmallLlmClient {
     this.runner = runner;
     this.env = env;
     this.defaultTimeoutMs = defaultTimeoutMs;
+    this.providerAlerts = providerAlerts;
+    this.defaultProvider = String(defaultProvider || env?.WHALE_LLM_PROVIDER || 'deepseek').trim() || 'deepseek';
     this.limits = Object.create(null);
     for (const [k, def] of Object.entries(DEFAULT_ORIGIN_LIMITS)) {
       this.limits[k] = { ...def, ...(limits[k] || {}) };
@@ -122,17 +126,42 @@ export class SmallLlmClient {
       : await this._runSubprocess(payload, { origin, turnId });
 
     const doneMs = this.now();
+    const provider = String(opts.provider || this.defaultProvider || 'deepseek');
+    const model = String(payload?.model || opts.model || this.env?.WHALE_LLM_MODEL || '');
     if (out?.ok) {
       st.ok += 1;
       st.consecutiveFailures = 0;
       st.lastError = '';
       if (st.circuitUntil <= doneMs) st.circuitUntil = 0;
+      try {
+        this.providerAlerts?.recordSmallLlmOutcome?.({
+          provider,
+          model,
+          ok: true,
+          turnId,
+          at: doneMs,
+        });
+      } catch { /* never break caller */ }
       return out;
     }
 
     st.errors += 1;
     const errCode = String(out?.err || (out === null ? 'helper-unavailable' : 'invalid-output'));
     st.lastError = errCode;
+    const alreadyRecorded = Boolean(out && typeof out === 'object' && out._alertRecorded);
+    if (alreadyRecorded) delete out._alertRecorded;
+    if (errCode !== 'budget' && !alreadyRecorded) {
+      try {
+        this.providerAlerts?.recordSmallLlmOutcome?.({
+          provider,
+          model,
+          ok: false,
+          err: errCode,
+          turnId,
+          at: doneMs,
+        });
+      } catch { /* never break caller */ }
+    }
     if (errCode === 'budget') {
       st.skippedBudget += 1;
       this._tripCircuit(st, lim, 'budget', doneMs);
@@ -195,7 +224,23 @@ export class SmallLlmClient {
             code === 3 ? 'missing-key' : /^budget /.test(reason) ? 'budget' :
               /fetch failed|network|ECONN/i.test(reason) ? 'network' : 'helper-exit-' + code;
           this.logger?.warn?.('llm helper failed: ' + err);
-          return resolve({ ok: false, err });
+          let alertRecorded = false;
+          if (this.providerAlerts?.recordSmallLlmOutcome) {
+            try {
+              this.providerAlerts.recordSmallLlmOutcome({
+                provider: this.defaultProvider || 'deepseek',
+                model: String(payload?.model || this.env?.WHALE_LLM_MODEL || ''),
+                ok: false,
+                err,
+                reason,
+                httpStatus: status ? Number(status) : undefined,
+                turnId,
+                at: this.now(),
+              });
+              alertRecorded = true;
+            } catch { /* never break caller */ }
+          }
+          return resolve(alertRecorded ? { ok: false, err, _alertRecorded: true } : { ok: false, err });
         }
         try {
           resolve(JSON.parse(stdout.trim()));

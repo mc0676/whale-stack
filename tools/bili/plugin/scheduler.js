@@ -185,6 +185,7 @@ function wakePrompt(st) {
   ].join('\n')
 }
 
+import { fetchBiliRuntimeMode, shouldFenceLegacyAction } from './runtime-fence.mjs'
 export function startScheduler(ctx, opts) {
   const {
     dshHome,
@@ -253,10 +254,46 @@ export function startScheduler(ctx, opts) {
   let stopped = false
   let planning = false
   let waking = false
+  let cachedRuntimeMode = {
+    mode: {
+      runtime: process.env.WHALE_BILI_RUNTIME === 'v1' ? 'v1' : 'legacy',
+      domains: { dm: true, browse: true, social: true, allowWrite: false },
+      v1PollerOwned: process.env.WHALE_BILI_V1_POLLER_OWNED === '1' || process.env.WHALE_BILI_V1_POLLER_OWNED === 'true',
+    },
+    at: 0,
+    inflight: false,
+  }
+  function refreshRuntimeModeAsync() {
+    if (stopped || cachedRuntimeMode.inflight || opts.execute) return
+    const now = Date.now()
+    if (now - cachedRuntimeMode.at < 15_000) return
+    cachedRuntimeMode.inflight = true
+    cachedRuntimeMode.at = now
+    void fetchBiliRuntimeMode({
+      bridgeUrl: process.env.WHALE_BRIDGE_URL || 'http://127.0.0.1:3010/bridge',
+    }).then((m) => {
+      if (!stopped && m) cachedRuntimeMode.mode = m
+    }).catch(() => {}).finally(() => {
+      cachedRuntimeMode.inflight = false
+    })
+  }
+  function getRuntimeFenceSync(actionKind) {
+    const envRt = process.env.WHALE_BILI_RUNTIME
+    if (envRt === 'v1' || envRt === 'legacy') {
+      return shouldFenceLegacyAction({
+        runtime: envRt,
+        domains: cachedRuntimeMode.mode.domains,
+        v1PollerOwned: process.env.WHALE_BILI_V1_POLLER_OWNED === '1' || process.env.WHALE_BILI_V1_POLLER_OWNED === 'true',
+      }, actionKind)
+    }
+    refreshRuntimeModeAsync()
+    return shouldFenceLegacyAction(cachedRuntimeMode.mode, actionKind)
+  }
   async function tick() {
     const expected=revision
     if (stopped || planning || waking) return
     if (!ctx.sessionController) return           // 服务还没就绪 → 下一 tick 再来
+    if (getRuntimeFenceSync('browse_poll').fenced) { runtime.note('night', { state: 'v1-managed' }); return }
     const st = readState()
     const t = today()
 
@@ -408,6 +445,7 @@ async function bridgePost(route,payload) {
   })
   async function dmTick() {
     if(stopped || dmBusy)return
+    if(getRuntimeFenceSync('dm_poll').fenced){runtime.note('dm',{state:'v1-managed'});return}
     const cfg=JSON.parse(fs.readFileSync(CFG_FILE_REF,'utf8'))
     if(!cfg.listen?.dm){runtime.note('dm',{state:'disabled'});return}
     if(!ctx.sessionController)throw Object.assign(Error(),{code:'NO_SESSION_CONTROLLER'})
@@ -472,6 +510,7 @@ async function bridgePost(route,payload) {
 
   async function listenTick() {
     if (stopped || listening) return
+    if (getRuntimeFenceSync('social_poll').fenced) { runtime.note('comment', { state: 'v1-managed' }); return }
     let cfg
     try { cfg = JSON.parse(fs.readFileSync(CFG_FILE_REF, 'utf8')) } catch { cfg = {} }
     const L = cfg.listen ?? {}
@@ -546,6 +585,16 @@ async function bridgePost(route,payload) {
   // 为什么放独立循环：tick() 会在"今天 done"时提前 return ✗，直播间不能跟着停 ✓
   async function liveTick() {
     if (stopped) return
+    if (getRuntimeFenceSync('live_poll').fenced) {
+      runtime.note('live', { state: 'v1-managed' })
+      if (liveProc !== null) {
+        liveStopping = true
+        try { liveProc.kill() } catch {}
+        liveProc = null
+        liveRetryAt = 0
+      }
+      return
+    }
     // ⚠️ 2026-10-18 主人定：直播间是**独立开关** —— 点开就开始、关掉就停（不受作息影响 ✓）
     if (ctx.sessionController) {
       let cur = {}

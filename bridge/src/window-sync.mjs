@@ -774,20 +774,83 @@ export class WindowSync {
         const fittableTotal = fittable.reduce((sum, ex) => sum + ex.unseenBytes, 0);
         const needNoticeReserve = fittableTotal > cap || unnotifiedOversized.length > 0;
         const maxNoticeBytes = needNoticeReserve ? bytes(makeNotice(candidateExchanges)) + 1 : 0;
-        selected = pickWithBudget(Math.max(0, cap - maxNoticeBytes));
+
+        // In new_window mode, if the newest exchange itself exceeds cap, never skip it in favor of
+        // much older tiny exchanges: excerpt the newest exchange first (non-ackable) and fill any
+        // remaining budget with recent fittable exchanges.
+        let newestOversizedExcerptBytes = 0;
+        if (windowInfo.mode === 'new_window' && unnotifiedOversized.length > 0 && fittable.length > 0) {
+          const newestAll = unseenExchanges.slice().sort((a, b) => b.unseenLastSeq - a.unseenLastSeq)[0];
+          if (newestAll && newestAll.unseenBytes > cap && !isAlreadyNotifiedOversized(newestAll)) {
+            const avail = Math.max(0, cap - maxNoticeBytes);
+            const excerptBudget = Math.min(avail, Math.max(768, Math.floor(avail * 0.6)));
+            const firstUser = newestAll.unseenMsgs.find((m) => !m.is_bot);
+            const firstBot = newestAll.unseenMsgs.find((m) => m.is_bot);
+            const built = [];
+            let builtBytes = 0;
+            if (firstUser && excerptBudget >= 128) {
+              const userMax = firstBot ? Math.min(firstUser.lineBytes, Math.max(128, Math.floor(excerptBudget * 0.4))) : excerptBudget;
+              const userFit = firstUser.lineBytes <= userMax
+                ? { text: firstUser.line, excerpt: false }
+                : fitRowVerbatimPrefix(firstUser.fields, userMax - 1);
+              if (userFit) {
+                const bLen = bytes(userFit.text) + 1;
+                if (builtBytes + bLen <= excerptBudget) {
+                  built.push({
+                    seq: firstUser.seq,
+                    text: userFit.text,
+                    detail: true,
+                    brief: false,
+                    excerpt: userFit.excerpt,
+                    sync: true,
+                    exchangeId: null,
+                    ackable: false,
+                  });
+                  builtBytes += bLen;
+                }
+              }
+            }
+            if (firstBot && excerptBudget - builtBytes >= 96) {
+              const botFit = fitRowVerbatimPrefix(firstBot.fields, excerptBudget - builtBytes - 1);
+              if (botFit) {
+                const bLen = bytes(botFit.text) + 1;
+                if (builtBytes + bLen <= excerptBudget) {
+                  built.push({
+                    seq: firstBot.seq,
+                    text: botFit.text,
+                    detail: true,
+                    brief: false,
+                    excerpt: botFit.excerpt,
+                    sync: true,
+                    exchangeId: null,
+                    ackable: false,
+                  });
+                  builtBytes += bLen;
+                }
+              }
+            }
+            if (built.length) {
+              fallbackItems = built;
+              newestOversizedExcerptBytes = builtBytes;
+            }
+          }
+        }
+
+        const remainingForFittable = Math.max(0, cap - maxNoticeBytes - newestOversizedExcerptBytes);
+        selected = pickWithBudget(remainingForFittable);
         // Starvation guard: never let an oversized exchange's notice reserve block a fittable smaller exchange
-        if (selected.length === 0 && fittable.length > 0 && maxNoticeBytes > 0) {
+        if (selected.length === 0 && fittable.length > 0 && maxNoticeBytes > 0 && newestOversizedExcerptBytes === 0) {
           selected = pickWithBudget(cap);
         }
 
         const selectedSet = new Set(selected);
         const omittedList = unseenExchanges.filter((ex) => !selectedSet.has(ex));
         omittedExchanges = omittedList.length;
-        usedBytes = selected.reduce((sum, ex) => sum + ex.unseenBytes, 0);
+        usedBytes = selected.reduce((sum, ex) => sum + ex.unseenBytes, 0) + newestOversizedExcerptBytes;
         const unnotifiedOmitted = omittedList.filter((ex) => ex.unseenBytes <= cap || !isAlreadyNotifiedOversized(ex));
         allOmittedAlreadyNotified = omittedExchanges > 0 && unnotifiedOmitted.length === 0;
 
-        if (selected.length > 0 && omittedExchanges > 0) {
+        if ((selected.length > 0 || fallbackItems.length > 0) && omittedExchanges > 0) {
           degradeReason = allOmittedAlreadyNotified ? 'oversized_notified' : 'budget_overflow';
         }
       }
@@ -798,7 +861,7 @@ export class WindowSync {
       const unnotifiedOmitted = omittedListForFallback.filter((ex) => ex.unseenBytes <= cap || !isAlreadyNotifiedOversized(ex));
       const unnotifiedOversized = omittedListForFallback.filter((ex) => ex.unseenBytes > cap && !isAlreadyNotifiedOversized(ex));
 
-      if (selected.length === 0) {
+      if (selected.length === 0 && fallbackItems.length === 0) {
         if (allOmittedAlreadyNotified) {
           degradeReason = 'oversized_notified';
           noticeSuppressed = true;

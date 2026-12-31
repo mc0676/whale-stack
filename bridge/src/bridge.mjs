@@ -3,6 +3,9 @@ import { browserTool, browserSummary } from './browser-tool.mjs';
 import { qqAction, shareVideo } from './qq-actions.mjs';
 import { biliVideo, searchBili } from './bili-video.mjs';
 import { BiliDeliveryManager, BILI_DELIVERY_CODES } from './bili-delivery.mjs';
+import { createBiliRuntimeFacade } from './bili-runtime.mjs';
+import { createBridgeProviderAlerts } from './provider-alerts-wiring.mjs';
+import { createBridgeReceiptAttribution } from './receipt-attribution-wiring.mjs';
 import { sampleQQVideo } from './qq-video.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -91,9 +94,25 @@ export class WhaleBridge {
       ? path.join(path.dirname(cfg.storage.dbPath), 'media')
       : null;
     this.biliSessions = new Map();
-    this.biliDelivery = deps.biliDelivery ?? new BiliDeliveryManager(this.storage.db, {
-      transport: deps.biliTransport ?? null,
-      config: deps.biliDeliveryConfig ?? cfg.behavior?.biliDelivery ?? {},
+    const effectiveBiliCfg = deps.biliDeliveryConfig
+      ? { ...cfg, behavior: { ...(cfg.behavior || {}), biliDelivery: deps.biliDeliveryConfig } }
+      : cfg;
+    this.biliDelivery = deps.biliDelivery ?? createBiliRuntimeFacade({
+      db: this.storage.db,
+      cfg: effectiveBiliCfg,
+      logger: this.logger,
+      now: this.now,
+      legacyTransport: deps.biliTransport ?? null,
+      v1Transport: deps.biliV1Transport ?? null,
+    });
+    this.providerAlerts = deps.providerAlerts ?? createBridgeProviderAlerts({
+      cfg,
+      logger: this.logger,
+      now: this.now,
+    });
+    this.receiptAttribution = deps.receiptAttribution ?? createBridgeReceiptAttribution({
+      db: this.storage.db,
+      cfg,
       logger: this.logger,
       now: this.now,
     });
@@ -130,6 +149,7 @@ export class WhaleBridge {
       llmPath: this.runtimePaths.llmPath,
       logger: this.logger,
       now: this.now,
+      providerAlerts: this.providerAlerts,
     });
     this.wakePipeline = new WakePipeline({
       attention: this.attention,
@@ -374,6 +394,9 @@ export class WhaleBridge {
     this.privateWindow?.dispose();
     this.queue.stop();
     this.wakePipeline?.stop();
+    try { this.biliDelivery?.close?.(); } catch {}
+    try { this.providerAlerts?.close?.(); } catch {}
+    try { this.receiptAttribution?.close?.(); } catch {}
 
     for (const [echo, p] of this.pendingBridgeCalls) {
       clearTimeout(p.timer);
@@ -616,6 +639,18 @@ export class WhaleBridge {
         }
         const ok=this.turnTrace.report(body);
         if(ok&&body.traceId)this.control.recordRequest(body.traceId,this.turnTrace.find(body.chatId,body.mid));
+        if(body.stage==='request' && body.provider){
+          try{
+            this.providerAlerts?.recordTurnStageOutcome?.({
+              provider: body.provider,
+              model: body.model || '',
+              state: body.state || '',
+              providerError: body.providerError || null,
+              turnId: body.traceId || body.mid || '',
+              at: this.now(),
+            });
+          }catch{}
+        }
         return send(200,{ok});
       }
       if (sub === '/attention/leave' && req.method === 'POST') {
@@ -1288,6 +1323,10 @@ export class WhaleBridge {
         return send(200, this.biliDelivery.stats());
       }
 
+      if (sub === '/channel/bili/mode' && req.method === 'GET') {
+        return send(200, this.biliDelivery?.modeInfo?.() ?? { runtime: 'legacy', effectiveDmBackend: 'legacy' });
+      }
+
       if (sub === '/export' && req.method === 'GET') {
         const sinceSeq = Number(url.searchParams.get('sinceSeq') || 0);
         const limit = Number(url.searchParams.get('limit') || 200);
@@ -1858,16 +1897,26 @@ export class WhaleBridge {
 
       if (chatId) {
         const { full, summary } = summarizeSegments({ message: params.message });
-        const outTrace = this.control.outgoing(chatId, extractReplyId({ message: params.message }));
+        const replyId = extractReplyId({ message: params.message });
+        const outTrace = this.control.outgoing(chatId, replyId);
         sentChatId = chatId;
         sentTrace = outTrace || '';
         if (req.echo !== undefined && req.echo !== null) {
           sentEcho = String(req.echo);
           const candidate=this.attention.groups.get(chatId)?.focus?.candidate;
-          this.trackedOutbound.set(sentEcho, { chatType, chatId, full, summary, cleaned: boundaryCleaned, cleanReasons, ts: this.now(),candidate,trace:outTrace });
+          this.trackedOutbound.set(sentEcho, { chatType, chatId, full, summary, cleaned: boundaryCleaned, cleanReasons, ts: this.now(),candidate,trace:outTrace,replyTo:replyId });
           if (this.trackedOutbound.size > 300) {
             this.trackedOutbound.delete(this.trackedOutbound.keys().next().value);
           }
+          try {
+            this.receiptAttribution?.onDispatch?.({
+              dispatchId: sentEcho,
+              trace: outTrace || '',
+              chat: chatId,
+              replyTo: replyId || '',
+              at: this.now(),
+            });
+          } catch {}
         } else {
           this.recordBotReply({ chatType, chatId, full, summary, messageId: '', trace: outTrace });
         }
@@ -2461,9 +2510,29 @@ export class WhaleBridge {
           if (rec.inserted) this.dayDigest?.schedule(chatId, { now });
         }
         this.control.result({ trace: traceId, chatId, ts: now }, messageId, true);
+        try {
+          this.receiptAttribution?.onReceipt?.({
+            chat: chatId,
+            trace: traceId || '',
+            sid: sessionId || '',
+            messageId: messageId ? String(messageId) : '',
+            status: 'confirmed',
+            at: now,
+          });
+        } catch {}
       },
       recordFailed: ({ chatId, traceId, idempotencyKey, ts }) => {
-        this.control.result({ trace: traceId, chatId, ts: ts || this.now() }, `bili-fail-${String(idempotencyKey).slice(0, 12)}`, false);
+        const failAt = ts || this.now();
+        this.control.result({ trace: traceId, chatId, ts: failAt }, `bili-fail-${String(idempotencyKey).slice(0, 12)}`, false);
+        try {
+          this.receiptAttribution?.onReceipt?.({
+            chat: chatId,
+            trace: traceId || '',
+            dispatchId: idempotencyKey ? String(idempotencyKey) : '',
+            status: 'failed',
+            at: failAt,
+          });
+        } catch {}
       },
     };
   }
@@ -2717,7 +2786,22 @@ export class WhaleBridge {
       if (echo && this.trackedOutbound.has(echo)) {
         const info = this.trackedOutbound.get(echo);
         this.trackedOutbound.delete(echo);
-        this.control.result(info,msg.data?.message_id,msg.status==='ok' && (msg.retcode==null||Number(msg.retcode)===0));
+        const receiptOk = msg.status==='ok' && (msg.retcode==null||Number(msg.retcode)===0);
+        try {
+          const attrRes = this.receiptAttribution?.onReceipt?.({
+            chat: info.chatId,
+            dispatchId: echo,
+            trace: info.trace || '',
+            replyTo: info.replyTo || '',
+            messageId: msg.data?.message_id ? String(msg.data.message_id) : '',
+            status: receiptOk ? 'confirmed' : 'failed',
+            at: this.now(),
+          });
+          if (attrRes) {
+            this.receiptAttribution?.compareShadow?.({ legacyTrace: info.trace || null, attributionResult: attrRes });
+          }
+        } catch {}
+        this.control.result(info,msg.data?.message_id,receiptOk);
         if (msg.status === 'ok' && (msg.retcode==null || Number(msg.retcode)===0)) {
           if(info.desire){
             this.judgeTrace=info.trace;

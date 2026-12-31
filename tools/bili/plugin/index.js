@@ -19,6 +19,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { startScheduler } from './scheduler.js'
+import { fetchBiliRuntimeMode, shouldFenceLegacyAction } from './runtime-fence.mjs'
 
 // 2026-10-19：真 node 路径（Electron 的 process.execPath 是 Harness.exe ✗ 跑不了 node 脚本）
 const NODE_EXE = (() => {
@@ -319,6 +320,12 @@ function isLoopbackReq(req) {
     route('exact', '/dsh-bili/api/pending/approve', async (req, res) => {
       if (!isLoopbackReq(req)) { json(res, 403, { ok: false, error: '只接受本机回环访问' }); return }
       if (req.method !== 'POST') { json(res, 405, { ok: false }); return }
+      const rtMode = await fetchBiliRuntimeMode({ bridgeUrl: process.env.WHALE_BRIDGE_URL || 'http://127.0.0.1:3010/bridge' })
+      const fence = shouldFenceLegacyAction(rtMode, 'pending_approve')
+      if (fence.fenced) {
+        json(res, 409, { ok: false, error: fence.code || 'bili_v1_managed', runtime: rtMode.runtime })
+        return
+      }
       const b = JSON.parse(await readBody(req) || '{}')
       const id = String(b.id ?? '')
       if (!id) { json(res, 400, { ok: false, error: '需要 id' }); return }

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { snapshotProjection } from './history-projection.mjs';
+import { classifyStreamErrorTransient } from '../../src/provider-alerts-wiring.mjs';
 
 const budgetScript=fileURLToPath(new URL('../../../memory/tools/model_budget.py',import.meta.url));
 const valid=n=>Number.isSafeInteger(n) && n>=0;
@@ -143,6 +144,7 @@ export function observeRequests(ctx,cfg,base) {
     const output=[];
     let recorded=0;
     let firstContentAt=null
+    let providerError=null
     const qq=bound && /^(?:group|private):[1-9]\d*$/.test(chatId) && bound.cancel
     const clear=qq ? watchResponse({
       signal:options.signal,
@@ -169,10 +171,18 @@ export function observeRequests(ctx,cfg,base) {
         if (chunk.type==='usage') usage=usageOf(chunk.usage);
         if (chunk.type==='finish') {
           finished=true;
-          state=['error','aborted','cancelled'].includes(chunk.reason?.kind??chunk.reason)?'failed':'finished';
+          const finishKind=chunk.reason?.kind??chunk.reason;
+          state=['error','aborted','cancelled'].includes(finishKind)?'failed':'finished';
+          if(finishKind==='error' && chunk.reason?.error){
+            try{ providerError=classifyStreamErrorTransient(chunk.reason.error); }catch{}
+          }
         }
         yield chunk;
       }
+    } catch (err) {
+      state='failed';
+      try{ providerError=classifyStreamErrorTransient(err); }catch{}
+      throw err;
     } finally {
       clear?.()
       const finishedAt=Date.now();
@@ -186,6 +196,7 @@ export function observeRequests(ctx,cfg,base) {
         } catch { state='accounting-error'; }
       }
       if(!bili)await send({...record,state,startedAt,firstContentAt,finishedAt,...(usage??{}),microCny,
+        ...(providerError?{providerError}:{}),
         budgetState:!ticket?'observe':microCny===null?'unconfirmed':'settled'});
       save?.({stage:'result',state,usage,output,incomplete:!finished||recorded>=2097152});
     }

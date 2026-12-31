@@ -79,6 +79,9 @@ export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJs
       smallLlm: bridge.smallLlm?.stats?.(bridge.now()) ?? null,
       wake: bridge.wakePipeline?.stats?.() ?? null,
       privateWindow: bridge.privateWindow?.status?.(bridge, bridge.now()) ?? null,
+      providerAlerts: bridge.providerAlerts?.snapshot?.() ?? null,
+      receiptAttribution: bridge.receiptAttribution?.stats?.() ?? null,
+      biliRuntime: bridge.biliDelivery?.modeInfo?.() ?? null,
       memoryMb: {
         rss: Math.round(mem.rss / 1048576),
         heapUsed: Math.round(mem.heapUsed / 1048576),
@@ -337,6 +340,38 @@ export async function handleOperatorRoutes(bridge, { req, sub, url, send, readJs
       now,
     });
     send(200, report);
+    return true;
+  }
+
+  if (sub === '/ops/provider-alerts' && req.method === 'GET') {
+    const hasToken = Boolean(bridge.cfg.http?.accessToken || bridge.cfg.downstream?.accessToken);
+    if (!isLoopback && !hasToken) {
+      send(403, { error: 'loopback or token required' });
+      return true;
+    }
+    const rawLimit = Number(url.searchParams.get('limit') || 32);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 32;
+    send(200, {
+      ok: true,
+      snapshot: bridge.providerAlerts?.snapshot?.() ?? null,
+      recentEvents: bridge.providerAlerts?.recentEvents?.(limit) ?? [],
+    });
+    return true;
+  }
+
+  if (sub === '/ops/receipt-attribution' && req.method === 'GET') {
+    const hasToken = Boolean(bridge.cfg.http?.accessToken || bridge.cfg.downstream?.accessToken);
+    if (!isLoopback && !hasToken) {
+      send(403, { error: 'loopback or token required' });
+      return true;
+    }
+    const rawLimit = Number(url.searchParams.get('limit') || 32);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 32;
+    send(200, {
+      ok: true,
+      stats: bridge.receiptAttribution?.stats?.() ?? null,
+      pendingReviews: bridge.receiptAttribution?.listPendingReviews?.(limit) ?? [],
+    });
     return true;
   }
 

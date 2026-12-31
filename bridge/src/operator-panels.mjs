@@ -40,7 +40,7 @@ export function healthSnapshot(bridge,now=Date.now(),days=1){
   if(bridge.healthHistory && days!==0){
     const from=now-86400000*([1,7,30].includes(days)?days:1);
     const data=bridge.healthHistory.snapshot(from,now);
-    if(data.coverage!==null)return {...data,services:servicePoints(bridge,now)};
+    if(data.coverage!==null)return {...data,services:servicePoints(bridge,now),providerAlerts:bridge.providerAlerts?.snapshot?.()??null};
   }
   const from=now-86400000;
   const rows=bridge.storage.db.prepare(
@@ -64,7 +64,7 @@ export function healthSnapshot(bridge,now=Date.now(),days=1){
   }
   const services=servicePoints(bridge,now);
   // Point observations do not establish continuous coverage.
-  return {version:1,from,to:now,services,coverage:null,turns,tools:null};
+  return {version:1,from,to:now,services,coverage:null,turns,tools:null,providerAlerts:bridge.providerAlerts?.snapshot?.()??null};
 }
 function servicePoints(bridge,now){
   return [['网关',true],['QQ 上游',bridge.upstreamConnected],['主宿主',bridge.primary?.readyState===1]]

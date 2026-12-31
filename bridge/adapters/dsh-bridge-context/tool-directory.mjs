@@ -1,3 +1,5 @@
+import { shouldSkipLegacyDirectory } from './bili-platform-host.mjs';
+
 // These are lookup keys, never executable paths or user-controlled imports.
 function pathFor(name) {
   const folder = name.startsWith('qq_') ? 'qq'
@@ -39,6 +41,7 @@ export function mountDirectory(ctx, parse, pilot=process.env.WHALE_PILOT_CHAT, o
     if (last?.turn===turn && last.sid===sid && active.has(last)) return
     close(last)
     const chatId = parse(sid)
+    if (shouldSkipLegacyDirectory(chatId, opts.isBiliV1Active)) return
     if ((all ? !/^(?:(?:group|private):[1-9][0-9]*|bili:(?:owner|chat|public|comment|live|peer:[1-9]\d*))$/.test(chatId) : chatId!==pilot)) return
     const sandboxed = (chatId.startsWith('group:') || chatId.startsWith('bili:peer:')) &&
       typeof opts.isGroupSandbox === 'function' && Boolean(opts.isGroupSandbox(chatId, sid, agent))

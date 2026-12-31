@@ -252,6 +252,7 @@ export class Control {
     if(this.recent.size>256)this.recent.delete(this.recent.keys().next().value)
     this.saveTurn(t)
     if(sid)this.saveActiveTurn({chatId:chat,sid,traceId:trace,mid:String(mid),startedAt:now,endedAt:0})
+    try{this.b?.receiptAttribution?.onTurnStart?.({trace,chat,sid,mid:String(mid),at:now})}catch{}
   }
   adopt(body){
     const t=this.recent.get(body.traceId)
@@ -263,6 +264,7 @@ export class Control {
       this.saveActiveTurn({chatId:t.chat,sid:t.sid||body.sessionId||'',traceId:t.trace,mid:t.mid,startedAt:t.at,endedAt:0})
     }
     this.saveTurn(t)
+    try{this.b?.receiptAttribution?.onTurnAdopt?.({trace:t.trace,sid:t.sid||body.sessionId||'',adoptedAt:t.adoptedAt})}catch{}
   }
   turnNotice(body,kind){
     const t=this.recent.get(body.traceId)
@@ -298,6 +300,7 @@ export class Control {
     else if(!t.replies.length&&!t.confirmedAt&&t.status!=='发送失败')t.status=body.silent?'主动沉默':'结束 · 未关联出站'
     this.saveTurn(t)
     this.saveActiveTurn({chatId:t.chat,sid:t.sid||'',traceId:t.trace,mid:t.mid,startedAt:t.at,endedAt:t.endedAt})
+    try{this.b?.receiptAttribution?.onTurnEnd?.({trace:t.trace,endedAt:t.endedAt,outcome:body.outcome,silent:body.silent})}catch{}
     this.b?.wakePipeline?.recordCoreOutcome(t.chat,t.mid,t.replies.length>0||Boolean(t.confirmedAt))
   }
   hasActiveTurn(chat, now = this.now?.() ?? this.b?.now?.() ?? Date.now()) {

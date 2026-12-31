@@ -21,6 +21,7 @@ import { observeRequests, biliChannel } from './request-meter.mjs';
 import {createVideoReview, videoOutput, feelingGuidance, videoGuidance} from './video-review.mjs';
 export const name = 'dsh-bridge-context';
 import { mountDirectory } from './tool-directory.mjs';
+import { mountBiliPlatformHost } from './bili-platform-host.mjs';
 import { mountChatAgent } from './chat-agent.mjs';
 import { createBiliReplyForwarder } from './bili-reply.mjs';
 export const inject = ['systemPrompt', 'tools'];
@@ -211,9 +212,132 @@ export function apply(ctx, rawConfig = {}) {
       return false;
     }
   };
+  let biliModeCache = {
+    runtime: process.env.WHALE_BILI_RUNTIME === 'v1' ? 'v1' : 'legacy',
+    domains: { dm: true, browse: true, social: true, allowWrite: false },
+    fetchedAt: 0,
+  };
+  const refreshBiliMode = async () => {
+    try {
+      const headers = {};
+      if (cfg.accessToken) headers.Authorization = 'Bearer ' + cfg.accessToken;
+      const res = await fetch(`${base}/channel/bili/mode`, {
+        headers,
+        signal: AbortSignal.timeout(800),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && (data.runtime === 'v1' || data.runtime === 'legacy')) {
+        biliModeCache = {
+          runtime: data.runtime,
+          domains: data.domains && typeof data.domains === 'object' ? data.domains : biliModeCache.domains,
+          fetchedAt: Date.now(),
+        };
+      }
+    } catch { /* fail-closed to cached/env mode */ }
+  };
+  const isBiliV1Active = () => {
+    const envRt = process.env.WHALE_BILI_RUNTIME;
+    if (envRt === 'v1' || envRt === 'legacy') return envRt === 'v1';
+    if (!disposed && Date.now() - biliModeCache.fetchedAt > 15_000) void refreshBiliMode();
+    return biliModeCache.runtime === 'v1';
+  };
+  let disposed = false;
+  const modelRouteCache = new Map();
+  let modelRoutesRefreshTimer = null;
+  const applyCachedModelRoute = (agent) => {
+    if (disposed || !agent || typeof agent?.model?.select !== 'function') return false;
+    const sid = String(agent?.session?.id ?? '');
+    const target = parseChatIdFromSessionId(sid) || biliChannel(sid);
+    if (!target) return false;
+    const cached = modelRouteCache.get(target) || modelRouteCache.get('global');
+    if (!cached?.provider || !cached?.model) return false;
+    const cur = typeof agent.model.current === 'function' ? agent.model.current() : null;
+    if (cur && cur.provider === cached.provider && cur.model === cached.model) return true;
+    try {
+      agent.model.select({ provider: cached.provider, model: cached.model });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const refreshModelRoutes = async () => {
+    if (disposed) return;
+    try {
+      const headers = {};
+      if (cfg.accessToken) headers.Authorization = `Bearer ${cfg.accessToken}`;
+      const res = await fetch(`${base}/model-routes`, {
+        headers,
+        signal: AbortSignal.timeout(Math.max(800, Number(cfg.timeoutMs) || 800)),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const routes = Array.isArray(data?.routes) ? data.routes : [];
+      const next = new Map();
+      for (const r of routes) {
+        if (r?.chat_id && r?.provider && r?.model) {
+          next.set(String(r.chat_id), { provider: String(r.provider), model: String(r.model) });
+        } else if (r?.chatId && r?.provider && r?.model) {
+          next.set(String(r.chatId), { provider: String(r.provider), model: String(r.model) });
+        }
+      }
+      if (next.size || data?.routes) {
+        modelRouteCache.clear();
+        for (const [k, v] of next) modelRouteCache.set(k, v);
+      }
+    } catch { /* fail-open */ }
+  };
+  if (cfg.preloadModelRoutes !== false) {
+    void refreshModelRoutes();
+    modelRoutesRefreshTimer = setInterval(() => { void refreshModelRoutes(); }, 60_000);
+    modelRoutesRefreshTimer.unref?.();
+  }
+
+  const claimListeners = new Set();
+  const claimDisposers = new Set();
+  claimListeners.add(({ agent } = {}) => {
+    // Must run synchronously in agent/inbox/claimed BEFORE DSH snapshots this.model.current() for Step 0!
+    if (!applyCachedModelRoute(agent)) {
+      const sid = String(agent?.session?.id ?? '');
+      const target = parseChatIdFromSessionId(sid) || biliChannel(sid);
+      if (target && !disposed) {
+        void fetchModelRoute(target).then((r) => {
+          if (r?.provider && r?.model) {
+            modelRouteCache.set(target, { provider: String(r.provider), model: String(r.model) });
+          }
+        }).catch(() => {});
+      }
+    }
+  });
+  const dirCtx = ctx.on ? {
+    on(ev, fn) {
+      if (ev === 'agent/inbox/claimed') {
+        claimListeners.add(fn);
+        return () => claimListeners.delete(fn);
+      }
+      if (ev === 'dispose') {
+        claimDisposers.add(fn);
+        return () => claimDisposers.delete(fn);
+      }
+      return ctx.on(ev, fn);
+    },
+  } : ctx;
+  if (ctx.on) {
+    ctx.on('agent/inbox/claimed', (payload) => {
+      for (const fn of claimListeners) fn(payload);
+    });
+  }
   mountChatAgent(ctx, parseChatIdFromSessionId);
-  mountDirectory(ctx, parseChatIdFromSessionId, undefined, { isGroupSandbox, verifyElevated });
-  const disposers = [];
+  mountDirectory(dirCtx, parseChatIdFromSessionId, undefined, { isGroupSandbox, verifyElevated, isBiliV1Active });
+  const biliPlatformHost = mountBiliPlatformHost(dirCtx, parseChatIdFromSessionId, {
+    isBiliV1Active,
+    isDomainEnabled: (domain) => biliModeCache.domains?.[domain] !== false,
+  });
+  const disposers = [
+    () => { if (modelRoutesRefreshTimer) { clearInterval(modelRoutesRefreshTimer); modelRoutesRefreshTimer = null; } },
+    () => { for (const fn of claimDisposers) try { fn(); } catch {} claimDisposers.clear(); claimListeners.clear(); },
+    () => biliPlatformHost?.dispose?.(),
+  ];
   const turns=new WeakMap();
   const live=new Map();
   const biliReply = createBiliReplyForwarder({
@@ -223,7 +347,7 @@ export function apply(ctx, rawConfig = {}) {
     timeoutMs: cfg.biliDeliverTimeoutMs,
   });
   disposers.push(() => biliReply.dispose());
-  let observer, disposed = false, obsFailed = false;
+  let observer, obsFailed = false;
   const pendingObs = [];
   const pushPendingObs = (kind, args) => {
     if (obsFailed || disposed || pendingObs.length >= 64) return;
@@ -534,10 +658,15 @@ export function apply(ctx, rawConfig = {}) {
         const chatId = parseChatIdFromSessionId(sessionId);
         const biliRoute=biliChannel(sessionId);
         if ((chatId || biliRoute) && typeof agent?.model?.select === 'function') {
+          const routeTarget = chatId || biliRoute;
           try {
-            const route = await fetchModelRoute(chatId || biliRoute);
+            const route = await fetchModelRoute(routeTarget);
             if (route?.provider && route?.model) {
-              agent.model.select({ provider: route.provider, model: route.model });
+              modelRouteCache.set(routeTarget, { provider: String(route.provider), model: String(route.model) });
+              const cur = typeof agent.model.current === 'function' ? agent.model.current() : null;
+              if (!cur || cur.provider !== route.provider || cur.model !== route.model) {
+                agent.model.select({ provider: route.provider, model: route.model });
+              }
             }
           } catch { /* fail-open */ }
         }

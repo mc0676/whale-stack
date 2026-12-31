@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { normalizePrivateWindowConfig } from './private-window.mjs';
+import { normalizeBiliRuntimeConfig } from './bili-runtime.mjs';
+import { normalizeProviderAlertsConfig } from './provider-alerts-wiring.mjs';
+import { normalizeReceiptAttributionConfig } from './receipt-attribution-wiring.mjs';
 
 const DSH_HOME = process.env.DSH_HOME
   || path.join(process.env.HOME || process.env.USERPROFILE || homedir(), '.dsh');
@@ -10,7 +13,18 @@ const dshPath = (...parts) => path.join(DSH_HOME, ...parts);
 export const DEFAULT_CONFIG = {
   capabilityRoutes: { enabled: false, complexChars: 320 },
   models: [],
-  bili: { ownerMid: '' },
+  bili: {
+    ownerMid: '',
+    runtime: 'legacy',
+    v1DbPath: '',
+    v1: { dm: true, browse: true, social: true, allowWrite: false, pollerOwned: false },
+  },
+  providerAlerts: {
+    enabled: false,
+    thresholds: { quota: 1, rate_limit: 3, network: 3 },
+    recoverySuccessThreshold: 1,
+    maxRecentEvents: 32,
+  },
   // 人格卡文件路径（注入检视器直读展示）
   personaPath: dshPath('persona-card.md'),
   // 群名/昵称映射文件路径（对象层级树显示名称用）
@@ -52,6 +66,12 @@ export const DEFAULT_CONFIG = {
     sharedEvents: [],
     contextBootstrapLimit: 12,
     annotationTtlMs: 300_000,
+    receiptAttribution: {
+      mode: 'off',
+      fallbackGraceMs: 3000,
+      sessionPostEndMaxMs: 60000,
+      snapshotIntervalMs: 30000,
+    },
   },
   logging: {
     dir: 'logs',
@@ -300,6 +320,12 @@ export function normalizeConfig(raw = {}, rootDir = process.cwd(), opts = {}) {
   b.privateWindow = normalizePrivateWindowConfig(b.privateWindow);
   cfg.storage.dbPath = path.resolve(rootDir, cfg.storage.dbPath);
   cfg.logging.dir = path.resolve(rootDir, cfg.logging.dir);
+  const biliRt = normalizeBiliRuntimeConfig(cfg);
+  cfg.bili.runtime = biliRt.runtime;
+  cfg.bili.v1DbPath = biliRt.v1DbPath;
+  cfg.bili.v1 = { ...biliRt.v1 };
+  cfg.providerAlerts = normalizeProviderAlertsConfig(cfg);
+  cfg.storage.receiptAttribution = normalizeReceiptAttributionConfig(cfg);
   if (Array.isArray(b.commands?.verbs) && b.commands.verbs.includes('reset')) {
     b.commands.verbs = [...new Set([...b.commands.verbs, 'full', 'sandbox'])];
   }
