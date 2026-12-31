@@ -54,7 +54,9 @@ function determineEpistemic(items, minIndependentForFact, hasConflict = false) {
   const nonSpeculativePrimary = items.filter(
     (item) =>
       item.epistemicHint !== EPISTEMIC_STATUS.SPECULATION &&
-      item.originType !== ORIGIN_TYPES.DERIVED,
+      item.originType !== ORIGIN_TYPES.DERIVED &&
+      !item.isEmotionalExpression &&
+      !(item.emotionIntensity >= 0.7 && item.epistemicHint !== EPISTEMIC_STATUS.FACT),
   );
   if (nonSpeculativePrimary.length >= minIndependentForFact) {
     return EPISTEMIC_STATUS.FACT;
@@ -518,10 +520,25 @@ export function analyzeMemoryDeepening(input = {}) {
         )[0];
         for (const ev of contradicting) consumedEventIds.add(ev.eventId);
 
+        const corrEpistemic = determineEpistemic(
+          contradicting,
+          policy.consolidationMinIndependent,
+          false,
+        );
+        const onlyEmotionalOrSpeculative = contradicting.every(
+          (ev) =>
+            ev.isEmotionalExpression ||
+            ev.epistemicHint === EPISTEMIC_STATUS.SPECULATION ||
+            ev.originType === ORIGIN_TYPES.DERIVED ||
+            ev.emotionIntensity >= 0.7,
+        );
         const requiresReview =
-          mem.explicitRemember &&
-          !latest.explicitRemember &&
-          latest.kind !== EVIDENCE_KINDS.CORRECTION;
+          (mem.explicitRemember &&
+            !latest.explicitRemember &&
+            latest.kind !== EVIDENCE_KINDS.CORRECTION) ||
+          (mem.epistemicStatus === EPISTEMIC_STATUS.FACT &&
+            onlyEmotionalOrSpeculative &&
+            latest.kind !== EVIDENCE_KINDS.CORRECTION);
 
         suggestions.push({
           type: SUGGESTION_TYPES.CORRECTION,
@@ -533,11 +550,7 @@ export function analyzeMemoryDeepening(input = {}) {
           topicKey: mem.topicKey,
           oldValue: mem.value,
           newValue: latest.value,
-          epistemicStatus: determineEpistemic(
-            contradicting,
-            policy.consolidationMinIndependent,
-            false,
-          ),
+          epistemicStatus: corrEpistemic,
           protected: mem.explicitRemember,
           requiresReview,
           independentEvidenceCount: contradicting.length,
@@ -619,6 +632,22 @@ export function analyzeMemoryDeepening(input = {}) {
           policy.impressionFactMinIndependent,
           hasConflict,
         );
+        let earliestTs = items[0].timestamp;
+        let latestTs = items[0].timestamp;
+        let minValidUntil = null;
+        for (const it of items) {
+          if (it.timestamp < earliestTs) earliestTs = it.timestamp;
+          if (it.timestamp > latestTs) latestTs = it.timestamp;
+          if (it.validUntil !== null && (minValidUntil === null || it.validUntil < minValidUntil)) {
+            minValidUntil = it.validUntil;
+          }
+        }
+        const uncertainty = hasConflict
+          ? 0.85
+          : epistemicStatus === EPISTEMIC_STATUS.FACT
+            ? 0.15
+            : 0.7;
+
         suggestions.push({
           type: SUGGESTION_TYPES.PERSON_IMPRESSION,
           action: hasConflict ? 'impression_with_conflict' : 'propose_impression',
@@ -629,6 +658,15 @@ export function analyzeMemoryDeepening(input = {}) {
           proposedValue: latest.value,
           epistemicStatus,
           hasConflict,
+          uncertainty,
+          validUntil: minValidUntil,
+          provenance: {
+            sourceDomain: sample.sourceDomain,
+            permissionScope: sample.permissionScope,
+            eventIds: items.map((e) => e.eventId),
+            earliestTimestamp: earliestTs,
+            latestTimestamp: latestTs,
+          },
           independentEvidenceCount: items.length,
           evidenceEventIds: items.map((e) => e.eventId),
           advisoryOnly: true,
@@ -698,13 +736,15 @@ export function analyzeMemoryDeepening(input = {}) {
       const elapsedMs = asOf - mem.lastVerifiedAt;
       if (elapsedMs < policy.decayStaleAfterMs) continue;
 
-      if (mem.explicitRemember) {
+      if (mem.explicitRemember || mem.importantExperience) {
         diagnostics.protectedFromDecay.push({
           memoryId: mem.memoryId,
           sourceDomain: mem.sourceDomain,
           permissionScope: mem.permissionScope,
           elapsedMs,
-          code: DIAGNOSTIC_CODES.PROTECTED_FROM_DECAY,
+          code: mem.explicitRemember
+            ? DIAGNOSTIC_CODES.PROTECTED_FROM_DECAY
+            : DIAGNOSTIC_CODES.IMPORTANT_EXPERIENCE_PROTECTED,
         });
         continue;
       }
@@ -715,6 +755,7 @@ export function analyzeMemoryDeepening(input = {}) {
       suggestions.push({
         type: SUGGESTION_TYPES.DECAY,
         action: 'decay_candidate',
+        recommendedEffect: 'lower_priority',
         memoryId: mem.memoryId,
         sourceDomain: mem.sourceDomain,
         permissionScope: mem.permissionScope,

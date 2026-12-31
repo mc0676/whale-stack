@@ -38,3 +38,5 @@ export {
   selectMemorySuggestions,
   toTrustedScope,
 } from './selector.mjs';
+
+export { runImpressionForgettingCycle } from './lifecycle.mjs';

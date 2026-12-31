@@ -29,6 +29,8 @@ export const ORIGIN_TYPES = Object.freeze({
   RECALL: 'recall',
   REINJECTION: 'reinjection',
   MEMORY_ECHO: 'memory_echo',
+  SELF_RESTATEMENT: 'self_restatement',
+  EMOTION_EXPRESSION: 'emotion_expression',
   DERIVED: 'derived',
 });
 
@@ -47,6 +49,7 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   CROSS_DOMAIN_TARGET_BLOCKED: 'cross_domain_target_blocked',
   CROSS_DOMAIN_RETRACTION_BLOCKED: 'cross_domain_retraction_blocked',
   PROTECTED_FROM_DECAY: 'explicit_remember_protected',
+  IMPORTANT_EXPERIENCE_PROTECTED: 'important_experience_protected',
 });
 
 export const DEFAULT_POLICY = Object.freeze({

@@ -83,11 +83,31 @@ export function validateEvidenceItem(raw) {
   const isRecallOrReinjection =
     Boolean(raw.isRecall) ||
     Boolean(raw.isReinjection) ||
+    Boolean(raw.isSelfRestatement) ||
     kind === EVIDENCE_KINDS.RECALL ||
     kind === EVIDENCE_KINDS.REINJECTION ||
     originType === ORIGIN_TYPES.RECALL ||
     originType === ORIGIN_TYPES.REINJECTION ||
-    originType === ORIGIN_TYPES.MEMORY_ECHO;
+    originType === ORIGIN_TYPES.MEMORY_ECHO ||
+    originType === ORIGIN_TYPES.SELF_RESTATEMENT;
+
+  const isEmotionalExpression =
+    Boolean(raw.isEmotionalExpression) ||
+    Boolean(raw.emotionOnly) ||
+    originType === ORIGIN_TYPES.EMOTION_EXPRESSION;
+
+  const emotionIntensity =
+    typeof raw.emotionIntensity === 'number' && Number.isFinite(raw.emotionIntensity)
+      ? Math.max(0, Math.min(1, raw.emotionIntensity))
+      : 0;
+
+  const relayOrOriginId = isNonEmptyString(raw.relayOfEventId)
+    ? raw.relayOfEventId.trim()
+    : isNonEmptyString(raw.canonicalEventId)
+      ? raw.canonicalEventId.trim()
+      : isNonEmptyString(raw.originEventId)
+        ? raw.originEventId.trim()
+        : null;
 
   const retractedEventIds = [];
   if (isNonEmptyString(raw.retractsEventId)) {
@@ -126,7 +146,9 @@ export function validateEvidenceItem(raw) {
       kind,
       originType,
       isRecallOrReinjection,
-      originEventId: isNonEmptyString(raw.originEventId) ? raw.originEventId.trim() : null,
+      isEmotionalExpression,
+      emotionIntensity,
+      originEventId: relayOrOriginId,
       echoOfEventId: isNonEmptyString(raw.echoOfEventId) ? raw.echoOfEventId.trim() : null,
       subjectId: isNonEmptyString(raw.subjectId) ? raw.subjectId.trim() : null,
       topicKey: isNonEmptyString(raw.topicKey)
@@ -200,6 +222,7 @@ export function validateMemoryItem(raw) {
           ? EPISTEMIC_STATUS.SPECULATION
           : EPISTEMIC_STATUS.FACT,
       explicitRemember: Boolean(raw.explicitRemember || raw.pinned),
+      importantExperience: Boolean(raw.importantExperience || raw.importance === 'high'),
       createdAt,
       lastVerifiedAt,
       validUntil,
