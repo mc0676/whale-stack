@@ -37,6 +37,10 @@ export {
 } from './lifecycle.mjs';
 
 export {
+  runLongTermSimulation,
+} from './longterm-sim.mjs';
+
+export {
   canPrivateShareWithScope,
   canStudyWithScope,
   normalizePermissionScope,

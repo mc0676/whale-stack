@@ -83,7 +83,15 @@ function validateLifecycleContext(ctx) {
   const scopeId = assertNonEmptyString(ctx.scopeId, 'context.scopeId');
   const subjectId = assertNonEmptyString(ctx.subjectId, 'context.subjectId');
   const allowStudy = Boolean(ctx.allowStudy);
+  const allowPrivateShare = Boolean(ctx.allowPrivateShare);
+  const trustedSubject = Boolean(ctx.trustedSubject);
   const interacting = Boolean(ctx.interacting);
+  const energy = assertFiniteNumber(ctx.energy ?? 80, 'context.energy', { min: 0, max: 100 });
+  const lowEnergyThreshold = assertFiniteNumber(
+    ctx.lowEnergyThreshold ?? 25,
+    'context.lowEnergyThreshold',
+    { min: 0, max: 100 }
+  );
   const studyCostMicroCny = assertFiniteNumber(
     ctx.studyCostMicroCny ?? 0,
     'context.studyCostMicroCny',
@@ -102,7 +110,11 @@ function validateLifecycleContext(ctx) {
     scopeId,
     subjectId,
     allowStudy,
+    allowPrivateShare,
+    trustedSubject,
     interacting,
+    energy,
+    lowEnergyThreshold,
     studyCostMicroCny,
     nightStartHour,
     nightEndHour,
@@ -112,9 +124,17 @@ function validateLifecycleContext(ctx) {
 export function createShadowLifecycle(options = {}) {
   const interestMaxAgeMs =
     options.interestMaxAgeMs ?? options.sessionOptions?.interestMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000;
+  const interestHalfLifeMs =
+    options.interestHalfLifeMs ?? options.sessionOptions?.interestHalfLifeMs ?? null;
+  const minInterestScore =
+    options.minInterestScore ?? options.sessionOptions?.minInterestScore ?? 0.3;
+  const shareCooldownMs =
+    options.shareCooldownMs ?? options.sessionOptions?.cooldownMs ?? 30 * 60 * 1000;
   const maxEvidenceTopics = options.maxEvidenceTopics ?? 200;
   const maxEventsPerTopic = options.maxEventsPerTopic ?? 100;
   const maxLatestInterests = options.maxLatestInterests ?? 200;
+  const maxFeedbackTopics = options.maxFeedbackTopics ?? 200;
+  const maxShareCooldowns = options.maxShareCooldowns ?? 500;
 
   const session = createReviewedSession({
     ...options.sessionOptions,
@@ -123,37 +143,117 @@ export function createShadowLifecycle(options = {}) {
 
   let currentContext = validateLifecycleContext(options.context);
   let currentBudget = validateThreeTierBudget(options.budget);
-  let evidence = new Map(); // topicLockKey -> { domain, scopeId, subjectId, topicKey, activeEvents: Map<eid,{ts,valueDigest}>, retractedEvents: Set, conflict: boolean }
-  let latestInterests = null; // null | array of sanitized interest objects (no raw text)
+  let evidence = new Map(); // topicLockKey -> { domain, scopeId, subjectId, topicKey, activeEvents, retractedEvents, conflict }
+  let latestInterests = null; // null | array of sanitized interest objects
+  let topicFeedback = new Map(); // topicLockKey -> { kind, at, seenEventIds: Set }
+  let knownEventsByTopic = new Map(); // topicLockKey -> Set<eventId>
+  let shareCooldowns = new Map(); // topicLockKey -> untilMs
 
   function enforceEvidenceBounds() {
     while (evidence.size > maxEvidenceTopics) {
       const oldest = evidence.keys().next().value;
       evidence.delete(oldest);
     }
+    while (knownEventsByTopic.size > maxEvidenceTopics) {
+      const oldest = knownEventsByTopic.keys().next().value;
+      knownEventsByTopic.delete(oldest);
+    }
+  }
+
+  function enforceFeedbackAndShareBounds() {
+    while (topicFeedback.size > maxFeedbackTopics) {
+      const oldest = topicFeedback.keys().next().value;
+      topicFeedback.delete(oldest);
+    }
+    while (shareCooldowns.size > maxShareCooldowns) {
+      const oldest = shareCooldowns.keys().next().value;
+      shareCooldowns.delete(oldest);
+    }
+  }
+
+  function recordKnownEvents(topicLockKey, eventIds) {
+    let set = knownEventsByTopic.get(topicLockKey);
+    if (!set) {
+      set = new Set();
+      knownEventsByTopic.set(topicLockKey, set);
+    }
+    for (const eid of eventIds) {
+      set.add(eid);
+      while (set.size > maxEventsPerTopic) {
+        const oldest = set.values().next().value;
+        set.delete(oldest);
+      }
+    }
+    enforceEvidenceBounds();
   }
 
   function sanitizeInterestsSnapshot(interests) {
     if (!Array.isArray(interests)) {
       throw new TypeError('interests must be an array');
     }
-    return interests.slice(0, maxLatestInterests).map((item) => ({
-      domain: validateReviewedDomain(item.domain, 'interest.domain'),
-      scopeId: assertNonEmptyString(item.scopeId, 'interest.scopeId'),
-      subjectId: assertNonEmptyString(item.subjectId, 'interest.subjectId'),
-      topicKey: assertNonEmptyString(item.topicKey, 'interest.topicKey'),
-      timestamp: assertPositiveMs(item.timestamp, 'interest.timestamp'),
-      eventIds: Array.isArray(item.eventIds)
+    return interests.slice(0, maxLatestInterests).map((item) => {
+      const domain = validateReviewedDomain(item.domain, 'interest.domain');
+      const scopeId = assertNonEmptyString(item.scopeId, 'interest.scopeId');
+      const subjectId = assertNonEmptyString(item.subjectId, 'interest.subjectId');
+      const topicKey = assertNonEmptyString(item.topicKey, 'interest.topicKey');
+      const timestamp = assertPositiveMs(item.timestamp, 'interest.timestamp');
+      const eventIds = Array.isArray(item.eventIds)
         ? Array.from(new Set(item.eventIds.map((id) => assertNonEmptyString(id, 'interest.eventId'))))
-        : [],
-      conflict: Boolean(item.conflict),
-      retracted: Boolean(item.retracted),
-    }));
+        : [];
+      const score =
+        item.score !== undefined
+          ? assertFiniteNumber(item.score, 'interest.score', { min: 0, max: 1 })
+          : 1;
+      return {
+        domain,
+        scopeId,
+        subjectId,
+        topicKey,
+        timestamp,
+        eventIds,
+        score,
+        shareWorthy: Boolean(item.shareWorthy),
+        conflict: Boolean(item.conflict),
+        retracted: Boolean(item.retracted),
+      };
+    });
   }
 
   function setReviewedInterests(interests) {
-    latestInterests = sanitizeInterestsSnapshot(interests);
-    return latestInterests.length;
+    const sanitized = sanitizeInterestsSnapshot(interests);
+    latestInterests = sanitized;
+    for (const item of sanitized) {
+      const pKey = makePartitionKey(item.domain, item.scopeId, item.subjectId);
+      const tKey = makeTopicLockKey(pKey, item.topicKey);
+      if (!topicFeedback.has(tKey)) {
+        recordKnownEvents(tKey, item.eventIds);
+      }
+    }
+    return sanitized.length;
+  }
+
+  function markTopicFeedback({ domain, scopeId, subjectId, topicKey, kind, now }) {
+    assertPositiveMs(now, 'now');
+    const cleanKind = assertNonEmptyString(kind, 'kind');
+    if (cleanKind !== 'resolved' && cleanKind !== 'not_interested') {
+      throw new TypeError('kind must be "resolved" or "not_interested"');
+    }
+    const partitionKey = makePartitionKey(domain, scopeId, subjectId);
+    const topicLockKey = makeTopicLockKey(partitionKey, topicKey);
+    const seen = new Set(knownEventsByTopic.get(topicLockKey) ?? []);
+    const evEntry = evidence.get(topicLockKey);
+    if (evEntry) {
+      for (const eid of evEntry.activeEvents.keys()) {
+        seen.add(eid);
+      }
+    }
+    topicFeedback.set(topicLockKey, {
+      kind: cleanKind,
+      at: now,
+      seenEventIds: seen,
+    });
+    enforceFeedbackAndShareBounds();
+    return { ok: true, topicLockKey, kind: cleanKind, at: now };
   }
 
   function setContext(nextContext) {
@@ -196,6 +296,9 @@ export function createShadowLifecycle(options = {}) {
       const oldestId = entry.activeEvents.keys().next().value;
       entry.activeEvents.delete(oldestId);
     }
+    if (!topicFeedback.has(topicLockKey)) {
+      recordKnownEvents(topicLockKey, [e.eventId]);
+    }
     entry.conflict = hasDistinctValueDigests(entry.activeEvents);
     return {
       accepted: true,
@@ -233,6 +336,38 @@ export function createShadowLifecycle(options = {}) {
     return hour >= currentContext.nightStartHour || hour < currentContext.nightEndHour;
   }
 
+  function computeDecayedScore(item, now) {
+    const base = item.score ?? 1;
+    if (!interestHalfLifeMs || interestHalfLifeMs <= 0) return base;
+    const elapsed = now - item.timestamp;
+    if (elapsed <= 0) return base;
+    return base * Math.pow(0.5, elapsed / interestHalfLifeMs);
+  }
+
+  function filterLongTermEligibility(items, now) {
+    const eligible = [];
+    for (const item of items) {
+      if (item.timestamp > now) continue;
+      if (now - item.timestamp > interestMaxAgeMs) continue;
+      if (computeDecayedScore(item, now) < minInterestScore) continue;
+
+      const pKey = makePartitionKey(item.domain, item.scopeId, item.subjectId);
+      const tKey = makeTopicLockKey(pKey, item.topicKey);
+      const fb = topicFeedback.get(tKey);
+      if (fb) {
+        if (item.timestamp <= fb.at) continue;
+        const freshNewIds = item.eventIds.filter((eid) => !fb.seenEventIds.has(eid));
+        if (freshNewIds.length < 2) continue;
+        // Independent new evidence arrived after dismissal -> supersede old feedback
+        topicFeedback.delete(tKey);
+        recordKnownEvents(tKey, item.eventIds);
+      }
+
+      eligible.push(item);
+    }
+    return eligible;
+  }
+
   function buildEligibleInterestsFromEvidence(partitionKey, now) {
     const list = [];
     for (const entry of evidence.values()) {
@@ -254,11 +389,57 @@ export function createShadowLifecycle(options = {}) {
           topicKey: entry.topicKey,
           timestamp: latestTs,
           eventIds: validIds,
+          score: 1,
+          shareWorthy: false,
           conflict: entry.conflict,
+          retracted: false,
         });
       }
     }
     return list;
+  }
+
+  function pruneShareCooldowns(now) {
+    for (const [k, until] of shareCooldowns.entries()) {
+      if (until <= now) shareCooldowns.delete(k);
+    }
+  }
+
+  function tryPrivateShareSuggestion(partitionKey, eligibleInterests, now) {
+    if (
+      currentContext.domain.kind !== 'private_chat' ||
+      !currentContext.allowPrivateShare ||
+      !currentContext.trustedSubject
+    ) {
+      return null;
+    }
+    pruneShareCooldowns(now);
+    for (const item of eligibleInterests) {
+      if (!item.shareWorthy || item.conflict || item.retracted || item.eventIds.length < 2) {
+        continue;
+      }
+      const pKey = makePartitionKey(item.domain, item.scopeId, item.subjectId);
+      if (pKey !== partitionKey) continue;
+      const tKey = makeTopicLockKey(pKey, item.topicKey);
+      const until = shareCooldowns.get(tKey);
+      if (until !== undefined && until > now) continue;
+
+      shareCooldowns.set(tKey, now + shareCooldownMs);
+      enforceFeedbackAndShareBounds();
+      return Object.freeze({
+        action: LIFE_ACTIONS.SUGGEST_PRIVATE_SHARE,
+        status: 'suggested',
+        reason: REASON_CODES.SHARE_SUGGESTED,
+        topicId: item.topicKey,
+        proposalId: null,
+        reservedMicroCny: 0,
+        willExecute: false,
+        executeSend: false,
+        sideEffects: false,
+        backgroundTaskStarted: false,
+      });
+    }
+    return null;
   }
 
   function step(now, { interests } = {}) {
@@ -274,6 +455,19 @@ export function createShadowLifecycle(options = {}) {
         scopeId: currentContext.scopeId,
         subjectId: currentContext.subjectId,
         now,
+      });
+    } else if (currentContext.energy <= currentContext.lowEnergyThreshold) {
+      session.sweepExpired(now);
+      return Object.freeze({
+        action: LIFE_ACTIONS.REST,
+        status: 'no_proposal',
+        reason: REASON_CODES.ENERGY_LOW,
+        proposalId: null,
+        reservedMicroCny: 0,
+        willExecute: false,
+        executeSend: false,
+        sideEffects: false,
+        backgroundTaskStarted: false,
       });
     } else if (isNightQuietHour(now)) {
       session.sweepExpired(now);
@@ -295,17 +489,18 @@ export function createShadowLifecycle(options = {}) {
       currentContext.scopeId,
       currentContext.subjectId
     );
-    const activeInterests =
-      interests !== undefined
-        ? sanitizeInterestsSnapshot(interests)
+    const rawInterests =
+      latestInterests !== null
+        ? latestInterests
         : buildEligibleInterestsFromEvidence(partitionKey, now);
+    const activeInterests = filterLongTermEligibility(rawInterests, now);
 
     const effectiveRemaining =
       currentContext.studyCostMicroCny > currentBudget.perRequestMaxMicroCny
         ? 0
         : Math.min(currentBudget.turnRemainingMicroCny, currentBudget.cumulativeRemainingMicroCny);
 
-    return session.propose(activeInterests, {
+    const proposeRes = session.propose(activeInterests, {
       domain: currentContext.domain,
       scopeId: currentContext.scopeId,
       subjectId: currentContext.subjectId,
@@ -315,6 +510,18 @@ export function createShadowLifecycle(options = {}) {
       studyCostMicroCny: currentContext.studyCostMicroCny,
       interacting: currentContext.interacting,
     });
+
+    if (
+      !currentContext.interacting &&
+      proposeRes.action !== LIFE_ACTIONS.CONTINUE_STUDY &&
+      proposeRes.action !== LIFE_ACTIONS.DEFER &&
+      proposeRes.reason !== REASON_CODES.COOLDOWN_ACTIVE
+    ) {
+      const shareDecision = tryPrivateShareSuggestion(partitionKey, activeInterests, now);
+      if (shareDecision) return shareDecision;
+    }
+
+    return proposeRes;
   }
 
   function cancelWithReason(proposalId, now, reason) {
@@ -358,6 +565,7 @@ export function createShadowLifecycle(options = {}) {
         (item) =>
           item.timestamp <= now &&
           now - item.timestamp <= interestMaxAgeMs &&
+          computeDecayedScore(item, now) >= minInterestScore &&
           item.eventIds.length >= 2
       );
       if (!validItem) {
@@ -424,7 +632,6 @@ export function createShadowLifecycle(options = {}) {
       });
     }
 
-    // 1. Re-verify active session match
     const currentPartitionKey = makePartitionKey(
       currentContext.domain,
       currentContext.scopeId,
@@ -434,18 +641,15 @@ export function createShadowLifecycle(options = {}) {
       return cancelWithReason(proposalId, now, 'session_switched');
     }
 
-    // 2. Re-verify current permission
     if (!currentContext.allowStudy) {
       return cancelWithReason(proposalId, now, REASON_CODES.PERMISSION_DENIED);
     }
 
-    // 3. Re-verify entire evidence group (from latest interests snapshot or evidence store)
     const evCheck = verifyEvidenceForProposal(proposal, now, interests);
     if (!evCheck.ok) {
       return cancelWithReason(proposalId, now, evCheck.reason);
     }
 
-    // 4. Re-verify cost stability & three-tier budget
     const cost = proposal.reservedMicroCny;
     if (currentContext.studyCostMicroCny !== cost) {
       return cancelWithReason(proposalId, now, 'cost_changed');
@@ -474,7 +678,14 @@ export function createShadowLifecycle(options = {}) {
       context: { ...currentContext, domain: { ...currentContext.domain } },
       budget: { ...currentBudget },
       session: session.exportSnapshot(),
-      latestInterests: latestInterests ? latestInterests.map((x) => ({ ...x, domain: { ...x.domain }, eventIds: [...x.eventIds] })) : null,
+      latestInterests: latestInterests
+        ? latestInterests.map((x) => ({ ...x, domain: { ...x.domain }, eventIds: [...x.eventIds] }))
+        : null,
+      topicFeedback: Array.from(topicFeedback.entries()).map(([k, v]) => [
+        k,
+        { kind: v.kind, at: v.at, seenEventIds: Array.from(v.seenEventIds) },
+      ]),
+      shareCooldowns: Array.from(shareCooldowns.entries()),
       evidence: Array.from(evidence.entries()).map(([k, v]) => [
         k,
         {
@@ -503,6 +714,30 @@ export function createShadowLifecycle(options = {}) {
       snap.latestInterests !== null && snap.latestInterests !== undefined
         ? sanitizeInterestsSnapshot(snap.latestInterests)
         : null;
+
+    const nextFeedback = new Map();
+    if (Array.isArray(snap.topicFeedback)) {
+      for (const pair of snap.topicFeedback) {
+        if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError('Invalid topicFeedback entry');
+        const [k, v] = pair;
+        nextFeedback.set(assertNonEmptyString(k, 'feedback.key'), {
+          kind: assertNonEmptyString(v.kind, 'feedback.kind'),
+          at: assertPositiveMs(v.at, 'feedback.at'),
+          seenEventIds: new Set(Array.isArray(v.seenEventIds) ? v.seenEventIds : []),
+        });
+      }
+    }
+
+    const nextShareCooldowns = new Map();
+    if (Array.isArray(snap.shareCooldowns)) {
+      for (const pair of snap.shareCooldowns) {
+        if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError('Invalid shareCooldowns entry');
+        nextShareCooldowns.set(
+          assertNonEmptyString(pair[0], 'shareCooldown.key'),
+          assertPositiveMs(pair[1], 'shareCooldown.until')
+        );
+      }
+    }
 
     const nextEvidence = new Map();
     if (Array.isArray(snap.evidence)) {
@@ -544,7 +779,6 @@ export function createShadowLifecycle(options = {}) {
             active.set(eid, { ts, valueDigest });
           }
         }
-        const conflict = hasDistinctValueDigests(active);
         nextEvidence.set(k, {
           domain,
           scopeId,
@@ -552,7 +786,7 @@ export function createShadowLifecycle(options = {}) {
           topicKey,
           activeEvents: active,
           retractedEvents: retracted,
-          conflict,
+          conflict: hasDistinctValueDigests(active),
         });
       }
     }
@@ -560,14 +794,18 @@ export function createShadowLifecycle(options = {}) {
     currentContext = nextCtx;
     currentBudget = nextBudget;
     latestInterests = nextLatestInterests;
+    topicFeedback = nextFeedback;
+    shareCooldowns = nextShareCooldowns;
     evidence = nextEvidence;
     enforceEvidenceBounds();
+    enforceFeedbackAndShareBounds();
   }
 
   return {
     setContext,
     setBudget,
     setReviewedInterests,
+    markTopicFeedback,
     ingestEvent,
     retractEvent,
     step,

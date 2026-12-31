@@ -12,7 +12,8 @@ modules/r8-life/
 ├── validate.mjs                # 抽象数据约定校验（sourceDomain, eventId, timestamp, permissionScope）
 ├── reviewed.mjs                # 三模块联合验收离线接口：validateReviewedEvent() 与 planReviewed()
 ├── session.mjs                 # createReviewedSession() 跨轮会话状态机（有效期、冷却、去重、预留、撤权、快照）
-├── lifecycle.mjs               # createShadowLifecycle() 统一生命周期入口（执行前复核、三层预算）与 7 天影子演练
+├── lifecycle.mjs               # createShadowLifecycle() 统一生命周期入口（长期兴趣衰减、反馈、私聊分享门控、执行前复核）与 7 天演练
+├── longterm-sim.mjs            # runLongTermSimulation() 30 天虚拟时钟多主体跨日断电回放
 ├── state.mjs                   # 纯内存状态、兴趣衰减、去重表、冷却表与 JSON 快照导出/恢复
 ├── planner.mjs                 # createLifePlanner() 决策引擎（打断恢复、预算门控、兴趣变化、只出建议）
 ├── test/
@@ -21,7 +22,9 @@ modules/r8-life/
 │   ├── reviewed.test.mjs       # 三模块联合验收契约单测（公共事件校验、完整域/许可/预算/独立事件门槛、防拼接碰撞）
 │   ├── session.test.mjs        # 会话并发、乱序、跨天边界、重启与故障回放单测
 │   ├── session-fuzz.test.mjs   # 篡改快照原子拒绝、内存上限、过期不重复扣款及随机状态机重启对比测试
-│   └── lifecycle.test.mjs      # 撤回证据/切换会话/三层预算失效取消预留、反例与 7 天影子演练测试
+│   ├── lifecycle.test.mjs      # 撤回证据/切换会话/三层预算失效取消预留、反例与 7 天影子演练测试
+│   ├── longterm.test.mjs       # 长期兴趣衰减、用户反馈/新证据重开、私聊分享门控与精力/分区隔离测试
+│   └── property.test.mjs       # 30 天断电回放与独立基准模型/性质测试（时钟跳变、缓存有界、不变量）
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -48,18 +51,23 @@ modules/r8-life/
 - `createReviewedSession({ interestMaxAgeMs, cooldownMs, proposalTtlMs, dedupeWindowMs, snapshot })`：复用 `planReviewed()`，按 `(domain, scopeId, subjectId)` 隔离状态，提供 `propose` / `confirm` / `settle` / `fail` / `cancel` / `sweepExpired` / `interrupt` / `revoke` / `exportSnapshot` / `hydrateSnapshot`。
   - **确认前后预算责任**：
     - **确认前（`propose` 阶段）**：由 `createReviewedSession` 负责本地预算预留（`reservedMicroCny` 从 `remainingMicroCny` 扣减，防止并发提议超卖）；超时、取消、失败、用户打断或撤权时由 `createReviewedSession` 自动释放预留。
-- `createShadowLifecycle({ context, budget, sessionOptions })` & `runShadowSimulation({ startMs, days })`：统一离线生命周期入口，支持直接接收记忆模块导出的 `interests`（`step(now, { interests })` / `setReviewedInterests(interests)`）并兼容 `ingestEvent`；派生缓存严格有界（`maxEvidenceTopics`、`maxEventsPerTopic`、`maxLatestInterests`）且仅保存 SHA-256 摘要，不存正文。在 `reverifyAndConfirm()` 阶段使用最新整组证据（过期/撤回/不同 `value` 冲突均取消预留）、当前权限、当前会话、成本一致性及三层预算（单次、整轮、累计）复核，任一失效即取消预留并释放预算；7 天可控时钟演练输出无隐私统计并验证无反复建议、无预算挤占、无饥饿。
+- `createShadowLifecycle({ context, budget, sessionOptions })` & `runShadowSimulation({ startMs, days })` & `runLongTermSimulation({ startMs, days })`：
+  - **`setReviewedInterests(interests)` 与 `step(now)` 语义一致性**：调用 `setReviewedInterests(interests)` 会将最新脱敏兴趣快照持久保存在 `latestInterests`，随后调用 `step(now)`（不传 `{ interests }`）或 `step(now, { interests })` 均基于该快照执行决策；若改用 `ingestEvent`/`retractEvent` 则自动切回事件流模式。
+  - **长期兴趣与动作边界**：支持 `interestHalfLifeMs` 指数衰减与 `minInterestScore` 阈值；`markTopicFeedback({ ..., kind: 'resolved' | 'not_interested', now })` 停止旧主题，仅在反馈之后收到 $\ge 2$ 条独立新 `eventIds` 时才重新考虑；`energy <= lowEnergyThreshold` 或夜间静默触发 `rest`；互动信号严格按 `(domain, scopeId, subjectId)` 分区隔离，绝不跨私聊泄漏；`suggest_private_share` 仅在 `domain.kind === 'private_chat'` 且 `allowPrivateShare === true && trustedSubject === true` 时建议且受冷却防重（绝不在 `group_chat` 或未授权/不可信私聊触发）。
+  - **执行前复核**：`reverifyAndConfirm()` 使用最新整组证据、当前权限、当前会话、成本一致性及三层预算复核，任一失效即取消预留并释放预算。
 
 输出（`decide(now)`）：
 - 动作枚举 `LIFE_ACTIONS`：`respond_user` | `rest` | `defer` | `continue_study` | `suggest_private_share` | `idle`
 - 所有决策固定携带 `sideEffects: false`、`executeSend: false`、`backgroundTaskStarted: false`。
 - 优先级：正在交流的用户（打断当前自主任务保存为 `interrupted`） > 低精力休息（`rest`） > 恢复被打断任务（`resumed: true`） > 队列任务 > 高兴趣私下分享建议 / 自主学习 > 约束延后（`defer`） > 允许无计划（`idle`, `hasPlan: false, plan: null`）。
 
-## 3. 离线验收结果
+## 3. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- `node --test modules/r8-life/test/*.test.mjs`：35/35 通过（0 失败，0 跳过）
-  - 覆盖：上述全部核心/契约/会话/并发/模糊测试，以及直接接入 `interests`、同主题不同 `value` 冲突拦截（不存正文）、二次确认幂等、同时多建议、成本变更、预算缩减、来源/会话切换、撤回重放、有界缓存与 7 天可控时钟影子演练。
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **41/41 通过**（0 失败，0 跳过）
+- 30 天多主体跨日断电回放可复跑命令：
+  `node -e "import('./modules/r8-life/index.mjs').then(m => console.log(JSON.stringify(m.runLongTermSimulation({ days: 30 }), null, 2)))"`
+  - 实测输出（720 ticks，9 次断电重启）：`repeatRate: 0`、`userInterrupts: 60`、`idleOverhead: 0.5153`、`budgetImpact: { initialCumulativeMicroCny: 50000, spentMicroCny: 18000, remainingCumulativeMicroCny: 32000, finalReservedMicroCny: 0 }`、`actionCounts: { respond_user: 60, rest: 210, continue_study: 75, suggest_private_share: 0, defer: 4, idle: 371 }`。
 
 ## 4. 未覆盖项与剩余风险
 
