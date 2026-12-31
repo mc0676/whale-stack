@@ -40,3 +40,9 @@ export {
 } from './selector.mjs';
 
 export { runImpressionForgettingCycle } from './lifecycle.mjs';
+
+export {
+  ADAPTER_ROLES,
+  adaptLegacyMemoryRecords,
+  compareBridgePolicies,
+} from './adapter.mjs';
