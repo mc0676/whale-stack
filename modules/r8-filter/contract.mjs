@@ -7,6 +7,9 @@ import {
 
 const SAFE_TOKEN_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,127}$/;
 const UNSAFE_BIDI_OR_NUL_RE = /[\u0000\u202A-\u202E\u2066-\u2069]/;
+// Disallow C0 (except \t, \n, \r), DEL, C1 control characters, and BiDi spoofing overrides.
+const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
+const INVISIBLE_OR_WHITESPACE_RE = /[\s\p{Cf}]+/gu;
 
 export function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -40,7 +43,24 @@ export function isValidTimestamp(value) {
 }
 
 export function hasUnsafeControlChars(text) {
-  return typeof text === 'string' && UNSAFE_BIDI_OR_NUL_RE.test(text);
+  if (typeof text !== 'string') return true;
+  if (typeof text.isWellFormed === 'function' && !text.isWellFormed()) {
+    return true;
+  }
+  return UNSAFE_BIDI_OR_NUL_RE.test(text) || DISALLOWED_CONTROL_RE.test(text);
+}
+
+export function hasVisibleText(text) {
+  if (typeof text !== 'string' || text.length === 0) {
+    return false;
+  }
+  if (typeof text.isWellFormed === 'function' && !text.isWellFormed()) {
+    return false;
+  }
+  if (DISALLOWED_CONTROL_RE.test(text)) {
+    return false;
+  }
+  return text.replace(INVISIBLE_OR_WHITESPACE_RE, '').length > 0;
 }
 
 export function normalizeDomain(raw, fallbackKind = 'unknown') {

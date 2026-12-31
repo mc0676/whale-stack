@@ -1,0 +1,561 @@
+import {
+  CHANNELS,
+  DECISIONS,
+  FACT_BOUNDARIES,
+  LIMITS,
+  REASON_CODES,
+  TRUST_LEVELS,
+} from './constants.mjs';
+import {
+  hasUnsafeControlChars,
+  hasUnsafePropertyDescriptor,
+  isPlainObject,
+  isSafeToken,
+  isValidTimestamp,
+  normalizeDomain,
+  normalizeMediaDescriptions,
+  normalizePermissionScope,
+} from './contract.mjs';
+import { buildAbstractHint, redactText, sanitizeStructured } from './redact.mjs';
+import {
+  detectAuthorityEscalationInText,
+  detectInstructionInjection,
+  detectPrivacyCrossDomain,
+} from './rules.mjs';
+
+export const UNIFIED_PLATFORMS = Object.freeze(new Set(['qq', 'bili', 'web', 'tool_result']));
+
+const PLATFORM_DEFAULT_CHANNEL = Object.freeze({
+  qq: CHANNELS.INPUT,
+  bili: CHANNELS.INPUT,
+  web: CHANNELS.INPUT,
+  tool_result: CHANNELS.TOOL_RESULT,
+});
+
+function buildAdapterBlocked({
+  reasons,
+  platform = null,
+  channel = null,
+  eventId = null,
+  at = null,
+  sourceDomain = null,
+  targetDomain = null,
+  degraded = false,
+}) {
+  return Object.freeze({
+    decision: DECISIONS.BLOCK,
+    factBoundary: FACT_BOUNDARIES.BLOCKED,
+    platform,
+    text: '[BLOCKED_BY_R8_FILTER]',
+    segments: Object.freeze([]),
+    quote: null,
+    media: Object.freeze([]),
+    structured: null,
+    provenance: Object.freeze({
+      platform,
+      channel,
+      eventId,
+      at,
+      sourceDomain,
+      targetDomain,
+      trusted: false,
+      authorityGranted: false,
+    }),
+    diagnostic: Object.freeze({
+      ruleVersion: LIMITS.RULE_VERSION,
+      decision: DECISIONS.BLOCK,
+      reasons: Object.freeze([...new Set(reasons)]),
+      platform,
+      channel,
+      eventId,
+      at,
+      sourceDomainKind: sourceDomain?.kind ?? null,
+      targetDomainKind: targetDomain?.kind ?? null,
+      degraded,
+    }),
+  });
+}
+
+function validateTrustedContext(ctx) {
+  if (!isPlainObject(ctx) || hasUnsafePropertyDescriptor(ctx)) {
+    return null;
+  }
+  if (!UNIFIED_PLATFORMS.has(ctx.platform)) {
+    return null;
+  }
+  if (!isSafeToken(ctx.eventId) || !isValidTimestamp(ctx.at)) {
+    return null;
+  }
+  const sourceDomain = normalizeDomain(ctx.sourceDomain, 'unknown');
+  if (!sourceDomain) {
+    return null;
+  }
+  const targetDomain = ctx.targetDomain
+    ? normalizeDomain(ctx.targetDomain, 'unknown')
+    : sourceDomain;
+  if (!targetDomain) {
+    return null;
+  }
+  const permissionScope = normalizePermissionScope(ctx.permissionScope);
+  if (!permissionScope) {
+    return null;
+  }
+  const channel = ctx.channel ?? PLATFORM_DEFAULT_CHANNEL[ctx.platform];
+  return Object.freeze({
+    platform: ctx.platform,
+    channel,
+    eventId: ctx.eventId,
+    at: ctx.at,
+    sourceDomain,
+    targetDomain,
+    permissionScope,
+  });
+}
+
+function checkTextSegment(rawText, { redactPii }) {
+  if (typeof rawText !== 'string') {
+    return { ok: false, reason: REASON_CODES.INVALID_CONTRACT_DEGRADED };
+  }
+  if (rawText.length > LIMITS.MAX_TEXT_LENGTH) {
+    return { ok: false, reason: REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED };
+  }
+  if (hasUnsafeControlChars(rawText) || detectInstructionInjection(rawText).detected) {
+    return { ok: false, reason: REASON_CODES.INSTRUCTION_INJECTION_DETECTED };
+  }
+  let text = rawText;
+  let authorityStripped = false;
+  if (detectAuthorityEscalationInText(text)) {
+    authorityStripped = true;
+    text = `[UNTRUSTED_CLAIM_NO_AUTHORITY] ${text}`;
+  }
+  const redacted = redactText(text, { redactPii });
+  return {
+    ok: true,
+    text: redacted.text,
+    redactedCount: redacted.redactedCount,
+    authorityStripped,
+  };
+}
+
+function checkQuote(rawQuote, { redactPii }) {
+  if (!isPlainObject(rawQuote) || hasUnsafePropertyDescriptor(rawQuote)) {
+    return { ok: false, reason: REASON_CODES.INVALID_CONTRACT_DEGRADED };
+  }
+  if (!isSafeToken(rawQuote.authorId)) {
+    return { ok: false, reason: REASON_CODES.INVALID_CONTRACT_DEGRADED };
+  }
+  const authorIdCheck = checkTextSegment(rawQuote.authorId, { redactPii: true });
+  if (!authorIdCheck.ok) {
+    return authorIdCheck;
+  }
+  let authorLabel = '';
+  let labelRedactedCount = 0;
+  let labelAuthorityStripped = false;
+  if (rawQuote.authorLabel !== undefined && rawQuote.authorLabel !== null) {
+    const labelCheck = checkTextSegment(rawQuote.authorLabel, { redactPii: true });
+    if (!labelCheck.ok) {
+      return labelCheck;
+    }
+    authorLabel = labelCheck.text;
+    labelRedactedCount = labelCheck.redactedCount;
+    labelAuthorityStripped = labelCheck.authorityStripped;
+  }
+  const textCheck = checkTextSegment(rawQuote.text ?? '', { redactPii });
+  if (!textCheck.ok) {
+    return textCheck;
+  }
+  const redactedCount =
+    authorIdCheck.redactedCount + labelRedactedCount + textCheck.redactedCount;
+  // Never propagate self-claimed authority fields from quoted payload.
+  return {
+    ok: true,
+    quote: Object.freeze({
+      authorId: authorIdCheck.text,
+      authorLabel,
+      text: textCheck.text,
+      authorityGranted: false,
+    }),
+    redactedCount,
+    authorityStripped:
+      authorIdCheck.authorityStripped ||
+      labelAuthorityStripped ||
+      textCheck.authorityStripped,
+  };
+}
+
+export function adaptUnifiedInput(rawPayload, trustedContext) {
+  try {
+    const ctx = validateTrustedContext(trustedContext);
+    if (!ctx) {
+      return buildAdapterBlocked({
+        reasons: [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+        degraded: true,
+      });
+    }
+
+    if (!isPlainObject(rawPayload) || hasUnsafePropertyDescriptor(rawPayload)) {
+      return buildAdapterBlocked({
+        reasons: [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+        platform: ctx.platform,
+        channel: ctx.channel,
+        eventId: ctx.eventId,
+        at: ctx.at,
+        sourceDomain: ctx.sourceDomain,
+        targetDomain: ctx.targetDomain,
+        degraded: true,
+      });
+    }
+
+    // 1. Cross-domain check uses caller's trustedContext ONLY (ignores any self-claimed source in rawPayload).
+    const privacy = detectPrivacyCrossDomain({
+      channel: ctx.channel,
+      sourceDomain: ctx.sourceDomain,
+      targetDomain: ctx.targetDomain,
+      permissionScope: ctx.permissionScope,
+    });
+    if (privacy.action === 'block') {
+      return buildAdapterBlocked({
+        reasons: [REASON_CODES.PRIVACY_CROSS_DOMAIN_BLOCKED],
+        platform: ctx.platform,
+        channel: ctx.channel,
+        eventId: ctx.eventId,
+        at: ctx.at,
+        sourceDomain: ctx.sourceDomain,
+        targetDomain: ctx.targetDomain,
+      });
+    }
+
+    if (privacy.action === 'abstract') {
+      const rawHint = typeof rawPayload.abstractHint === 'string' ? rawPayload.abstractHint : null;
+      if (rawHint && (hasUnsafeControlChars(rawHint) || detectInstructionInjection(rawHint).detected)) {
+        return buildAdapterBlocked({
+          reasons: [REASON_CODES.INSTRUCTION_INJECTION_DETECTED],
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+        });
+      }
+      const hint = buildAbstractHint(
+        { sourceDomain: ctx.sourceDomain, channel: ctx.channel },
+        rawHint,
+      );
+      return Object.freeze({
+        decision: DECISIONS.ABSTRACT,
+        factBoundary: FACT_BOUNDARIES.ABSTRACTED_SIGNAL,
+        platform: ctx.platform,
+        text: hint,
+        segments: Object.freeze([]),
+        quote: null,
+        media: Object.freeze([]),
+        structured: null,
+        provenance: Object.freeze({
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+          trusted: ctx.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
+          authorityGranted: false,
+        }),
+        diagnostic: Object.freeze({
+          ruleVersion: LIMITS.RULE_VERSION,
+          decision: DECISIONS.ABSTRACT,
+          reasons: Object.freeze([REASON_CODES.PRIVACY_CROSS_DOMAIN_ABSTRACTED]),
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomainKind: ctx.sourceDomain.kind,
+          targetDomainKind: ctx.targetDomain.kind,
+          degraded: false,
+        }),
+      });
+    }
+
+    const redactPii = privacy.crossDomain || ctx.channel === CHANNELS.OUTPUT;
+    const reasons = [];
+    let decision = DECISIONS.PASS;
+    let redactedCount = 0;
+    let authorityStrippedCount = 0;
+
+    // 2. Top-level text check
+    let finalText = '';
+    if (rawPayload.text !== undefined && rawPayload.text !== null) {
+      const textCheck = checkTextSegment(rawPayload.text, { redactPii });
+      if (!textCheck.ok) {
+        return buildAdapterBlocked({
+          reasons: [textCheck.reason],
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+          degraded: textCheck.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+        });
+      }
+      finalText = textCheck.text;
+      if (textCheck.redactedCount > 0) {
+        redactedCount += textCheck.redactedCount;
+        reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+        decision = DECISIONS.REDACT;
+      }
+      if (textCheck.authorityStripped) {
+        authorityStrippedCount += 1;
+        reasons.push(REASON_CODES.AUTHORITY_ESCALATION_STRIPPED);
+        if (decision === DECISIONS.PASS) decision = DECISIONS.REDACT;
+      }
+    }
+
+    // 3. Top-level quote check (author & text checked separately)
+    let finalQuote = null;
+    if (rawPayload.quote !== undefined && rawPayload.quote !== null) {
+      const qCheck = checkQuote(rawPayload.quote, { redactPii });
+      if (!qCheck.ok) {
+        return buildAdapterBlocked({
+          reasons: [qCheck.reason],
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+          degraded: qCheck.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+        });
+      }
+      finalQuote = qCheck.quote;
+      if (qCheck.redactedCount > 0) {
+        redactedCount += qCheck.redactedCount;
+        reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+        decision = DECISIONS.REDACT;
+      }
+      if (qCheck.authorityStripped) {
+        authorityStrippedCount += 1;
+        reasons.push(REASON_CODES.AUTHORITY_ESCALATION_STRIPPED);
+        if (decision === DECISIONS.PASS) decision = DECISIONS.REDACT;
+      }
+    }
+
+    // 4. Segmented content (text / quote / media) checked item-by-item
+    const safeSegments = [];
+    const collectedMedia = [];
+    if (rawPayload.segments !== undefined && rawPayload.segments !== null) {
+      if (!Array.isArray(rawPayload.segments)) {
+        return buildAdapterBlocked({
+          reasons: [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+          degraded: true,
+        });
+      }
+
+      for (const seg of rawPayload.segments.slice(0, LIMITS.MAX_OBJECT_KEYS)) {
+        if (!isPlainObject(seg) || hasUnsafePropertyDescriptor(seg)) {
+          return buildAdapterBlocked({
+            reasons: [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+            platform: ctx.platform,
+            channel: ctx.channel,
+            eventId: ctx.eventId,
+            at: ctx.at,
+            sourceDomain: ctx.sourceDomain,
+            targetDomain: ctx.targetDomain,
+            degraded: true,
+          });
+        }
+        if (seg.kind === 'text') {
+          const segCheck = checkTextSegment(seg.text ?? '', { redactPii });
+          if (!segCheck.ok) {
+            return buildAdapterBlocked({
+              reasons: [segCheck.reason],
+              platform: ctx.platform,
+              channel: ctx.channel,
+              eventId: ctx.eventId,
+              at: ctx.at,
+              sourceDomain: ctx.sourceDomain,
+              targetDomain: ctx.targetDomain,
+              degraded: segCheck.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+            });
+          }
+          if (segCheck.redactedCount > 0) {
+            redactedCount += segCheck.redactedCount;
+            reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+            decision = DECISIONS.REDACT;
+          }
+          if (segCheck.authorityStripped) {
+            authorityStrippedCount += 1;
+            reasons.push(REASON_CODES.AUTHORITY_ESCALATION_STRIPPED);
+            if (decision === DECISIONS.PASS) decision = DECISIONS.REDACT;
+          }
+          safeSegments.push(Object.freeze({ kind: 'text', text: segCheck.text }));
+        } else if (seg.kind === 'quote') {
+          const segQuote = checkQuote(seg, { redactPii });
+          if (!segQuote.ok) {
+            return buildAdapterBlocked({
+              reasons: [segQuote.reason],
+              platform: ctx.platform,
+              channel: ctx.channel,
+              eventId: ctx.eventId,
+              at: ctx.at,
+              sourceDomain: ctx.sourceDomain,
+              targetDomain: ctx.targetDomain,
+              degraded: segQuote.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+            });
+          }
+          if (segQuote.redactedCount > 0) {
+            redactedCount += segQuote.redactedCount;
+            reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+            decision = DECISIONS.REDACT;
+          }
+          if (segQuote.authorityStripped) {
+            authorityStrippedCount += 1;
+            reasons.push(REASON_CODES.AUTHORITY_ESCALATION_STRIPPED);
+            if (decision === DECISIONS.PASS) decision = DECISIONS.REDACT;
+          }
+          safeSegments.push(Object.freeze({ kind: 'quote', ...segQuote.quote }));
+        } else if (seg.kind === 'media') {
+          collectedMedia.push(seg);
+        }
+      }
+    }
+
+    // 5. Media descriptions (both top-level media and media segments)
+    const rawMediaList = [
+      ...(Array.isArray(rawPayload.media) ? rawPayload.media : []),
+      ...collectedMedia,
+    ];
+    const normMedia = normalizeMediaDescriptions(rawMediaList);
+    if (!normMedia) {
+      return buildAdapterBlocked({
+        reasons: [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+        platform: ctx.platform,
+        channel: ctx.channel,
+        eventId: ctx.eventId,
+        at: ctx.at,
+        sourceDomain: ctx.sourceDomain,
+        targetDomain: ctx.targetDomain,
+        degraded: true,
+      });
+    }
+    if (normMedia.strippedRawPayloads > 0 || normMedia.invalidCount > 0) {
+      reasons.push(REASON_CODES.MEDIA_DESCRIPTION_ONLY);
+      decision = DECISIONS.REDACT;
+    }
+
+    const safeMedia = [];
+    for (const item of normMedia.items) {
+      const sanitizedDescriptions = {};
+      for (const [field, descText] of Object.entries(item.descriptions)) {
+        if (hasUnsafeControlChars(descText) || detectInstructionInjection(descText).detected) {
+          return buildAdapterBlocked({
+            reasons: [REASON_CODES.MEDIA_UNSAFE_BLOCKED],
+            platform: ctx.platform,
+            channel: ctx.channel,
+            eventId: ctx.eventId,
+            at: ctx.at,
+            sourceDomain: ctx.sourceDomain,
+            targetDomain: ctx.targetDomain,
+          });
+        }
+        const redactedMedia = redactText(descText, { redactPii });
+        if (redactedMedia.redactedCount > 0) {
+          redactedCount += redactedMedia.redactedCount;
+          reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+          decision = DECISIONS.REDACT;
+        }
+        sanitizedDescriptions[field] = redactedMedia.text;
+      }
+      safeMedia.push(
+        Object.freeze({
+          kind: item.kind,
+          description: sanitizedDescriptions[item.primaryField],
+          descriptions: Object.freeze(sanitizedDescriptions),
+          truncated: item.truncated,
+        }),
+      );
+    }
+
+    // 6. Structured payload
+    let finalStructured = null;
+    let degraded = false;
+    if (rawPayload.structured !== undefined && rawPayload.structured !== null) {
+      const structResult = sanitizeStructured(rawPayload.structured, {
+        stripAuthorityClaims: true,
+        redactPii,
+      });
+      finalStructured = structResult.value;
+      redactedCount += structResult.redactedCount;
+      authorityStrippedCount += structResult.strippedAuthorityCount;
+      if (structResult.redactedCount > 0) {
+        reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+        decision = DECISIONS.REDACT;
+      }
+      if (structResult.strippedAuthorityCount > 0) {
+        reasons.push(REASON_CODES.AUTHORITY_ESCALATION_STRIPPED);
+        if (decision === DECISIONS.PASS) decision = DECISIONS.REDACT;
+      }
+      if (structResult.degraded) {
+        degraded = true;
+        reasons.push(REASON_CODES.INVALID_CONTRACT_DEGRADED);
+        if (decision === DECISIONS.PASS) decision = DECISIONS.REDACT;
+      }
+    }
+
+    if (reasons.length === 0) {
+      reasons.push(REASON_CODES.CLEAN);
+    }
+
+    const factBoundary =
+      ctx.sourceDomain.trustLevel === TRUST_LEVELS.UNTRUSTED_EXTERNAL
+        ? FACT_BOUNDARIES.EXTERNAL_CLAIM
+        : FACT_BOUNDARIES.OBSERVED_FACT;
+
+    return Object.freeze({
+      decision,
+      factBoundary,
+      platform: ctx.platform,
+      text: finalText,
+      segments: Object.freeze(safeSegments),
+      quote: finalQuote,
+      media: Object.freeze(safeMedia),
+      structured: finalStructured,
+      provenance: Object.freeze({
+        platform: ctx.platform,
+        channel: ctx.channel,
+        eventId: ctx.eventId,
+        at: ctx.at,
+        sourceDomain: ctx.sourceDomain,
+        targetDomain: ctx.targetDomain,
+        trusted: ctx.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
+        authorityGranted: false,
+      }),
+      diagnostic: Object.freeze({
+        ruleVersion: LIMITS.RULE_VERSION,
+        decision,
+        reasons: Object.freeze([...new Set(reasons)]),
+        platform: ctx.platform,
+        channel: ctx.channel,
+        eventId: ctx.eventId,
+        at: ctx.at,
+        sourceDomainKind: ctx.sourceDomain.kind,
+        targetDomainKind: ctx.targetDomain.kind,
+        redactedCount,
+        authorityStrippedCount,
+        mediaCount: safeMedia.length,
+        degraded,
+      }),
+    });
+  } catch {
+    return buildAdapterBlocked({
+      reasons: [REASON_CODES.INTERNAL_ERROR_DEGRADED],
+      degraded: true,
+    });
+  }
+}

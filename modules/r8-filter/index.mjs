@@ -30,3 +30,7 @@ export {
 export { createCognitiveFilter, filterContent } from './filter.mjs';
 
 export { REVIEW_DOMAIN_KINDS, REVIEW_EVENT_VERSION, reviewEvent } from './review.mjs';
+
+export { UNIFIED_PLATFORMS, adaptUnifiedInput } from './adapter.mjs';
+
+export { evaluateBatch } from './eval.mjs';

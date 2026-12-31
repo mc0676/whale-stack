@@ -2,6 +2,7 @@ import { DECISIONS, LIMITS } from './constants.mjs';
 import {
   hasUnsafeControlChars,
   hasUnsafePropertyDescriptor,
+  hasVisibleText,
   isPlainObject,
   isSafeToken,
   isValidTimestamp,
@@ -82,7 +83,7 @@ function validateReviewInput(rawEvent) {
   }
   if (
     typeof rawEvent.value !== 'string' ||
-    rawEvent.value.trim().length === 0 ||
+    !hasVisibleText(rawEvent.value) ||
     rawEvent.value.length > LIMITS.MAX_TEXT_LENGTH
   ) {
     return null;
