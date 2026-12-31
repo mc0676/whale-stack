@@ -60,6 +60,7 @@ function buildCloseToolSchema() {
 // Bridge-side host facade. Tools and resource references expire on scene/turn changes.
 export function createHost(registry, hostOptions = {}) {
   check(registry && typeof registry.begin === 'function', 'invalid_registry')
+  check(hostOptions && typeof hostOptions === 'object' && !Array.isArray(hostOptions), 'invalid_options')
   const defaultGrouped = hostOptions.groupedDirectory ?? true
   const defaultAllowClose = hostOptions.allowCloseTool ?? false
   const defaultMaxOpened = hostOptions.maxOpened
@@ -72,7 +73,7 @@ export function createHost(registry, hostOptions = {}) {
   const active = new Map() // Map<turnId, { handle, close }>
 
   function start(input, options = {}) {
-    check(options && typeof options === 'object', 'invalid_options')
+    check(options && typeof options === 'object' && !Array.isArray(options), 'invalid_options')
     const source = event(input)
     const turnId = token(options.turnId)
     let currentScene = options.scene
@@ -180,7 +181,9 @@ export function createHost(registry, hostOptions = {}) {
       }
     }
 
-    function toolSchemas({ grouped = defaultGrouped, includeClose = defaultAllowClose } = {}) {
+    function toolSchemas(schemaOptions = {}) {
+      check(schemaOptions && typeof schemaOptions === 'object' && !Array.isArray(schemaOptions), 'invalid_options')
+      const { grouped = defaultGrouped, includeClose = defaultAllowClose } = schemaOptions
       const names = directory()
       const directoryText = formatDirectory(names, { grouped })
       const activeTools = [...visible.values()].map(def => Object.freeze({
@@ -295,6 +298,7 @@ export function mountTurn(hostTurn, toolSink, options = {}) {
   check(hostTurn && typeof hostTurn.snapshot === 'function' && typeof hostTurn.whale_open === 'function'
     && typeof hostTurn.call === 'function' && typeof hostTurn.close === 'function', 'invalid_turn')
   check(toolSink && typeof toolSink.register === 'function', 'invalid_tool_sink')
+  check(options && typeof options === 'object' && !Array.isArray(options), 'invalid_options')
 
   const grouped = options.groupedDirectory ?? true
   const allowCloseTool = options.allowCloseTool ?? false
@@ -532,10 +536,12 @@ export function mountTurn(hostTurn, toolSink, options = {}) {
 
 // Standalone host adapter entry combining registry turn lifecycle with any host tool sink.
 export function createHostAdapter(registry, options = {}) {
+  check(options && typeof options === 'object' && !Array.isArray(options), 'invalid_options')
   const host = createHost(registry, options)
   const bindings = new Set()
 
   function attach(input, turnOptions, toolSink, mountOptions = {}) {
+    check(mountOptions && typeof mountOptions === 'object' && !Array.isArray(mountOptions), 'invalid_options')
     const turn = host.start(input, turnOptions)
     let binding
     try {

@@ -547,3 +547,212 @@ test('reclaimAfterExecute, step TTL via mountTurn, safeToolErrors, turnId reuse,
   assert.equal(faultySink.registered.size, 0)
   adapter2.dispose()
 })
+
+test('failed first begin() does not seal registry before resource validation succeeds (#121)', () => {
+  const reg = createRegistry()
+  reg.register(makeBiliCatalog()[2], ctx => ctx.refs.video.id)
+
+  // Conflicting resources in initial event must fail begin() without sealing the registry.
+  const conflictingEvent = {
+    ...baseEvent,
+    content: [
+      { type: 'resource', resource: video1 },
+      { type: 'resource', resource: { ...video1, label: 'Conflicting Label' } }
+    ]
+  }
+  assert.throws(
+    () => reg.begin(conflictingEvent, { turnId: 'fail-conflict', scene: 'watch', authorize: () => true }),
+    { code: 'resource_conflict' }
+  )
+  assert.equal(reg.sealed, false)
+
+  // Exceeding maxResources during initial seeding must also leave registry unsealed.
+  const twoResEvent = {
+    ...baseEvent,
+    content: [
+      { type: 'resource', resource: video1 },
+      { type: 'resource', resource: video2 }
+    ]
+  }
+  assert.throws(
+    () => reg.begin(twoResEvent, { turnId: 'fail-limit', scene: 'watch', maxResources: 1, authorize: () => true }),
+    { code: 'resource_limit' }
+  )
+  assert.equal(reg.sealed, false)
+
+  // Can still register additional tools after failed begin() attempts.
+  reg.register(makeBiliCatalog()[5], ctx => `dm:${ctx.refs.video.id}`)
+  assert.equal(reg.has('bili.browse_danmaku'), true)
+
+  // Only a successful begin() seals the default registry.
+  const okTurn = reg.begin(baseEvent, { turnId: 'ok-1', scene: 'watch', authorize: () => true })
+  assert.equal(reg.sealed, true)
+  assert.throws(() => reg.register(makeBiliCatalog()[0], () => null), { code: 'sealed' })
+  okTurn.close()
+})
+
+test('reclaim-on-deny and explicit reopen semantics across param denial, execute revoke, and list revoke (#100)', async () => {
+  const reg = createRegistry()
+  let calls = 0
+  reg.register(makeBiliCatalog()[0], ctx => {
+    calls += 1
+    return `q:${ctx.request.args.query}`
+  })
+
+  let allowList = true
+  let allowExecute = true
+  const turn = reg.begin(baseEvent, {
+    turnId: 'reopen-1',
+    scene: 'watch',
+    authorize(ctx) {
+      if (ctx.phase === 'list') return allowList
+      if (ctx.phase === 'execute') {
+        if (!allowExecute) return false
+        return ctx.request.args.query !== 'blocked'
+      }
+      return allowList
+    }
+  })
+
+  // 1. Format/schema validation error happens before policy -> tool remains open.
+  turn.open(['bili.browse_search'])
+  await assert.rejects(
+    turn.execute({ version: 1, id: 'a-bad-fmt', name: 'bili.browse_search', args: { query: '   ', page: 1 } }),
+    { code: 'invalid_text' }
+  )
+  assert.deepEqual(turn.opened().map(d => d.name), ['bili.browse_search'])
+
+  // 2. Parameter-level policy denial -> forbidden + tool reclaimed -> next call gets not_open -> explicit reopen succeeds.
+  await assert.rejects(
+    turn.execute({ version: 1, id: 'a-param-deny', name: 'bili.browse_search', args: { query: 'blocked', page: 1 } }),
+    { code: 'forbidden' }
+  )
+  assert.deepEqual(turn.opened(), [])
+  await assert.rejects(
+    turn.execute({ version: 1, id: 'a-retry-closed', name: 'bili.browse_search', args: { query: 'safe', page: 1 } }),
+    { code: 'not_open' }
+  )
+  turn.open(['bili.browse_search'])
+  assert.equal(
+    await turn.execute({ version: 1, id: 'a-after-reopen', name: 'bili.browse_search', args: { query: 'safe', page: 1 } }),
+    'q:safe'
+  )
+
+  // 3. Execution-phase revocation -> forbidden + reclaimed -> stays closed after recovery until explicitly reopened.
+  allowExecute = false
+  await assert.rejects(
+    turn.execute({ version: 1, id: 'a-exec-revoke', name: 'bili.browse_search', args: { query: 'safe', page: 1 } }),
+    { code: 'forbidden' }
+  )
+  allowExecute = true
+  await assert.rejects(
+    turn.execute({ version: 1, id: 'a-exec-no-reopen', name: 'bili.browse_search', args: { query: 'safe', page: 1 } }),
+    { code: 'not_open' }
+  )
+  turn.open(['bili.browse_search'])
+  assert.equal(
+    await turn.execute({ version: 1, id: 'a-exec-reopen', name: 'bili.browse_search', args: { query: 'ok2', page: 1 } }),
+    'q:ok2'
+  )
+
+  // 4. List-phase revocation -> pruned on list() -> stays closed after recovery until explicitly reopened.
+  allowList = false
+  assert.deepEqual(turn.list(), [])
+  assert.deepEqual(turn.opened(), [])
+  allowList = true
+  await assert.rejects(
+    turn.execute({ version: 1, id: 'a-list-no-reopen', name: 'bili.browse_search', args: { query: 'ok3', page: 1 } }),
+    { code: 'not_open' }
+  )
+  turn.open(['bili.browse_search'])
+  assert.equal(
+    await turn.execute({ version: 1, id: 'a-list-reopen', name: 'bili.browse_search', args: { query: 'ok3', page: 1 } }),
+    'q:ok3'
+  )
+
+  assert.equal(calls, 3)
+  turn.close()
+})
+
+test('bili-adapter handles async policy rejections without unhandledRejection (#119) and rejects malformed inputs with coded errors (#123)', async () => {
+  const unhandled = []
+  const onUnhandled = err => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+
+  try {
+    let executed = false
+    const browsePlugin = ({ register }) => {
+      register(makeBiliCatalog()[2], () => {
+        executed = true
+        return 'should-not-run'
+      })
+    }
+
+    const hostilePolicies = [
+      async () => { throw new Error('async_policy_boom') },
+      () => Promise.reject(new Error('rejected_promise_policy')),
+      () => ({ then(_, reject) { reject(new Error('thenable_reject')) } }),
+      async () => true,
+      () => { throw new Error('sync_policy_boom') },
+      () => 1
+    ]
+
+    for (let i = 0; i < hostilePolicies.length; i += 1) {
+      const adapter = createBiliAdapter({
+        plugins: { browse: browsePlugin },
+        services: {},
+        policy: hostilePolicies[i]
+      })
+      const t = adapter.start(baseEvent, { turnId: `async-pol-${i}`, scene: 'watch' })
+      assert.deepEqual(t.snapshot().directory, [])
+      assert.throws(() => t.whale_open(['bili.browse_inspect']), { code: 'forbidden' })
+      adapter.dispose()
+    }
+
+    // Wait a macrotask turn to ensure no unhandledRejection fires asynchronously.
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${unhandled[0]}`)
+    assert.equal(executed, false)
+
+    // #123: malformed plugin descriptors & missing/invalid adapter/start options yield stable coded errors, never bare TypeError.
+    const assertCodedNotTypeError = (fn, expectedCode) => {
+      assert.throws(fn, err => {
+        assert.ok(!(err instanceof TypeError), `expected coded Error, got TypeError: ${err.message}`)
+        assert.equal(typeof err.code, 'string')
+        if (expectedCode) assert.equal(err.code, expectedCode)
+        return true
+      })
+    }
+
+    assertCodedNotTypeError(() => createBiliAdapter(null), 'invalid_options')
+    assertCodedNotTypeError(() => createBiliAdapter([]), 'invalid_options')
+    assertCodedNotTypeError(() => createBiliAdapter({ plugins: null, policy: () => true }), 'bad_plugin')
+    assertCodedNotTypeError(() => createBiliAdapter({ services: null, policy: () => true }), 'invalid_options')
+
+    const badDefs = [
+      null,
+      undefined,
+      {},
+      { name: 123, description: 'x', effect: 'read', scenes: ['dm'], params: {} },
+      { name: 'bili.dm_x', description: 'x', effect: 'read', scenes: 'dm', params: {} },
+      { name: 'bili.dm_x', description: 'x', effect: 'read', scenes: [123], params: {} }
+    ]
+    for (const badDef of badDefs) {
+      assertCodedNotTypeError(() => createBiliAdapter({
+        plugins: { dm: ({ register }) => register(badDef, () => null) },
+        policy: () => true
+      }))
+    }
+
+    const validAdapter = createBiliAdapter({ plugins: { browse: browsePlugin }, policy: () => true })
+    assertCodedNotTypeError(() => validAdapter.start(baseEvent), 'invalid_options')
+    assertCodedNotTypeError(() => validAdapter.start(baseEvent, null), 'invalid_options')
+    assertCodedNotTypeError(() => validAdapter.start(baseEvent, []), 'invalid_options')
+    assertCodedNotTypeError(() => validAdapter.start(baseEvent, {}), 'wrong_platform_or_scene')
+    assertCodedNotTypeError(() => validAdapter.start(baseEvent, { scene: 'watch' }), 'invalid_id')
+    assertCodedNotTypeError(() => validAdapter.start(null, { turnId: 't1', scene: 'watch' }), 'invalid_fields')
+    validAdapter.dispose()
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})

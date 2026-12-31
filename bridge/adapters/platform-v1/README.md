@@ -89,6 +89,15 @@ const toolSink = {
 }
 ```
 
+## 拒绝即回收与重新打开规则（Fail-Closed）
+
+为避免被撤权或越界探测的工具继续滞留在活跃工具集中，运行时统一采用保守回收策略：
+
+1. **格式校验失败不回收**：在策略判定之前触发的参数结构/资源不存在错误（如 `invalid_fields`、`missing_param`、`invalid_text`、`unknown_resource`），不会关闭已打开的工具。
+2. **执行期策略拒绝即回收**：无论 `authorize` / `policy` 在 `phase: 'execute'` 因参数/资源条件不满足拒绝，还是因执行期撤权拒绝，本次调用均以 `{ code: 'forbidden' }` 失败，且**立即回收该工具**（同步从宿主 `toolSink` 卸载）。
+3. **列表期撤权即回收**：`phase: 'list'` 返回非 `true` 时，在 `list()`、`snapshot()` 或 `sync()` 中立即回收并卸载该工具。
+4. **必须显式重新打开**：因策略拒绝被回收后，直接再次执行会收到 `{ code: 'not_open' }`；即使策略随后恢复放行或调用方更换合法参数，也必须先显式重新调用 `open([name])` / `whale_open([name])` 再次通过 `phase: 'open'` 复核后才能执行。
+
 ## Token 降本机制汇总
 
 | 机制 | 效果 |

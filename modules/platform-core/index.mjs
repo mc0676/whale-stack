@@ -38,7 +38,10 @@ function callPolicy(fn, ctx, aborted) {
   if (aborted() || typeof fn !== 'function') return false
   try {
     const granted = fn(ctx)
-    if (granted instanceof Promise) granted.catch(() => {})
+    if (granted && typeof granted.then === 'function') {
+      Promise.resolve(granted).catch(() => {})
+      return false
+    }
     return granted === true && !aborted()
   } catch {
     return false
@@ -136,6 +139,7 @@ export function estimateSchemaMetrics(allDefs, exposedDefs, metaBytes = 0) {
 // Registry supporting sealed-on-use (default) or dynamic registration, per-scene discovery,
 // bounded on-demand loading, policy re-verification, and turn/scene-scoped reclamation.
 export function createRegistry(options = {}) {
+  check(options && typeof options === 'object' && !Array.isArray(options), 'invalid_options')
   const sealOnUse = options.dynamic === true ? false : (options.sealOnUse ?? true)
   const globalPolicy = options.policy
   const onEvent = options.onEvent
@@ -176,9 +180,11 @@ export function createRegistry(options = {}) {
   }
 
   // Atomically installs a plugin ({ register, service }) with optional prefix, scene, and effect boundaries.
-  function mount(install, { prefix, scenes, effects, service } = {}) {
+  function mount(install, mountOptions = {}) {
     check(!sealed, 'sealed')
     check(typeof install === 'function', 'bad_plugin')
+    check(mountOptions && typeof mountOptions === 'object' && !Array.isArray(mountOptions), 'invalid_options')
+    const { prefix, scenes, effects, service } = mountOptions
     if (prefix !== undefined) check(typeof prefix === 'string' && prefix.length > 0, 'invalid_prefix')
     if (scenes !== undefined) {
       check(Array.isArray(scenes) && scenes.length > 0, 'invalid_scene')
@@ -240,7 +246,7 @@ export function createRegistry(options = {}) {
   }
 
   function begin(input, turnOptions = {}) {
-    check(turnOptions && typeof turnOptions === 'object', 'invalid_options')
+    check(turnOptions && typeof turnOptions === 'object' && !Array.isArray(turnOptions), 'invalid_options')
     const {
       turnId,
       scene: initialScene,
@@ -269,8 +275,6 @@ export function createRegistry(options = {}) {
     const effectSet = allowedEffects !== undefined
       ? (check(Array.isArray(allowedEffects), 'invalid_effect'), new Set(allowedEffects))
       : null
-
-    if (sealOnUse) sealed = true
 
     const turnController = new AbortController()
     const turnSignal = turnController.signal
@@ -312,6 +316,9 @@ export function createRegistry(options = {}) {
     }
 
     seedSourceResources()
+
+    // Seal only after all turn validation and initial resource seeding succeed.
+    if (sealOnUse) sealed = true
 
     function buildContext(epochSignal) {
       return Object.freeze({ source, turnId, scene: currentScene, signal: epochSignal })
@@ -480,8 +487,10 @@ export function createRegistry(options = {}) {
       return removed
     }
 
-    function switchScene(nextScene, { keepSourceResources = false } = {}) {
+    function switchScene(nextScene, switchOptions = {}) {
       alive()
+      check(switchOptions && typeof switchOptions === 'object' && !Array.isArray(switchOptions), 'invalid_options')
+      const { keepSourceResources = false } = switchOptions
       const target = validScene(nextScene)
       const from = currentScene
       const reclaimedTools = [...opened.keys()]
