@@ -17,8 +17,9 @@
 
 | 工具名 | 职责 | `effect` | `scenes` | 参数 |
 | --- | --- | --- | --- | --- |
+| `bili.browse_feed` | 获取默认浏览推荐流（最小空参数入口）并登记引用 | `read` | `browse` | `{}`（空参数） |
 | `bili.browse_search` | 关键词搜索候选视频并登记引用 | `read` | `browse`, `watch` | `query: text`, `page: int` (1–5) |
-| `bili.browse_recommend` | 获取推荐视频流并登记引用 | `read` | `browse` | `page: int` (1–10), `limit: int` (1–20) |
+| `bili.browse_recommend` | 获取分页推荐视频流并登记引用 | `read` | `browse` | `page: int` (1–10), `limit: int` (1–20) |
 | `bili.browse_resolve` | 校验 BV / B 站链接 / `b23.tv` 短链并登记引用 | `read` | `browse`, `watch` | `input: text` |
 | `bili.browse_watch` | 观看视频概览（元信息、全部字幕、抽帧计划与识图描述） | `read` | `browse`, `watch` | `video: ref` |
 | `bili.browse_inspect` | 精看指定秒数（`detail` 九宫格、`frame` 单帧、`subtitles` 60 秒字幕） | `read` | `browse`, `watch` | `video: ref`, `mode: text`, `at: int` |
@@ -28,8 +29,8 @@
 | `bili.browse_favorite` | 将已登记视频保存到收藏夹（带 `actionId` 幂等回执） | `save` | `browse`, `watch` | `video: ref`, `folder: text` |
 
 设计要点：
-- **按需自由选择**：所有工具默认不在模型工具集内，按 `whale_open`（每批最多 3 项）按需打开；在 `watch` 场景隐藏仅限逛站发现的 `recommend` 与 `favorites`，避免干扰专注看片。
-- **引用与跨回合隔离**：搜索、推荐、解析、收藏夹浏览返回的合法视频均通过 `ctx.remember` 登记为 `platform: 'bili', kind: 'video'` 资源；所有消费 `video: ref` 的工具均强校验 `platform === 'bili' && kind === 'video'`，拒绝跨平台或非视频资源。
+- **按需自由选择**：所有工具默认不在模型工具集内，按 `whale_open`（每批最多 3 项）按需打开；在 `watch` 场景隐藏仅限逛站发现的 `feed`、`recommend` 与 `favorites`，避免干扰专注看片。
+- **引用与跨回合隔离**：默认流（`feed`）、搜索、推荐、解析、收藏夹浏览返回的合法视频（支持标准 BV 号及普通模拟服务提供的合法标量 `id`，同时拒绝非法外链与非 `bili/video` 项）均通过 `ctx.remember` 登记为 `platform: 'bili', kind: 'video'` 资源；所有消费 `video: ref` 的工具均强校验 `platform === 'bili' && kind === 'video'`，拒绝跨平台或非视频资源。
 - **预绑定兼容与冲突守卫**：若入站 `source.content` 已携带同一 `bvid` 的 `bili/video` 资源（标题可能不同），再次搜索到时沿用该预绑定资源不误报 `resource_conflict`；若同 ID 被非视频资源占用，仍严格抛出 `resource_conflict`。
 - **保存权限与安全卫生**：`bili.browse_favorite` 标记为 `effect: 'save'`，在当前冻结的 `createBiliAdapter` 只读闸门下可正常注册但不可见、不可打开；所有外部标题/评论/弹幕剥离 HTML 标签与控制字符，附带 `sourceWarning` 提示注入边界，并清除任何 `/tmp/` 本地路径。
 
@@ -44,6 +45,7 @@
 
 插件不直连网络、不读真实凭据、不派生子进程；缺失或部分实现的服务按 fail-closed 返回 `service_unavailable`：
 
+- `feed({ signal })`（供空参数 `bili.browse_feed` 调用，支持数组、`{ items }`、`{ videos }`、`{ list }` 及空值 `[]`/`{}`/`null`/`undefined`）
 - `search({ query, page, signal })`
 - `recommend({ page, limit, signal })`
 - `resolve({ input, signal })` 或 `fetch(url, init)`（仅用于 `b23.tv` 短链；直接 BV / `bilibili.com/video/BV...` 离线可解析）
@@ -60,16 +62,23 @@
 node --test modules/bili-adapter/browse/test/browse.test.mjs modules/platform-core/test/protocol.test.mjs bridge/test/bili-video.test.mjs bridge/test/audit-round6.test.mjs
 ```
 
-结果：**30 / 30 通过，0 失败，0 跳过**（其中新增 `browse.test.mjs` 10 / 10，冻结基线 `protocol.test.mjs` 6 / 6、`bili-video.test.mjs` 10 / 10、`audit-round6.test.mjs` 4 / 4）。
+结果：**31 / 31 通过，0 失败，0 跳过**（其中新增 `browse.test.mjs` 11 / 11，冻结基线 `protocol.test.mjs` 6 / 6、`bili-video.test.mjs` 10 / 10、`audit-round6.test.mjs` 4 / 4）；`git diff 1098892 --check` 通过。
 
 覆盖点：
 1. `createBiliAdapter` 命名空间约束（拒绝注册到 `dm`/`social`）、场景隔离（`dm`/`social`/`browse`/`watch`）、只读闸门拦截 `bili.browse_favorite`。
-2. 完整按需打开链路：`search` → `watch`（同回合缓存）→ `comments`（`hot`/`latest`）→ `danmaku`（刷屏剔除 + 热区 + 60 秒分段）→ `inspect`（`detail`/`frame`/`subtitles` + 越界时间戳报错）。
-3. `recommend`、`favorites` 读取、XML 弹幕解析与 HTML 实体解码、超 3600 秒 `duration_limit`。
-4. `createVideoReview` 复用：同回合只派发 1 批识图、部分失败标为 `partial`、输出不含 `/tmp/` 路径。
-5. `resolve` 离线处理 BV / 完整 URL / 注入 `fetchImpl` 的 `b23.tv` 重定向，拒绝非法域名与恶意跳转，无注入服务时不发外网请求。
-6. `bili.browse_favorite`（`effect: 'save'`）在显式授权宿主下可保存并返回回执、重复保存标 `alreadySaved`、回合中撤销策略立即驱逐工具并拒绝调用。
-7. `processing` 状态不缓存、`inspect(subtitles)` 复用 `watch` 缓存、非法 `mode`/`sort`/`query`/`page`、非 B 站或非视频资源拒绝、跨回合引用隔离、预绑定资源兼容与冲突校验、以及 `dispose()` 触发 `AbortSignal` 取消在途调用。
+2. `bili.browse_feed` 空参数入口与 `service.feed` 调用：验证 `[]`/`{}`/`{ items: [] }`/`null`/`undefined` 空结果返回且不产生无效引用；验证返回 BV 与普通模拟 `id` 时自动登记引用并可供后续 `watch`/`comments` 使用、跨回合隔离、非法外链/跨平台项过滤，以及保留带分页的 `bili.browse_recommend` 并行可用。
+3. 完整按需打开链路：`search` → `watch`（同回合缓存）→ `comments`（`hot`/`latest`）→ `danmaku`（刷屏剔除 + 热区 + 60 秒分段）→ `inspect`（`detail`/`frame`/`subtitles` + 越界时间戳报错）。
+4. `recommend`、`favorites` 读取、XML 弹幕解析与 HTML 实体解码、超 3600 秒 `duration_limit`。
+5. `createVideoReview` 复用：同回合只派发 1 批识图、部分失败标为 `partial`、输出不含 `/tmp/` 路径。
+6. `resolve` 离线处理 BV / 完整 URL / 注入 `fetchImpl` 的 `b23.tv` 重定向，拒绝非法域名与恶意跳转，无注入服务时不发外网请求。
+7. `bili.browse_favorite`（`effect: 'save'`）在显式授权宿主下可保存并返回回执、重复保存标 `alreadySaved`、回合中撤销策略立即驱逐工具并拒绝调用。
+8. `processing` 状态不缓存、`inspect(subtitles)` 复用 `watch` 缓存、非法 `mode`/`sort`/`query`/`page`、非 B 站或非视频资源拒绝、跨回合引用隔离、预绑定资源兼容与冲突校验、以及 `dispose()` 触发 `AbortSignal` 取消在途调用。
+
+## 第一轮联调返工说明（对应验收报告 #4）
+
+- 保留带分页参数的 `bili.browse_recommend({ page, limit })`。
+- 在 `browse` 场景新增空参数只读工具 `bili.browse_feed({})`，调用注入的 `service.feed({ signal })`，并同步补齐 `createBrowseCoreService` 与 `createMockBrowseService` 的 `feed` 接口。
+- 兼容普通模拟服务返回的合法标量视频 `id` 及各类空返回（`[]`/`{}`/`{ items: [] }`/`null`/`undefined`），确保后续 `watch`/`comments` 等工具可直接消费本回合登记的资源引用，且非法外链/非 `bili` 项被安全忽略。
 
 ## 未覆盖项与合入前注意事项
 

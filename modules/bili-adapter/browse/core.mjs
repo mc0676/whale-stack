@@ -84,14 +84,24 @@ export function stripLocalPaths(value) {
   return out
 }
 
+const SAFE_TOKEN_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,127}$/
+
 export function normalizeVideoCandidate(raw) {
   if (!raw || typeof raw !== 'object') return null
+  if (raw.platform !== undefined && raw.platform !== 'bili') return null
+  if (raw.kind !== undefined && raw.kind !== 'video') return null
+  const hasExplicitBiliField = raw.bvid !== undefined || raw.url !== undefined
   const bvid = extractDirectBvid(raw.bvid ?? raw.url ?? raw.id)
-  if (!bvid) return null
-  const title = sanitizeLabel(raw.title ?? '')
+  if (hasExplicitBiliField && !bvid) return null
+  let ref = bvid
+  if (!ref && typeof raw.id === 'string' && SAFE_TOKEN_RE.test(raw.id) && !raw.id.includes('..')) {
+    ref = raw.id
+  }
+  if (!ref) return null
+  const title = sanitizeLabel(raw.title ?? raw.label ?? '')
   const out = {
-    ref: bvid,
-    bvid,
+    ref,
+    ...(bvid ? { bvid } : {}),
     title,
     author: sanitizeLabel(raw.author ?? raw.owner?.name ?? raw.up ?? ''),
     duration: toNonNegInt(raw.duration, 0),
@@ -517,6 +527,7 @@ export function formatInspectResult(raw, { resource, bvid, mode, at }) {
  * while reusing existing video-core review/resolve helpers and never reading real credentials.
  */
 export function createBrowseCoreService({
+  feed,
   search,
   recommend,
   resolve,
@@ -531,6 +542,7 @@ export function createBrowseCoreService({
 } = {}) {
   const review = visionTools ? createVideoReview(visionTools) : null
   const svc = {}
+  if (typeof feed === 'function') svc.feed = feed
   if (typeof search === 'function') svc.search = search
   if (typeof recommend === 'function') svc.recommend = recommend
   if (typeof resolve === 'function') {
@@ -567,6 +579,16 @@ export function createMockBrowseService(fixtures = {}) {
   const service = {
     calls,
     saved,
+    async feed() {
+      calls.push({ op: 'feed' })
+      const all = fixtures.feed ?? fixtures.recommend ?? [...videos.values()]
+      const limit = fixtures.feedLimit ?? 10
+      return {
+        total: all.length,
+        hasMore: all.length > limit,
+        items: all.slice(0, limit),
+      }
+    },
     async search({ query, page }) {
       calls.push({ op: 'search', query, page })
       const q = query.toLowerCase()

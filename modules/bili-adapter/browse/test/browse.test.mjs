@@ -122,6 +122,7 @@ test('createBiliAdapter enforces namespace, scene scoping, and read-only boundar
     // Browse scene exposes all read tools (not effect:'save')
     const browseTurn = adapter.start(makeEvent({ id: 'evt-browse' }), { turnId: 't-browse', scene: 'browse' })
     const browseDir = browseTurn.snapshot().directory
+    assert.ok(browseDir.includes('bili.browse_feed'))
     assert.ok(browseDir.includes('bili.browse_search'))
     assert.ok(browseDir.includes('bili.browse_recommend'))
     assert.ok(browseDir.includes('bili.browse_resolve'))
@@ -135,7 +136,7 @@ test('createBiliAdapter enforces namespace, scene scoping, and read-only boundar
     assert.throws(() => browseTurn.whale_open(['bili.browse_favorite']), { code: 'forbidden' })
     browseTurn.close()
 
-    // Watch scene hides feed-only tools (recommend, favorites) and keeps video tools
+    // Watch scene hides feed-only tools (feed, recommend, favorites) and keeps video tools
     const watchTurn = adapter.start(
       makeEvent({
         id: 'evt-watch',
@@ -144,6 +145,7 @@ test('createBiliAdapter enforces namespace, scene scoping, and read-only boundar
       { turnId: 't-watch', scene: 'watch' },
     )
     const watchDir = watchTurn.snapshot().directory
+    assert.ok(!watchDir.includes('bili.browse_feed'))
     assert.ok(!watchDir.includes('bili.browse_recommend'))
     assert.ok(!watchDir.includes('bili.browse_favorites'))
     assert.ok(!watchDir.includes('bili.browse_favorite'))
@@ -765,11 +767,162 @@ test('pre-bound video in source.content does not conflict when rediscovered by s
   }
 })
 
+test('bili.browse_feed accepts empty args, invokes service.feed, handles empty payloads, and binds refs for follow-up tools', async () => {
+  // 1. Empty payloads across all common shapes return clean empty feed without remembering invalid items
+  for (const [idx, emptyPayload] of [[], {}, { items: [] }, null, undefined].entries()) {
+    let feedCalls = 0
+    const emptyAdapter = createBiliAdapter({
+      plugins: { browse: install },
+      services: {
+        browse: {
+          async feed({ signal }) {
+            feedCalls += 1
+            assert.ok(signal)
+            return emptyPayload
+          },
+        },
+      },
+      policy: () => true,
+    })
+    try {
+      const turn = emptyAdapter.start(makeEvent({ id: `evt-empty-feed-${idx}` }), { turnId: `t-ef-${idx}`, scene: 'browse' })
+      turn.whale_open(['bili.browse_feed', 'bili.browse_watch'])
+      const out = await turn.call({
+        version: 1,
+        id: `act-ef-${idx}`,
+        name: 'bili.browse_feed',
+        args: {},
+      })
+      assert.equal(feedCalls, 1)
+      assert.equal(out.total, 0)
+      assert.equal(out.hasMore, false)
+      assert.deepEqual(out.items, [])
+      assert.equal(out.sourceWarning, MATERIAL_WARNING)
+      // No ref was created from empty feed
+      await assert.rejects(
+        turn.call({ version: 1, id: `act-ef-watch-${idx}`, name: 'bili.browse_watch', args: { video: BV1 } }),
+        { code: 'unknown_resource' },
+      )
+      turn.close()
+    } finally {
+      emptyAdapter.dispose()
+    }
+  }
+
+  // 2. Plain mock service: feed returns both BV item, symbolic token id item, and invalid entries (skipped)
+  const mockCalls = []
+  const plainAdapter = createBiliAdapter({
+    plugins: { browse: install },
+    services: {
+      browse: {
+        async feed() {
+          mockCalls.push('feed')
+          return {
+            items: [
+              { bvid: BV1, title: '<em>首页推荐</em>视频' },
+              { id: 'mock-vid-1', title: '普通模拟视频', duration: 120 },
+              { url: 'https://evil.example/video/BV1J8SYzvEia', title: '非法外链应忽略' },
+              { platform: 'qq', kind: 'video', id: 'qq-1', title: '跨平台应忽略' },
+            ],
+          }
+        },
+        async watch({ resource, bvid }) {
+          mockCalls.push(`watch:${resource.id}:${bvid ?? 'none'}`)
+          return { title: resource.label, duration: 120, subtitles: [[5, '模拟字幕']] }
+        },
+        async comments({ resource }) {
+          mockCalls.push(`comments:${resource.id}`)
+          return { comments: [{ id: 'cm-1', author: '观众', likes: 3, text: '好看' }] }
+        },
+      },
+    },
+    policy: () => true,
+  })
+  try {
+    const turn = plainAdapter.start(makeEvent({ id: 'evt-feed-flow' }), { turnId: 't-feed-1', scene: 'browse' })
+    turn.whale_open(['bili.browse_feed', 'bili.browse_watch', 'bili.browse_comments'])
+
+    const feedOut = await turn.call({
+      version: 1,
+      id: 'act-feed-1',
+      name: 'bili.browse_feed',
+      args: {},
+    })
+    assert.equal(feedOut.items.length, 2)
+    assert.equal(feedOut.items[0].ref, BV1)
+    assert.equal(feedOut.items[0].title, '首页推荐视频')
+    assert.equal(feedOut.items[1].ref, 'mock-vid-1')
+    assert.equal(feedOut.items[1].bvid, undefined)
+
+    // Both BV ref and symbolic token ref from feed can be watched / commented in the same turn
+    const w1 = await turn.call({ version: 1, id: 'act-fw-1', name: 'bili.browse_watch', args: { video: BV1 } })
+    assert.equal(w1.bvid, BV1)
+    const w2 = await turn.call({ version: 1, id: 'act-fw-2', name: 'bili.browse_watch', args: { video: 'mock-vid-1' } })
+    assert.equal(w2.video, 'mock-vid-1')
+    assert.equal(w2.subtitleCount, 1)
+    const c2 = await turn.call({ version: 1, id: 'act-fc-2', name: 'bili.browse_comments', args: { video: 'mock-vid-1', sort: 'hot', page: 1 } })
+    assert.equal(c2.comments[0].text, '好看')
+    assert.deepEqual(mockCalls, ['feed', `watch:${BV1}:${BV1}`, 'watch:mock-vid-1:none', 'comments:mock-vid-1'])
+
+    // Cross-turn isolation: feed refs from turn 1 are unavailable in turn 2
+    const turn2 = plainAdapter.start(makeEvent({ id: 'evt-feed-iso' }), { turnId: 't-feed-2', scene: 'browse' })
+    turn2.whale_open(['bili.browse_watch'])
+    await assert.rejects(
+      turn2.call({ version: 1, id: 'act-fw-iso', name: 'bili.browse_watch', args: { video: 'mock-vid-1' } }),
+      { code: 'unknown_resource' },
+    )
+    turn.close()
+    turn2.close()
+  } finally {
+    plainAdapter.dispose()
+  }
+
+  // 3. MockBrowseService supports both empty-args feed and paginated recommend together; missing feed fails closed
+  const svc = createMockBrowseService(makeFixtures())
+  const fullAdapter = createBiliAdapter({
+    plugins: { browse: install },
+    services: { browse: svc },
+    policy: () => true,
+  })
+  try {
+    const turn = fullAdapter.start(makeEvent({ id: 'evt-feed-rec' }), { turnId: 't-feed-rec', scene: 'browse' })
+    turn.whale_open(['bili.browse_feed', 'bili.browse_recommend'])
+    const f = await turn.call({ version: 1, id: 'fr-1', name: 'bili.browse_feed', args: {} })
+    const r = await turn.call({ version: 1, id: 'fr-2', name: 'bili.browse_recommend', args: { page: 1, limit: 2 } })
+    assert.equal(f.items.length, 3)
+    assert.equal(r.items.length, 2)
+    assert.equal(svc.calls.filter(c => c.op === 'feed').length, 1)
+    assert.equal(svc.calls.filter(c => c.op === 'recommend').length, 1)
+    turn.close()
+  } finally {
+    fullAdapter.dispose()
+  }
+
+  const missingFeedAdapter = createBiliAdapter({
+    plugins: { browse: install },
+    services: { browse: {} },
+    policy: () => true,
+  })
+  try {
+    const turn = missingFeedAdapter.start(makeEvent({ id: 'evt-no-feed' }), { turnId: 't-no-feed', scene: 'browse' })
+    turn.whale_open(['bili.browse_feed'])
+    await assert.rejects(
+      turn.call({ version: 1, id: 'nf-1', name: 'bili.browse_feed', args: {} }),
+      { code: 'service_unavailable' },
+    )
+    turn.close()
+  } finally {
+    missingFeedAdapter.dispose()
+  }
+})
+
 test('standalone danmaku parser and specs metadata sanity', () => {
   const parsed = parseDanmakuXml('<d p="1.5,1">A &lt; B</d><d p="bad">skip</d><d p="2.0,1">  </d>')
   assert.deepEqual(parsed, [{ t: 1.5, text: 'A < B' }])
   const emptySummary = summarizeDanmaku([], { mode: 'hotspots' })
   assert.equal(emptySummary.validCount, 0)
   assert.deepEqual(emptySummary.peaks, [])
-  assert.equal(Object.keys(BROWSE_TOOL_SPECS).length, 9)
+  assert.equal(Object.keys(BROWSE_TOOL_SPECS).length, 10)
+  assert.deepEqual(BROWSE_TOOL_SPECS.feed.params, {})
+  assert.deepEqual(BROWSE_TOOL_SPECS.feed.scenes, ['browse'])
 })

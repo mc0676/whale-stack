@@ -38,6 +38,13 @@ export {
 }
 
 export const BROWSE_TOOL_SPECS = Object.freeze({
+  feed: Object.freeze({
+    name: 'bili.browse_feed',
+    description: '获取B站默认浏览推荐流（无需参数），返回候选视频并登记引用',
+    effect: 'read',
+    scenes: Object.freeze(['browse']),
+    params: Object.freeze({}),
+  }),
   search: Object.freeze({
     name: 'bili.browse_search',
     description: '按关键词搜索B站视频，返回候选列表并登记视频引用',
@@ -168,12 +175,20 @@ function collectVideoItems(ctx, state, rawItems, maxItems = 20) {
   for (const raw of Array.isArray(rawItems) ? rawItems : []) {
     if (items.length >= maxItems) break
     const item = normalizeVideoCandidate(raw)
-    if (!item || seen.has(item.bvid)) continue
-    seen.add(item.bvid)
-    rememberVideo(ctx, state, item.bvid, item.title)
+    if (!item || seen.has(item.ref)) continue
+    seen.add(item.ref)
+    rememberVideo(ctx, state, item.ref, item.title)
     items.push(item)
   }
   return Object.freeze(items)
+}
+
+function extractRawList(raw) {
+  if (Array.isArray(raw)) return raw
+  if (Array.isArray(raw?.items)) return raw.items
+  if (Array.isArray(raw?.videos)) return raw.videos
+  if (Array.isArray(raw?.list)) return raw.list
+  return []
 }
 
 export function install({ register, service } = {}) {
@@ -185,6 +200,23 @@ export function install({ register, service } = {}) {
       ? createVideoReview(service.visionTools)
       : null
 
+  register(BROWSE_TOOL_SPECS.feed, async ctx => {
+    ensureAlive(ctx)
+    const run = requireService(service, 'feed')
+    const raw = await run({ signal: ctx.signal })
+    ensureAlive(ctx)
+    const state = stateFor(ctx)
+    const items = collectVideoItems(ctx, state, extractRawList(raw), 20)
+    const total = Number.isFinite(Number(raw?.total)) ? toNonNegInt(raw.total) : items.length
+    const hasMore = typeof raw?.hasMore === 'boolean' ? raw.hasMore : false
+    return Object.freeze({
+      total,
+      hasMore,
+      items,
+      sourceWarning: MATERIAL_WARNING,
+    })
+  })
+
   register(BROWSE_TOOL_SPECS.search, async ctx => {
     ensureAlive(ctx)
     const query = cleanInputText(ctx.request.args.query)
@@ -195,8 +227,7 @@ export function install({ register, service } = {}) {
     const raw = await run({ query, page, signal: ctx.signal })
     ensureAlive(ctx)
     const state = stateFor(ctx)
-    const rawItems = Array.isArray(raw) ? raw : raw?.items ?? []
-    const items = collectVideoItems(ctx, state, rawItems, 20)
+    const items = collectVideoItems(ctx, state, extractRawList(raw), 20)
     const total = Number.isFinite(Number(raw?.total)) ? toNonNegInt(raw.total) : items.length
     const hasMore = typeof raw?.hasMore === 'boolean' ? raw.hasMore : false
     return Object.freeze({
@@ -218,8 +249,7 @@ export function install({ register, service } = {}) {
     const raw = await run({ page, limit, signal: ctx.signal })
     ensureAlive(ctx)
     const state = stateFor(ctx)
-    const rawItems = Array.isArray(raw) ? raw : raw?.items ?? []
-    const items = collectVideoItems(ctx, state, rawItems, limit)
+    const items = collectVideoItems(ctx, state, extractRawList(raw), limit)
     const total = Number.isFinite(Number(raw?.total)) ? toNonNegInt(raw.total) : items.length
     const hasMore = typeof raw?.hasMore === 'boolean' ? raw.hasMore : false
     return Object.freeze({
@@ -371,8 +401,7 @@ export function install({ register, service } = {}) {
     const raw = await run({ folder, page, signal: ctx.signal })
     ensureAlive(ctx)
     const state = stateFor(ctx)
-    const rawItems = Array.isArray(raw) ? raw : raw?.items ?? []
-    const items = collectVideoItems(ctx, state, rawItems, 20)
+    const items = collectVideoItems(ctx, state, extractRawList(raw), 20)
     const folders = Array.isArray(raw?.folders)
       ? Object.freeze(raw.folders.map(f => sanitizeLabel(f)).filter(Boolean).slice(0, 20))
       : Object.freeze([])
