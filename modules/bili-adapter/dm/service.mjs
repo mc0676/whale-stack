@@ -9,14 +9,17 @@ export function createMockDmService(handlers = {}) {
   const sendFn = typeof handlers === 'function' ? handlers : handlers?.sendText;
   const verifyFn = typeof handlers === 'object' ? handlers?.verifyReceipt : null;
   const historyFn = typeof handlers === 'object' ? handlers?.fetchHistory : null;
+  const recentFn = typeof handlers === 'object' ? handlers?.recent : null;
   const transportKind = 'mock';
   const sent = [];
   const verified = [];
+  const recentCalls = [];
 
   return {
     transportKind,
     sent,
     verified,
+    recentCalls,
 
     async sendText(req) {
       sent.push({
@@ -51,6 +54,22 @@ export function createMockDmService(handlers = {}) {
       const rows = await historyFn(req);
       return Array.isArray(rows) ? rows : [];
     },
+
+    async recent(req) {
+      recentCalls.push({
+        conversationId: String(req?.conversationId || ''),
+        senderId: String(req?.senderId || ''),
+        turnId: String(req?.turnId || ''),
+      });
+      if (typeof recentFn === 'function') {
+        return recentFn(req);
+      }
+      if (typeof historyFn === 'function') {
+        const rows = await historyFn(req);
+        return Array.isArray(rows) ? rows : [];
+      }
+      return [];
+    },
   };
 }
 
@@ -69,6 +88,9 @@ export function createDisabledDmService() {
       return { status: 'unknown', errorCode: DM_CODES.VERIFY_UNAVAILABLE, transportKind };
     },
     async fetchHistory() {
+      return [];
+    },
+    async recent() {
       return [];
     },
   };

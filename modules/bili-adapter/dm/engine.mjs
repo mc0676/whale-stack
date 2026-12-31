@@ -1037,24 +1037,46 @@ export function createBiliDmEngine({
    * Every method requires `conversationId` and NEVER crosses conversation boundaries.
    */
   function createPluginService() {
-    return Object.freeze({
-      async fetchHistory({ conversationId, senderId, limit = 20, beforeSeq = 0 }) {
-        const parsed = parseConversationId(conversationId);
-        if (!parsed.valid) return [];
-        if (parsed.isOwner && configuredOwner && senderId && String(senderId) !== configuredOwner) return [];
-        if (!parsed.isOwner && senderId && String(senderId) !== parsed.peerMid) return [];
+    async function fetchHistory({ conversationId, senderId, limit = 20, beforeSeq = 0, signal }) {
+      const parsed = parseConversationId(conversationId);
+      if (!parsed.valid) return [];
+      if (parsed.isOwner && configuredOwner && senderId && String(senderId) !== configuredOwner) return [];
+      if (!parsed.isOwner && senderId && String(senderId) !== parsed.peerMid) return [];
 
-        const localRows = dmStore.getHistory(conversationId, { limit, beforeSeq });
-        if (localRows.length || typeof dmService?.fetchHistory !== 'function') {
-          return localRows;
-        }
-        const remote = await dmService.fetchHistory({
+      const localRows = dmStore.getHistory(conversationId, { limit, beforeSeq });
+      if (localRows.length) {
+        return localRows;
+      }
+      if (typeof dmService?.recent === 'function' && beforeSeq === 0) {
+        const recentRows = await dmService.recent({
           conversationId,
+          senderId,
           targetMid: parsed.isOwner ? configuredOwner : parsed.peerMid,
           limit,
-          beforeSeq,
+          signal,
         });
-        return Array.isArray(remote) ? remote : [];
+        if (Array.isArray(recentRows)) return recentRows;
+        if (Array.isArray(recentRows?.items)) return recentRows.items;
+        if (Array.isArray(recentRows?.messages)) return recentRows.messages;
+      }
+      if (typeof dmService?.fetchHistory !== 'function') {
+        return localRows;
+      }
+      const remote = await dmService.fetchHistory({
+        conversationId,
+        targetMid: parsed.isOwner ? configuredOwner : parsed.peerMid,
+        limit,
+        beforeSeq,
+        signal,
+      });
+      return Array.isArray(remote) ? remote : [];
+    }
+
+    return Object.freeze({
+      fetchHistory,
+
+      async recent({ conversationId, senderId, turnId, scene, signal } = {}) {
+        return fetchHistory({ conversationId, senderId, turnId, scene, limit: 20, beforeSeq: 0, signal });
       },
 
       async getConversationStatus({ conversationId, senderId }) {
@@ -1134,5 +1156,70 @@ export function createBiliDmEngine({
     store: dmStore,
     createPluginService,
     dispose,
+  });
+}
+
+/**
+ * Compatibility & high-level reply router facade over `createBiliDmEngine`.
+ *
+ * Accepts either an existing `{ engine }` or engine options (`{ accountMid, ownerMid, store, service, config, hooks }`).
+ * Routes normal visible model replies strictly to the bound conversation/recipient for `turnId`,
+ * enforcing immutable attribution, tamper rejection, sanitization, deduplication, and receipts.
+ */
+export function createReplyRouter(opts = {}) {
+  const ownsEngine = !opts?.engine;
+  const engine = opts?.engine || createBiliDmEngine(opts);
+
+  async function routeReply(payload = {}) {
+    if (!engine.isAutoSendEnabled()) {
+      return { ok: false, status: 'stopped', errorCode: DM_CODES.AUTO_SEND_DISABLED, sendCount: 0 };
+    }
+    const turnId = String(payload?.turnId || '').trim();
+    if (!turnId) {
+      return { ok: false, status: 'rejected', errorCode: DM_CODES.INVALID_REQUEST, sendCount: 0 };
+    }
+    const binding = engine.store.getTurnBinding(turnId);
+    if (!binding) {
+      return { ok: false, status: 'rejected', errorCode: DM_CODES.BINDING_NOT_FOUND, sendCount: 0 };
+    }
+    const merged = {
+      turnId,
+      conversationId: payload.conversationId !== undefined ? String(payload.conversationId) : binding.conversationId,
+      sessionId: payload.sessionId !== undefined ? String(payload.sessionId) : binding.sessionId,
+      inboundMessageId: payload.inboundMessageId !== undefined ? String(payload.inboundMessageId) : binding.inboundMessageId,
+      accountMid: payload.accountMid !== undefined ? String(payload.accountMid) : binding.accountMid,
+      targetMid: payload.targetMid !== undefined ? String(payload.targetMid) : binding.targetMid,
+      segments: payload.segments,
+      text: payload.text,
+      retry: payload.retry,
+    };
+    return engine.deliverTurnReply(merged);
+  }
+
+  return Object.freeze({
+    engine,
+    receiveInbound: (raw, rOpts) => engine.receiveInbound(raw, rOpts),
+    receiveInboundBatch: (list, rOpts) => engine.receiveInboundBatch(list, rOpts),
+    flushInbound: () => engine.flushInbound(),
+    bindTurn: (bOpts) => engine.bindTurn(bOpts),
+    bind: (bOpts) => engine.bindTurn(bOpts),
+    routeReply,
+    deliver: routeReply,
+    confirmReceipt: (body) => engine.confirmReceipt(body),
+    reconcilePending: (entries) => engine.reconcilePending(entries),
+    hasActiveOrConfirmedDelivery: (turnId) => engine.hasActiveOrConfirmedDelivery(turnId),
+    ensureSession: (cid, sOpts) => engine.ensureSession(cid, sOpts),
+    rotateSession: (cid, sOpts) => engine.rotateSession(cid, sOpts),
+    validateSession: (cid, sid) => engine.validateSession(cid, sid),
+    setAutoSend: (enabled) => engine.setAutoSend(enabled),
+    isAutoSendEnabled: () => engine.isAutoSendEnabled(),
+    status: () => engine.status(),
+    onSessionEvent: (session, ev) => engine.collector.onSessionEvent(session, ev),
+    onSessionDisposed: (sid) => engine.collector.onSessionDisposed(sid),
+    flush: () => engine.collector.flush(),
+    createPluginService: () => engine.createPluginService(),
+    dispose() {
+      if (ownsEngine) engine.dispose();
+    },
   });
 }

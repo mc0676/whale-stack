@@ -268,6 +268,66 @@ export function buildDmEvent(itemsInput, { eventId = '' } = {}) {
 }
 
 /**
+ * Compatibility & standalone entry point: validate, attribute, deduplicate, and normalize
+ * one raw Bilibili DM payload (or a same-sender burst array) into a canonical `platform-core`
+ * v1 `event` plus trusted attribution metadata.
+ */
+export function normalizeInbound(rawInput, opts = {}) {
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const isBatch = Array.isArray(rawInput);
+  const rawList = isBatch ? rawInput : [rawInput];
+  if (!rawList.length || (rawList.length === 1 && (!rawList[0] || typeof rawList[0] !== 'object'))) {
+    return { ok: false, errorCode: DM_CODES.INVALID_REQUEST };
+  }
+
+  const normalizedItems = [];
+  const seenDedupKeys = new Set();
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') {
+      return { ok: false, errorCode: DM_CODES.INVALID_REQUEST };
+    }
+    const accountMid = options.accountMid ?? options.selfMid ?? raw.accountMid ?? raw.selfMid ?? '';
+    const ownerMid = options.ownerMid ?? raw.ownerMid ?? '';
+    const res = normalizeInboundItem(raw, {
+      accountMid,
+      ownerMid,
+      now: options.now || Date.now,
+    });
+    if (!res.ok) return { ok: false, errorCode: res.errorCode };
+    if (normalizedItems.length > 0) {
+      const first = normalizedItems[0];
+      if (res.item.conversationId !== first.conversationId || res.item.senderMid !== first.senderMid) {
+        return { ok: false, errorCode: DM_CODES.ACTOR_MISMATCH };
+      }
+    }
+    if (!seenDedupKeys.has(res.item.dedupKey)) {
+      seenDedupKeys.add(res.item.dedupKey);
+      normalizedItems.push(res.item);
+    }
+  }
+
+  const { event: canonical, meta } = buildDmEvent(normalizedItems, {
+    eventId: options.eventId || '',
+  });
+  if (isBatch) {
+    return {
+      ok: true,
+      event: canonical,
+      meta,
+      items: normalizedItems,
+      dedupKeys: normalizedItems.map((x) => x.dedupKey),
+    };
+  }
+  return {
+    ok: true,
+    event: canonical,
+    meta,
+    item: normalizedItems[0],
+    dedupKey: normalizedItems[0].dedupKey,
+  };
+}
+
+/**
  * QQ-aligned inbound burst coalescer for Bilibili DM.
  * Rapid consecutive messages from the SAME sender in the SAME conversation merge into
  * one chronological turn; different conversations/senders NEVER merge.

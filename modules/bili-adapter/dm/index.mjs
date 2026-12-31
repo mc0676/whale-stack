@@ -14,18 +14,19 @@ export {
   parseDmText,
   extractEmbeddedResources,
   normalizeInboundItem,
+  normalizeInbound,
   buildDmEvent,
   DmInboundCoalescer,
 } from './inbound.mjs';
 export { sanitizeDmSegments, createTurnOutputCollector } from './outbound.mjs';
-export { createBiliDmEngine } from './engine.mjs';
+export { createBiliDmEngine, createReplyRouter } from './engine.mjs';
 
 function assertActiveSignal(signal) {
   check(!signal?.aborted, 'closed');
 }
 
-function assertDmSource(source) {
-  check(source?.platform === 'bili' && source?.conversation?.kind === 'dm', 'wrong_platform_or_scene');
+function assertDmContext(ctx) {
+  check(ctx?.source?.platform === 'bili' && ctx?.scene === 'dm', 'wrong_platform_or_scene');
 }
 
 function safeRemember(remember, seenIds, res) {
@@ -45,6 +46,34 @@ function safeRemember(remember, seenIds, res) {
   return remembered;
 }
 
+function formatMessageItems(rows, remember, limit) {
+  const seenIds = new Map();
+  const list = Array.isArray(rows)
+    ? rows
+    : Array.isArray(rows?.items)
+      ? rows.items
+      : Array.isArray(rows?.messages)
+        ? rows.messages
+        : [];
+  return list.slice(0, limit).map((row) => {
+    const refIds = [];
+    for (const r of Array.isArray(row?.resources) ? row.resources : []) {
+      if (r?.platform && r.platform !== 'bili') continue;
+      const remembered = safeRemember(remember, seenIds, r);
+      if (remembered) refIds.push(remembered.id);
+    }
+    return {
+      seq: Number.isSafeInteger(row?.seq) ? row.seq : 0,
+      messageId: sanitizeLabel(row?.messageId || row?.id || '', 96),
+      direction: row?.direction === 'out' ? 'out' : 'in',
+      senderLabel: sanitizeLabel(row?.senderLabel || row?.sender || '', 96),
+      text: String(row?.text ?? row?.content ?? '').slice(0, 2000),
+      at: Number.isSafeInteger(row?.at) ? row.at : 0,
+      resourceIds: refIds,
+    };
+  });
+}
+
 /**
  * Plugin installer for `modules/bili-adapter/index.mjs`.
  *
@@ -58,8 +87,41 @@ export function install({ register, service } = {}) {
 
   register(
     {
-      name: DM_TOOL_NAMES.HISTORY,
+      name: DM_TOOL_NAMES.RECENT,
       description: 'Read recent messages in the current Bilibili DM conversation',
+      scenes: ['dm'],
+      effect: 'read',
+      params: {},
+    },
+    async (ctx) => {
+      assertActiveSignal(ctx.signal);
+      assertDmContext(ctx);
+      if (typeof service?.recent !== 'function') {
+        throw codedError(DM_CODES.SERVICE_UNAVAILABLE);
+      }
+
+      const raw = await service.recent({
+        conversationId: ctx.source.conversation.id,
+        senderId: ctx.source.sender.id,
+        turnId: ctx.turnId,
+        scene: ctx.scene,
+        signal: ctx.signal,
+      });
+      assertActiveSignal(ctx.signal);
+
+      const items = formatMessageItems(raw, ctx.remember, 20);
+      return {
+        conversationId: ctx.source.conversation.id,
+        count: items.length,
+        items,
+      };
+    },
+  );
+
+  register(
+    {
+      name: DM_TOOL_NAMES.HISTORY,
+      description: 'Read paginated message history in the current Bilibili DM conversation',
       scenes: ['dm'],
       effect: 'read',
       params: {
@@ -69,7 +131,7 @@ export function install({ register, service } = {}) {
     },
     async (ctx) => {
       assertActiveSignal(ctx.signal);
-      assertDmSource(ctx.source);
+      assertDmContext(ctx);
       if (typeof service?.fetchHistory !== 'function') {
         throw codedError(DM_CODES.SERVICE_UNAVAILABLE);
       }
@@ -88,24 +150,7 @@ export function install({ register, service } = {}) {
       });
       assertActiveSignal(ctx.signal);
 
-      const seenIds = new Map();
-      const items = (Array.isArray(rows) ? rows : []).slice(0, limit).map((row) => {
-        const refIds = [];
-        for (const r of Array.isArray(row?.resources) ? row.resources : []) {
-          if (r?.platform && r.platform !== 'bili') continue;
-          const remembered = safeRemember(ctx.remember, seenIds, r);
-          if (remembered) refIds.push(remembered.id);
-        }
-        return {
-          seq: Number.isSafeInteger(row?.seq) ? row.seq : 0,
-          direction: row?.direction === 'out' ? 'out' : 'in',
-          senderLabel: sanitizeLabel(row?.senderLabel || '', 96),
-          text: String(row?.text || '').slice(0, 2000),
-          at: Number.isSafeInteger(row?.at) ? row.at : 0,
-          resourceIds: refIds,
-        };
-      });
-
+      const items = formatMessageItems(rows, ctx.remember, limit);
       return {
         conversationId: ctx.source.conversation.id,
         count: items.length,
@@ -124,7 +169,7 @@ export function install({ register, service } = {}) {
     },
     async (ctx) => {
       assertActiveSignal(ctx.signal);
-      assertDmSource(ctx.source);
+      assertDmContext(ctx);
       if (typeof service?.getConversationStatus !== 'function') {
         throw codedError(DM_CODES.SERVICE_UNAVAILABLE);
       }
@@ -189,7 +234,7 @@ export function install({ register, service } = {}) {
     },
     async (ctx) => {
       assertActiveSignal(ctx.signal);
-      assertDmSource(ctx.source);
+      assertDmContext(ctx);
       if (typeof service?.getReceipt !== 'function') {
         throw codedError(DM_CODES.SERVICE_UNAVAILABLE);
       }

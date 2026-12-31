@@ -10,7 +10,9 @@ import {
   createDisabledDmService,
   createMemoryDmStore,
   createMockDmService,
+  createReplyRouter,
   createSqliteDmStore,
+  normalizeInbound,
   sanitizeDmSegments,
 } from '../index.mjs';
 
@@ -717,7 +719,123 @@ test('E2E 8: Concurrent multi-user isolation, oversized DM truncation, thrown tr
   engine.dispose();
 });
 
-test('E2E 9: Static safety audit (zero shell, zero live network, zero credential paths, zero manual dm commands)', () => {
+test('E2E 9: normalizeInbound and createReplyRouter compatibility exports (attribution, dedup, tamper guard)', async () => {
+  // 1. Standalone normalizeInbound single message + batch + identity validation
+  const normOwner = normalizeInbound(
+    { senderMid: OWNER_MID, senderLabel: 'Owner', text: '看下 BV1xx411c7mD', msgKey: 'mk-n-1', seqno: 1, ts: 1735604001 },
+    { accountMid: ACCOUNT_MID, ownerMid: OWNER_MID },
+  );
+  assert.equal(normOwner.ok, true);
+  assert.equal(normOwner.event.platform, 'bili');
+  assert.equal(normOwner.event.conversation.id, 'bili:owner');
+  assert.equal(normOwner.meta.isOwner, true);
+  assert.equal(normOwner.dedupKey, 'k:mk-n-1');
+  assert.equal(normOwner.event.content.some((c) => c.type === 'resource' && c.resource.kind === 'video'), true);
+
+  // Batch burst merges chronologically and deduplicates identical msgKey
+  const normBatch = normalizeInbound(
+    [
+      { senderMid: OWNER_MID, text: '第二句', msgKey: 'mk-nb-2', seqno: 2, ts: 1735604002 },
+      { senderMid: OWNER_MID, text: '第一句', msgKey: 'mk-nb-1', seqno: 1, ts: 1735604001 },
+      { senderMid: OWNER_MID, text: '第一句', msgKey: 'mk-nb-1', seqno: 1, ts: 1735604001 },
+    ],
+    { accountMid: ACCOUNT_MID, ownerMid: OWNER_MID },
+  );
+  assert.equal(normBatch.ok, true);
+  assert.equal(normBatch.meta.mergedCount, 2);
+  assert.equal(normBatch.event.content[0].text, '第一句\n第二句');
+
+  // Mixed senders, self-echo, and owner mismatch fail closed
+  assert.equal(
+    normalizeInbound(
+      [
+        { senderMid: OWNER_MID, text: 'a', msgKey: 'mk-x1', seqno: 1, ts: 1735604001 },
+        { senderMid: PEER_A, text: 'b', msgKey: 'mk-x2', seqno: 1, ts: 1735604002 },
+      ],
+      { accountMid: ACCOUNT_MID, ownerMid: OWNER_MID },
+    ).errorCode,
+    DM_CODES.ACTOR_MISMATCH,
+  );
+  assert.equal(
+    normalizeInbound({ senderMid: ACCOUNT_MID, text: 'self' }, { accountMid: ACCOUNT_MID, ownerMid: OWNER_MID }).errorCode,
+    DM_CODES.SELF_MESSAGE_IGNORED,
+  );
+  assert.equal(
+    normalizeInbound({ senderMid: PEER_A, isOwner: true, text: 'fake' }, { accountMid: ACCOUNT_MID, ownerMid: OWNER_MID }).errorCode,
+    DM_CODES.OWNER_MISMATCH,
+  );
+
+  // 2. Standalone createReplyRouter: auto-delivery, dedup, tamper rejection, unbound rejection
+  const confirmed = [];
+  const service = createMockDmService({
+    sendText: async ({ targetMid }) => ({ status: 'confirmed', msgKey: `mk-router-${targetMid}` }),
+  });
+  const router = createReplyRouter({
+    accountMid: ACCOUNT_MID,
+    ownerMid: OWNER_MID,
+    service,
+    hooks: { onConfirmed: (r) => confirmed.push(r) },
+  });
+
+  const inbound = await router.receiveInbound({
+    senderMid: OWNER_MID,
+    text: '在吗？',
+    msgKey: 'mk-rt-in-1',
+    seqno: 1,
+    ts: 1735604100,
+  });
+  assert.equal(inbound.ok, true);
+  const bound = router.bindTurn({ turnId: 'turn-rt-1', event: inbound.event, sessionId: inbound.sessionId });
+  assert.equal(bound.enabled, true);
+
+  // Route reply using only { turnId, text } -> resolves immutable turn binding automatically
+  const sent1 = await router.routeReply({ turnId: 'turn-rt-1', text: '在的，刚看到！<内省>心情不错</内省>' });
+  assert.equal(sent1.ok, true);
+  assert.equal(sent1.status, 'confirmed');
+  assert.equal(sent1.sendCount, 1);
+  assert.equal(service.sent.length, 1);
+  assert.equal(service.sent[0].targetMid, OWNER_MID);
+  assert.equal(service.sent[0].text, '在的，刚看到！');
+  assert.equal(confirmed.length, 1);
+
+  // Duplicate routeReply does NOT resend
+  const sentDup = await router.routeReply({ turnId: 'turn-rt-1', text: '在的，刚看到！' });
+  assert.equal(sentDup.ok, true);
+  assert.equal(sentDup.duplicate, true);
+  assert.equal(sentDup.sendCount, 0);
+  assert.equal(service.sent.length, 1);
+
+  // Tampering targetMid fails closed with BINDING_MISMATCH
+  const inbound2 = await router.receiveInbound({
+    senderMid: OWNER_MID,
+    text: '第二条',
+    msgKey: 'mk-rt-in-2',
+    seqno: 2,
+    ts: 1735604101,
+  });
+  router.bindTurn({ turnId: 'turn-rt-2', event: inbound2.event, sessionId: inbound2.sessionId });
+  const hijack = await router.routeReply({ turnId: 'turn-rt-2', targetMid: PEER_A, text: 'hijack' });
+  assert.equal(hijack.ok, false);
+  assert.equal(hijack.errorCode, DM_CODES.BINDING_MISMATCH);
+  assert.equal(hijack.sendCount, 0);
+
+  // Unbound turnId fails closed with BINDING_NOT_FOUND
+  const unbound = await router.routeReply({ turnId: 'turn-rt-missing', text: 'orphan' });
+  assert.equal(unbound.ok, false);
+  assert.equal(unbound.errorCode, DM_CODES.BINDING_NOT_FOUND);
+
+  // Wrapping an existing engine shares state and deduplication
+  const wrapped = createReplyRouter({ engine: router.engine });
+  const sentViaWrapped = await wrapped.routeReply({ turnId: 'turn-rt-1', text: '在的，刚看到！' });
+  assert.equal(sentViaWrapped.duplicate, true);
+  assert.equal(sentViaWrapped.sendCount, 0);
+  wrapped.dispose(); // does not dispose externally owned engine
+  assert.equal(router.status().counters.confirmed, 1);
+
+  router.dispose();
+});
+
+test('E2E 10: Static safety audit (zero shell, zero live network, zero credential paths, zero manual dm commands)', () => {
   const dmDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const sourceFiles = fs.readdirSync(dmDir).filter((f) => f.endsWith('.mjs'));
   assert.ok(sourceFiles.length >= 6);
@@ -729,4 +847,3 @@ test('E2E 9: Static safety audit (zero shell, zero live network, zero credential
     assert.equal(/dm\s+--msg|--go\b/.test(src), false, `${file} must not instruct manual dm commands`);
   }
 });
-

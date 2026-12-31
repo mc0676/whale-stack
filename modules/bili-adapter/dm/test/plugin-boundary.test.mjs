@@ -52,19 +52,22 @@ test('DM plugin respects bili-adapter boundary: read-only, dm scene only, bili.d
   assert.deepEqual(snap0.directory.sort(), [
     DM_TOOL_NAMES.HISTORY,
     DM_TOOL_NAMES.RECEIPT,
+    DM_TOOL_NAMES.RECENT,
     DM_TOOL_NAMES.STATUS,
   ]);
   assert.deepEqual(snap0.tools, []);
 
   // Calling before open fails closed.
   await assert.rejects(
-    dmTurn.call({ version: 1, id: 'a0', name: DM_TOOL_NAMES.STATUS, args: {} }),
+    dmTurn.call({ version: 1, id: 'a0', name: DM_TOOL_NAMES.RECENT, args: {} }),
     { code: 'not_open' },
   );
 
-  // Open on demand and verify all declared defs are strictly read-only with no routing params.
-  const opened = dmTurn.whale_open([DM_TOOL_NAMES.HISTORY, DM_TOOL_NAMES.STATUS, DM_TOOL_NAMES.RECEIPT]);
-  assert.equal(opened.length, 3);
+  // Open on demand (in valid batches <= 3) and verify all declared defs are strictly read-only with no routing params.
+  const openedBatch1 = dmTurn.whale_open([DM_TOOL_NAMES.RECENT, DM_TOOL_NAMES.HISTORY, DM_TOOL_NAMES.STATUS]);
+  const openedBatch2 = dmTurn.whale_open([DM_TOOL_NAMES.RECEIPT]);
+  const opened = [...openedBatch1, ...openedBatch2];
+  assert.equal(opened.length, 4);
   for (const def of opened) {
     assert.equal(def.effect, 'read');
     assert.deepEqual(def.scenes, ['dm']);
@@ -73,6 +76,18 @@ test('DM plugin respects bili-adapter boundary: read-only, dm scene only, bili.d
       assert.equal(Object.hasOwn(def.params, forbidden), false);
     }
   }
+
+  // Empty-args bili.dm_recent succeeds via engine plugin service.
+  const recent = await dmTurn.call({
+    version: 1,
+    id: 'a0r',
+    name: DM_TOOL_NAMES.RECENT,
+    args: {},
+  });
+  assert.equal(recent.conversationId, 'bili:owner');
+  assert.equal(recent.count, 1);
+  assert.ok(recent.items[0].text.includes('BV1xx411c7mD'));
+  assert.ok(recent.items[0].resourceIds.includes('video:BV1xx411c7mD:p2'));
 
   // Attempting to pass routing field is rejected by protocol.
   await assert.rejects(
@@ -268,10 +283,87 @@ test('policy revocation, missing service fail-closed, and abort on dispose', asy
     policy: () => true,
   });
   const bareTurn = bareAdapter.start(evt, { turnId: 'turn-bare-1', scene: 'dm' });
-  bareTurn.whale_open([DM_TOOL_NAMES.HISTORY]);
+  bareTurn.whale_open([DM_TOOL_NAMES.HISTORY, DM_TOOL_NAMES.RECENT]);
   await assert.rejects(
     bareTurn.call({ version: 1, id: 'bh1', name: DM_TOOL_NAMES.HISTORY, args: { limit: 5, beforeSeq: 0 } }),
     { code: DM_CODES.SERVICE_UNAVAILABLE },
   );
+  await assert.rejects(
+    bareTurn.call({ version: 1, id: 'br1', name: DM_TOOL_NAMES.RECENT, args: {} }),
+    { code: DM_CODES.SERVICE_UNAVAILABLE },
+  );
   bareAdapter.dispose();
+});
+
+test('bili.dm_recent opens and executes with empty args against a plain mock service', async () => {
+  const calls = [];
+  let nextReturn = [
+    {
+      id: 'dm-msg-1',
+      seq: 1,
+      direction: 'in',
+      senderLabel: 'Alice',
+      text: 'plain mock hello',
+      at: 1735600500000,
+      resources: [{ version: 1, platform: 'bili', kind: 'video', id: 'video:BV1xx411c7mD', label: 'BV1xx411c7mD' }],
+    },
+  ];
+  const plainMockService = {
+    async recent(req) {
+      calls.push({
+        conversationId: req.conversationId,
+        senderId: req.senderId,
+        turnId: req.turnId,
+        scene: req.scene,
+        hasSignal: Boolean(req.signal),
+      });
+      return nextReturn;
+    },
+  };
+
+  const adapter = createBiliAdapter({
+    plugins: { dm: install },
+    services: { dm: plainMockService },
+    policy: () => true,
+  });
+
+  // Works even when generic platform-v1 fixture uses conversation.kind !== 'dm' (e.g. 'private') in scene: 'dm'.
+  const evt = {
+    version: 1,
+    id: 'evt-dm-plain',
+    platform: 'bili',
+    type: 'message.received',
+    conversation: { id: 'dm-conv-1', kind: 'private' },
+    sender: { id: '500100', label: 'Alice' },
+    at: 1735600500000,
+    content: [{ type: 'text', text: 'hi' }],
+  };
+
+  const turn = adapter.start(evt, { turnId: 'turn-plain-1', scene: 'dm' });
+  assert.ok(turn.snapshot().directory.includes(DM_TOOL_NAMES.RECENT));
+  turn.whale_open([DM_TOOL_NAMES.RECENT]);
+
+  const res1 = await turn.call({ version: 1, id: 'r1', name: DM_TOOL_NAMES.RECENT, args: {} });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    conversationId: 'dm-conv-1',
+    senderId: '500100',
+    turnId: 'turn-plain-1',
+    scene: 'dm',
+    hasSignal: true,
+  });
+  assert.equal(res1.conversationId, 'dm-conv-1');
+  assert.equal(res1.count, 1);
+  assert.equal(res1.items[0].messageId, 'dm-msg-1');
+  assert.equal(res1.items[0].text, 'plain mock hello');
+  assert.deepEqual(res1.items[0].resourceIds, ['video:BV1xx411c7mD']);
+
+  // Handles empty results cleanly.
+  nextReturn = [];
+  const res2 = await turn.call({ version: 1, id: 'r2', name: DM_TOOL_NAMES.RECENT, args: {} });
+  assert.equal(res2.count, 0);
+  assert.deepEqual(res2.items, []);
+
+  turn.close();
+  adapter.dispose();
 });

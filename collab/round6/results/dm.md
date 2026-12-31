@@ -21,13 +21,22 @@
 ## 插件契约与 QQ 体验对齐
 
 1. **严格遵守 `modules/bili-adapter/index.mjs` 边界（`dm: { scenes: ['dm'], effects: ['read'] }`）**：
-   - `install({ register, service })` 仅注册 3 个只读、无路由参数的工具：`bili.dm_history`、`bili.dm_status`、`bili.dm_receipt`（前缀 `bili.dm_`，场景 `['dm']`，effect `'read'`）。
+   - `install({ register, service })` 仅注册 4 个只读、无路由参数的工具：`bili.dm_recent`（空参数入口，按约定调用 `service.recent`）、`bili.dm_history`、`bili.dm_status`、`bili.dm_receipt`（前缀 `bili.dm_`，场景 `['dm']`，effect `'read'`）。
    - 不向模型暴露任何发送/命令行工具；模型回复私信与 QQ 一致，只需正常输出可见文本（0 工具调用即可自动送达）。
    - `bili.dm_status` 通过 `ctx.remember` 注册当前会话的 `kind: 'receipt'` 资源引用，`bili.dm_receipt` 仅接受当前回合记住的 `ref`，从协议层杜绝跨人查询回执。
+   - 公开导出兼容入口 `normalizeInbound` 与 `createReplyRouter`（支持独立创建或包装现有 `createBiliDmEngine`），保持自动投递、身份校验、篡改拦截与跨重启去重。
 2. **体验对齐 QQ**：
    - 同发件人短时连发自动按时间/序号合并；不同发件人、主人与非主人严格分会话独立轮换，绝不串人。
    - 复用同等 `<内省>` 静音退场、`<think>` 与边界清理规则；正常 B 站视频链接与换行完整保留。
    - 仅在回执确认（`confirmed`）后触发一次 `hooks.onConfirmed` 写入记忆/历史；`unknown` 先核对再决定，禁止盲目重发；`confirmed` 终态不可被迟到 `failed` 回执降级。
+
+## 第一轮联合验收返工修复记录
+
+对照 `reports/第六轮九分支联合验收-20261231.md` 第 3 项（`dm · 00c80d3`）完成全部修复：
+
+1. **补齐 `bili.dm_recent` 空参数入口**：注册 `DM_TOOL_NAMES.RECENT = 'bili.dm_recent'`（`params: {}`，`effect: 'read'`，`scenes: ['dm']`），按约定调用 `service.recent({ conversationId, senderId, turnId, scene, signal })`，同时在 `engine.createPluginService()` 与 `createMockDmService()` / `createDisabledDmService()` 中实现 `recent`；放宽对通用测试夹具 `conversation.kind` 的过度约束（改为校验 `ctx.source.platform === 'bili' && ctx.scene === 'dm'`），确保使用普通模拟服务直接加载、打开并空参数执行 `bili.dm_recent` 真实可调用。
+2. **补齐 `normalizeInbound` 与 `createReplyRouter` 兼容导出**：在 `inbound.mjs` / `engine.mjs` / `index.mjs` 导出并覆盖可调用测试，验证单条与同人连发归并、混人/自发回声/主人失配 fail-closed、按 `turnId` 自动路由回复、重复路由去重、篡改 `targetMid` 拒绝（`BINDING_MISMATCH`）与未绑定回合拒绝（`BINDING_NOT_FOUND`）。
+3. **清理末尾空行与格式检查**：清理 `dm-engine.test.mjs` 及全目录多余空行，通过 `git diff --check 1098892`。
 
 ## 离线测试命令与结果
 
@@ -35,13 +44,19 @@
    ```text
    node --test modules/bili-adapter/dm/test/plugin-boundary.test.mjs modules/bili-adapter/dm/test/dm-engine.test.mjs modules/platform-core/test/protocol.test.mjs
    ```
-   结果：**18/18 pass, 0 fail**（`dm-engine.test.mjs` 9/9、`plugin-boundary.test.mjs` 3/3、`protocol.test.mjs` 6/6）。
+   结果：**20/20 pass, 0 fail**（`dm-engine.test.mjs` 10/10、`plugin-boundary.test.mjs` 4/4、`protocol.test.mjs` 6/6）。
 
 2. 既有 B 站传输层离线测试回归：
    ```text
    node --test tools/bili/test/r5-bili-dm-transport.test.mjs
    ```
    结果：**5/5 pass, 0 fail**。
+
+3. 空白与格式检查：
+   ```text
+   git diff --check 1098892
+   ```
+   结果：退出码 `0`（无尾随空白或末尾多余空行）。
 
 > 注：本工作区未安装 `bridge/node_modules`（缺少 `ws` 包），故未运行依赖 `ws` 的 `bridge/test/r5-bili-native-dm.test.mjs`；本模块 `modules/bili-adapter/dm/` 仅使用 Node.js 内置模块与 `modules/platform-core`，零第三方依赖。
 

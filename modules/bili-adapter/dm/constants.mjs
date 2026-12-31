@@ -47,6 +47,7 @@ export const DM_CODES = Object.freeze({
 });
 
 export const DM_TOOL_NAMES = Object.freeze({
+  RECENT: 'bili.dm_recent',
   HISTORY: 'bili.dm_history',
   STATUS: 'bili.dm_status',
   RECEIPT: 'bili.dm_receipt',

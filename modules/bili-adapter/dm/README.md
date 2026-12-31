@@ -7,9 +7,9 @@ Aligns Bilibili DM behavior with QQ private chat: normal visible model text is a
 
 | File | Responsibility |
 | --- | --- |
-| `index.mjs` | Plugin entry `install({ register, service })` + public exports |
-| `engine.mjs` | `createBiliDmEngine`: inbound commit, session rotation, immutable turn binding, idempotent auto-send, receipts, reconciliation, scoped plugin service view |
-| `inbound.mjs` | Raw DM normalization, embedded `resource` extraction, canonical `platform-core` v1 `event` builder, `DmInboundCoalescer` burst merger & recall handling |
+| `index.mjs` | Plugin entry `install({ register, service })` + public exports (`normalizeInbound`, `createReplyRouter`, `createBiliDmEngine`, etc.) |
+| `engine.mjs` | `createBiliDmEngine` & `createReplyRouter`: inbound commit, session rotation, immutable turn binding, idempotent auto-send, receipts, reconciliation, scoped plugin service view |
+| `inbound.mjs` | `normalizeInbound` / `normalizeInboundItem`, embedded `resource` extraction, canonical `platform-core` v1 `event` builder, `DmInboundCoalescer` burst merger & recall handling |
 | `outbound.mjs` | QQ-parity `sanitizeDmSegments` (`<内省>`, `<think>`, boundary leaks, placeholders; preserves URLs & newlines) + `createTurnOutputCollector` (reordering, dedup, pre-tool drop) |
 | `store.mjs` | Interchangeable `createMemoryDmStore()` and `createSqliteDmStore(dbOrPath)` (`node:sqlite`, cross-restart persistence) |
 | `service.mjs` | Offline replaceable `createMockDmService()` (`transportKind: 'mock'`), `createDisabledDmService()`, and result normalizers |
@@ -17,11 +17,12 @@ Aligns Bilibili DM behavior with QQ private chat: normal visible model text is a
 
 ## Plugin Contract (`install({ register, service })`)
 
-Strictly conforms to frozen `modules/bili-adapter/index.mjs` (`dm: { scenes: ['dm'], effects: ['read'] }`):
+Strictly conforms to `modules/bili-adapter/index.mjs` (`dm: { scenes: ['dm'], effects: ['read'] }`):
 
 | Tool | Effect | Scenes | Params | Behavior |
 | --- | --- | --- | --- | --- |
-| `bili.dm_history` | `read` | `['dm']` | `{ limit: 'int', beforeSeq: 'int' }` | Reads recent messages strictly for `ctx.source.conversation.id`; remembers embedded Bili resources via `ctx.remember`. |
+| `bili.dm_recent` | `read` | `['dm']` | `{}` | Empty-params entry calling `service.recent(...)` strictly scoped to the current turn's `conversationId`; remembers embedded Bili resources via `ctx.remember`. |
+| `bili.dm_history` | `read` | `['dm']` | `{ limit: 'int', beforeSeq: 'int' }` | Reads paginated message history strictly for `ctx.source.conversation.id`; remembers embedded Bili resources via `ctx.remember`. |
 | `bili.dm_status` | `read` | `['dm']` | `{}` | Returns auto-send mode, delivery counters, and recent receipt refs (remembered as `kind: 'receipt'`) for the current conversation only. |
 | `bili.dm_receipt` | `read` | `['dm']` | `{ receipt: 'ref' }` | Inspects a turn-scoped `receipt` ref remembered in the current turn; cannot cross conversation boundaries. |
 
