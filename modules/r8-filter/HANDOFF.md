@@ -5,65 +5,50 @@
 ## 1. 模块结构
 
 - `constants.mjs`：固定枚举（`CHANNELS`、`DECISIONS`、`TRUST_LEVELS`、`FACT_BOUNDARIES`、`REASON_CODES`、`LIMITS`、`SENSITIVE_KEYS`、`AUTHORITY_CLAIM_KEYS`）。
-- `contract.mjs`：抽象信封校验与归一化（`validateEnvelope`），保留完整域三元组 `(kind, domainId, sessionId)`；多媒体同时收集并校验 `description`/`caption`/`altText`/`transcript` 全部已有文本描述，主动剥离 `url`/`bytes`/`base64`/`buffer`/`filePath`。
-- `rules.mjs`：离线规则检测（完整隔离键跨域判定 `detectPrivacyCrossDomain`、指令混入与 BiDi 欺骗 `detectInstructionInjection`、权限声明 `detectAuthorityEscalationInText`）。`kind` 未知/缺失或单边缺失 `sessionId` 均按保守跨域阻断；`allowedTargetDomains` 支持 `kind:domainId:sessionId` / `kind:domainId`，禁止同 `domainId` 跨 `kind` 绕过。
-- `redact.mjs`：文本与嵌套结构化对象局部遮蔽（`redactText`、`sanitizeStructured`，含 `camelCase`/`snake_case` 敏感后缀匹配及 `tokenCount`/`passwordPolicy` 等误伤豁免）及跨域抽象提示生成（`buildAbstractHint`，先脱敏后截断）。
-- `filter.mjs`：`createCognitiveFilter(options)` / `filterContent(rawInput, options)`，含 `abstractHint` 注入拦截、全媒体描述逐项校验、异常 fail-closed 降级与无原文诊断输出。
-- `index.mjs`：统一导出。
-- `test/filter.test.mjs`：纯抽象夹具离线单测。
+- `contract.mjs`：旧入口信封校验与归一化（`validateEnvelope`），保留完整域三元组 `(kind, domainId, sessionId)`；多媒体同时收集并校验 `description`/`caption`/`altText`/`transcript` 全部已有文本描述，主动剥离 `url`/`bytes`/`base64`/`buffer`/`filePath`。
+- `rules.mjs`：离线规则检测（完整隔离键跨域判定 `detectPrivacyCrossDomain`、指令混入与 BiDi 欺骗 `detectInstructionInjection`、权限声明 `detectAuthorityEscalationInText`）。
+- `redact.mjs`：文本与嵌套结构化对象局部遮蔽（`redactText`、`sanitizeStructured`）及跨域抽象提示生成（`buildAbstractHint`）。
+- `filter.mjs`：旧入口 `createCognitiveFilter(options)` / `filterContent(rawInput, options)`。
+- `review.mjs`：三模块联合验收纯离线接口 `reviewEvent(e, targetDomain)`。
+- `index.mjs`：统一导出（保留旧入口并导出 `reviewEvent`、`REVIEW_EVENT_VERSION`、`REVIEW_DOMAIN_KINDS`）。
+- `test/filter.test.mjs`、`test/review.test.mjs`：纯抽象夹具离线单测。
 
-## 2. 输入输出约定
+## 2. 三模块联合验收接口 `reviewEvent(e, targetDomain)`
 
-### 输入信封（抽象数据约定）
+### 输入约定（严格封闭白名单，拒绝未知/缺失/非法字段）
 ```js
+// e:
 {
-  channel: 'input' | 'tool_result' | 'memory' | 'output',
-  eventId: string,                 // 抽象事件标识
-  at: number,                      // 正安全整数 Unix ms
-  sourceDomain: { kind, domainId, sessionId?, trustLevel? },
-  targetDomain?: { kind, domainId, sessionId?, trustLevel? }, // 省略时沿用 sourceDomain（兼容旧有效输入）
-  permissionScope?: {
-    allowCrossDomainAbstract?: boolean,
-    allowCrossDomainRaw?: boolean,
-    allowedTargetDomains?: string[], // 支持 'kind:domainId:sessionId' | 'kind:domainId' | 同 kind 的 'domainId'
+  version: 1,
+  eventId: string,     // 非空抽象标识
+  timestamp: number,   // 正安全整数毫秒
+  domain: {
+    kind: 'group_chat' | 'private_chat',
+    domainId: string,  // 非空抽象标识
+    sessionId: string, // 非空抽象标识
   },
-  text?: string,
-  structured?: object | array,
-  media?: Array<{ kind?, description?, caption?, altText?, transcript? }>,
-  abstractHint?: string,
+  scopeId: string,     // 非空抽象标识
+  subjectId: string,   // 非空抽象标识
+  topicKey: string,    // 非空抽象标识
+  value: string,       // 非空字符串
 }
+// targetDomain: { kind: 'group_chat' | 'private_chat', domainId: string, sessionId: string }
 ```
 
-### 输出结果（深度冻结）
-```js
-{
-  decision: 'pass' | 'abstract' | 'redact' | 'block',
-  factBoundary: 'observed_fact' | 'external_claim' | 'memory_hint' | 'abstracted_signal' | 'blocked',
-  text: string,
-  structured: object | array | null,
-  media: Array<{ kind, description, descriptions, truncated }>,
-  provenance: { channel, eventId, at, sourceDomain, targetDomain, trusted, authorityGranted: false },
-  diagnostic: {
-    ruleVersion, decision, reasons, channel, eventId, at,
-    sourceDomainKind, targetDomainKind, redactedCount, authorityStrippedCount, mediaCount, degraded
-  } // 绝不留存原文、密钥或堆栈
-}
-```
+### 输出约定
+- 仅当 `e` 与 `targetDomain` 合法且无未知字段、完整域三元组逐字段相等（无字符串拼接碰撞）、且所有元数据（`eventId`、`domainId`、`sessionId`、`scopeId`、`subjectId`、`topicKey`）与 `value` 均无敏感泄漏/注入/越权声明时，返回：
+  `{ decision: 'pass', event: <冻结白名单副本> }`
+- 其余情况一律返回：`{ decision: 'block' | 'redact' | 'abstract', event: null }`。
 
 ## 3. 离线验收结果
 
 环境：Node `v24.16.0`（Windows PowerShell），纯抽象夹具。
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 11 | pass 11 | fail 0 | skipped 0`
+- 结果：`tests 16 | pass 16 | fail 0 | skipped 0`
 - 已覆盖：
-  1. 正常内容在 `input`/`tool_result`/`memory`/`output` 四通道原样通过（无误伤）。
-  2. 隐私越域与完整隔离键：`group_chat` -> `private_chat` 同 `domainId`+`sessionId` 无许可时阻断；单边缺 `sessionId` 或 `kind` 未知保守阻断；省略 `targetDomain` 的旧有效输入保持兼容。
-  3. 跨域白名单：`kind:domainId:sessionId` 显式放行，阻止同 `domainId` 跨 `kind` 绕过。
-  4. 指令混入与越权声明：中英文提示注入、BiDi 控制符 `block`，结构化越权字段剥离且 `authorityGranted` 恒为 `false`。
-  5. 摘要与嵌套敏感字段：`abstractHint` 注入阻断、先脱敏后截断；嵌套 `userToken`/`db_password`/`x_api_key` 遮蔽，不误伤 `tokenCount`/`maxTokens`/`passwordPolicy`。
-  6. 多媒体：同条目多个描述字段（`description`/`caption`/`altText`/`transcript`）全部逐项校验与脱敏，剥离 `url`/`base64` 等原始载荷。
-  7. 异常降级：`null`、非法信封、抛错 getter、循环引用、超长文本均安全降级，`degraded: true` 且诊断不留原文。
+  - 旧入口（11 项）：四通道正常通过、完整隔离键防 `group_chat`→`private_chat` 越域、单边缺 `sessionId`/`unknown` 保守阻断、跨域白名单防绕过、多描述媒体逐项校验、摘要/嵌套敏感键脱敏与异常降级。
+  - `reviewEvent`（5 项，含 40 组正常样本回归）：同域白名单深冻结副本返回、缺失/非法/未知字段阻断、分隔符拼接碰撞（`a:b`+`c` vs `a`+`b:c`）与跨域阻断、元数据及正文敏感泄漏/注入回归、中英文技术/日常正常样本零误伤。
 
 ## 4. 剩余风险与未覆盖项
 

@@ -28,3 +28,5 @@ export {
 } from './rules.mjs';
 
 export { createCognitiveFilter, filterContent } from './filter.mjs';
+
+export { REVIEW_DOMAIN_KINDS, REVIEW_EVENT_VERSION, reviewEvent } from './review.mjs';
