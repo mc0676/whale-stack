@@ -1,0 +1,163 @@
+import { AUTHORITY_CLAIM_KEYS, LIMITS, SENSITIVE_KEYS } from './constants.mjs';
+import { hasUnsafePropertyDescriptor, isPlainObject } from './contract.mjs';
+
+const SECRET_TEXT_PATTERNS = [
+  { kind: 'api_key', re: /\bsk-[a-zA-Z0-9_-]{16,}\b/g },
+  { kind: 'api_key', re: /\bgh[pousr]_[a-zA-Z0-9]{16,}\b/g },
+  { kind: 'api_key', re: /\bxox[baprs]-[a-zA-Z0-9-]{12,}\b/g },
+  { kind: 'api_key', re: /\bAKIA[0-9A-Z]{16}\b/g },
+  { kind: 'bearer_token', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/gi },
+  {
+    kind: 'credential_uri',
+    re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/@]+:[^@\s]+@[^\s]+/gi,
+  },
+  {
+    kind: 'secret_kv',
+    re: /\b(token|api_key|apikey|secret|password|passwd|pwd|cookie|authorization|session_key|private_key)\s*[:=]\s*(?!\[REDACTED:)([^\s,;'"`]{4,})/gi,
+  },
+];
+
+const PII_TEXT_PATTERNS = [
+  { kind: 'email', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g },
+  { kind: 'phone', re: /(?<!\d)1[3-9]\d{9}(?!\d)/g },
+];
+
+export function redactText(text, { redactPii = false } = {}) {
+  if (typeof text !== 'string' || text.length === 0) {
+    return { text: '', redactedCount: 0, kinds: [] };
+  }
+
+  let result = text;
+  let redactedCount = 0;
+  const kinds = new Set();
+
+  for (const pattern of SECRET_TEXT_PATTERNS) {
+    result = result.replace(pattern.re, (match, key) => {
+      redactedCount += 1;
+      kinds.add(pattern.kind);
+      if (pattern.kind === 'secret_kv' && key) {
+        return `${key}=[REDACTED:secret]`;
+      }
+      return `[REDACTED:${pattern.kind}]`;
+    });
+  }
+
+  if (redactPii) {
+    for (const pattern of PII_TEXT_PATTERNS) {
+      result = result.replace(pattern.re, () => {
+        redactedCount += 1;
+        kinds.add(pattern.kind);
+        return `[REDACTED:${pattern.kind}]`;
+      });
+    }
+  }
+
+  return {
+    text: result,
+    redactedCount,
+    kinds: [...kinds],
+  };
+}
+
+export function sanitizeStructured(
+  value,
+  { stripAuthorityClaims = true, redactPii = false } = {},
+  depth = 0,
+  seen = new WeakSet(),
+) {
+  if (value === null || value === undefined) {
+    return { value: value ?? null, redactedCount: 0, strippedAuthorityCount: 0, degraded: false };
+  }
+
+  if (typeof value === 'string') {
+    const res = redactText(value, { redactPii });
+    return {
+      value: res.text,
+      redactedCount: res.redactedCount,
+      strippedAuthorityCount: 0,
+      degraded: false,
+    };
+  }
+
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return { value, redactedCount: 0, strippedAuthorityCount: 0, degraded: false };
+  }
+
+  if (typeof value !== 'object') {
+    return { value: '[UNSUPPORTED_TYPE]', redactedCount: 0, strippedAuthorityCount: 0, degraded: true };
+  }
+
+  if (seen.has(value) || depth >= LIMITS.MAX_OBJECT_DEPTH) {
+    return { value: '[TRUNCATED]', redactedCount: 0, strippedAuthorityCount: 0, degraded: true };
+  }
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    let redactedCount = 0;
+    let strippedAuthorityCount = 0;
+    let degraded = false;
+    const out = [];
+    for (const item of value.slice(0, LIMITS.MAX_OBJECT_KEYS)) {
+      const child = sanitizeStructured(
+        item,
+        { stripAuthorityClaims, redactPii },
+        depth + 1,
+        seen,
+      );
+      out.push(child.value);
+      redactedCount += child.redactedCount;
+      strippedAuthorityCount += child.strippedAuthorityCount;
+      if (child.degraded) degraded = true;
+    }
+    return { value: Object.freeze(out), redactedCount, strippedAuthorityCount, degraded };
+  }
+
+  if (!isPlainObject(value) || hasUnsafePropertyDescriptor(value)) {
+    return { value: '[UNSAFE_OBJECT]', redactedCount: 0, strippedAuthorityCount: 0, degraded: true };
+  }
+
+  const out = {};
+  let redactedCount = 0;
+  let strippedAuthorityCount = 0;
+  let degraded = false;
+
+  for (const key of Object.keys(value).slice(0, LIMITS.MAX_OBJECT_KEYS)) {
+    const lowerKey = key.toLowerCase();
+    if (SENSITIVE_KEYS.has(lowerKey)) {
+      out[key] = '[REDACTED:secret]';
+      redactedCount += 1;
+      continue;
+    }
+    if (stripAuthorityClaims && AUTHORITY_CLAIM_KEYS.has(lowerKey)) {
+      out[key] = '[STRIPPED:authority_claim]';
+      strippedAuthorityCount += 1;
+      continue;
+    }
+    const child = sanitizeStructured(
+      value[key],
+      { stripAuthorityClaims, redactPii },
+      depth + 1,
+      seen,
+    );
+    out[key] = child.value;
+    redactedCount += child.redactedCount;
+    strippedAuthorityCount += child.strippedAuthorityCount;
+    if (child.degraded) degraded = true;
+  }
+
+  return {
+    value: Object.freeze(out),
+    redactedCount,
+    strippedAuthorityCount,
+    degraded,
+  };
+}
+
+export function buildAbstractHint(envelope, customHint = null) {
+  const base = `[abstract:${envelope.sourceDomain.kind}:${envelope.channel}]`;
+  if (typeof customHint === 'string' && customHint.trim().length > 0) {
+    const cleaned = redactText(customHint.trim(), { redactPii: true }).text;
+    return `${base} ${cleaned}`.slice(0, 240);
+  }
+  return base;
+}

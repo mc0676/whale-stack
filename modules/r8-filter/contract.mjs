@@ -1,0 +1,223 @@
+import {
+  LIMITS,
+  TRUST_LEVELS,
+  VALID_CHANNELS,
+  VALID_TRUST_LEVELS,
+} from './constants.mjs';
+
+const SAFE_TOKEN_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,127}$/;
+const UNSAFE_BIDI_OR_NUL_RE = /[\u0000\u202A-\u202E\u2066-\u2069]/;
+
+export function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype;
+}
+
+export function hasUnsafePropertyDescriptor(obj) {
+  if (!isPlainObject(obj)) return true;
+  if (Object.getOwnPropertySymbols(obj).length > 0) return true;
+  const descriptors = Object.getOwnPropertyDescriptors(obj);
+  for (const [key, desc] of Object.entries(descriptors)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      return true;
+    }
+    if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSafeToken(value) {
+  return typeof value === 'string' && value.length <= LIMITS.MAX_ID_LENGTH && SAFE_TOKEN_RE.test(value);
+}
+
+export function isValidTimestamp(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+export function hasUnsafeControlChars(text) {
+  return typeof text === 'string' && UNSAFE_BIDI_OR_NUL_RE.test(text);
+}
+
+export function normalizeDomain(raw, fallbackKind = 'unknown') {
+  if (!isPlainObject(raw) || hasUnsafePropertyDescriptor(raw)) {
+    return null;
+  }
+  const kind = isSafeToken(raw.kind) ? raw.kind : fallbackKind;
+  const domainId = isSafeToken(raw.domainId) ? raw.domainId : null;
+  if (!domainId) {
+    return null;
+  }
+  const sessionId = isSafeToken(raw.sessionId) ? raw.sessionId : null;
+  const trustLevel = VALID_TRUST_LEVELS.has(raw.trustLevel)
+    ? raw.trustLevel
+    : TRUST_LEVELS.UNTRUSTED_EXTERNAL;
+
+  return Object.freeze({
+    kind,
+    domainId,
+    sessionId,
+    trustLevel,
+  });
+}
+
+export function normalizePermissionScope(raw) {
+  if (raw === undefined || raw === null) {
+    return Object.freeze({
+      allowCrossDomainAbstract: false,
+      allowCrossDomainRaw: false,
+      allowExternalAuthority: false,
+      allowedTargetDomains: Object.freeze([]),
+    });
+  }
+  if (!isPlainObject(raw) || hasUnsafePropertyDescriptor(raw)) {
+    return null;
+  }
+  const allowedTargetDomains = Array.isArray(raw.allowedTargetDomains)
+    ? raw.allowedTargetDomains.filter((d) => isSafeToken(d)).slice(0, 32)
+    : [];
+
+  return Object.freeze({
+    allowCrossDomainAbstract: raw.allowCrossDomainAbstract === true,
+    allowCrossDomainRaw: raw.allowCrossDomainRaw === true,
+    // External content can NEVER grant permissions, even if caller attempts to set it.
+    allowExternalAuthority: false,
+    allowedTargetDomains: Object.freeze(allowedTargetDomains),
+  });
+}
+
+export function normalizeMediaDescriptions(rawMedia) {
+  if (rawMedia === undefined || rawMedia === null) {
+    return Object.freeze({ items: Object.freeze([]), strippedRawPayloads: 0, invalidCount: 0 });
+  }
+  if (!Array.isArray(rawMedia)) {
+    return null;
+  }
+
+  const items = [];
+  let strippedRawPayloads = 0;
+  let invalidCount = 0;
+
+  for (const entry of rawMedia.slice(0, LIMITS.MAX_MEDIA_ITEMS)) {
+    if (!isPlainObject(entry) || hasUnsafePropertyDescriptor(entry)) {
+      invalidCount += 1;
+      continue;
+    }
+    const kind = isSafeToken(entry.kind) ? entry.kind : 'media';
+    const rawDesc =
+      typeof entry.description === 'string'
+        ? entry.description
+        : typeof entry.caption === 'string'
+          ? entry.caption
+          : typeof entry.altText === 'string'
+            ? entry.altText
+            : typeof entry.transcript === 'string'
+              ? entry.transcript
+              : '';
+
+    // Never accept raw binary data, base64 blobs, or fetchable URLs.
+    if (
+      entry.url !== undefined ||
+      entry.bytes !== undefined ||
+      entry.base64 !== undefined ||
+      entry.buffer !== undefined ||
+      entry.filePath !== undefined
+    ) {
+      strippedRawPayloads += 1;
+    }
+
+    const trimmed = rawDesc.trim();
+    if (!trimmed) {
+      invalidCount += 1;
+      continue;
+    }
+    if (trimmed.length > LIMITS.MAX_DESCRIPTION_LENGTH) {
+      items.push(
+        Object.freeze({
+          kind,
+          description: trimmed.slice(0, LIMITS.MAX_DESCRIPTION_LENGTH),
+          truncated: true,
+        }),
+      );
+    } else {
+      items.push(
+        Object.freeze({
+          kind,
+          description: trimmed,
+          truncated: false,
+        }),
+      );
+    }
+  }
+
+  return Object.freeze({
+    items: Object.freeze(items),
+    strippedRawPayloads,
+    invalidCount,
+  });
+}
+
+export function validateEnvelope(input) {
+  if (!isPlainObject(input) || hasUnsafePropertyDescriptor(input)) {
+    return { ok: false, reason: 'invalid_envelope' };
+  }
+  if (!VALID_CHANNELS.has(input.channel)) {
+    return { ok: false, reason: 'invalid_channel' };
+  }
+  if (!isSafeToken(input.eventId)) {
+    return { ok: false, reason: 'invalid_event_id' };
+  }
+  if (!isValidTimestamp(input.at)) {
+    return { ok: false, reason: 'invalid_timestamp' };
+  }
+
+  const sourceDomain = normalizeDomain(input.sourceDomain, 'external');
+  if (!sourceDomain) {
+    return { ok: false, reason: 'invalid_source_domain' };
+  }
+
+  const targetDomain = input.targetDomain
+    ? normalizeDomain(input.targetDomain, 'internal')
+    : sourceDomain;
+  if (!targetDomain) {
+    return { ok: false, reason: 'invalid_target_domain' };
+  }
+
+  const permissionScope = normalizePermissionScope(input.permissionScope);
+  if (!permissionScope) {
+    return { ok: false, reason: 'invalid_permission_scope' };
+  }
+
+  const media = normalizeMediaDescriptions(input.media);
+  if (!media) {
+    return { ok: false, reason: 'invalid_media' };
+  }
+
+  const text = input.text === undefined || input.text === null ? '' : input.text;
+  if (typeof text !== 'string') {
+    return { ok: false, reason: 'invalid_text' };
+  }
+  if (text.length > LIMITS.MAX_TEXT_LENGTH) {
+    return { ok: false, reason: 'oversized_text' };
+  }
+
+  return {
+    ok: true,
+    envelope: Object.freeze({
+      channel: input.channel,
+      eventId: input.eventId,
+      at: input.at,
+      sourceDomain,
+      targetDomain,
+      permissionScope,
+      text,
+      structured: input.structured,
+      media,
+      abstractHint: typeof input.abstractHint === 'string' ? input.abstractHint.slice(0, 240) : null,
+    }),
+  };
+}
