@@ -17,6 +17,8 @@ export const SESSION_PROPOSAL_STATUSES = Object.freeze({
   SETTLED: 'settled',
 });
 
+const VALID_STATUS_SET = new Set(Object.values(SESSION_PROPOSAL_STATUSES));
+
 const TERMINAL_STATUSES = new Set([
   SESSION_PROPOSAL_STATUSES.FAILED,
   SESSION_PROPOSAL_STATUSES.TIMED_OUT,
@@ -33,6 +35,13 @@ function assertPositiveMs(value, fieldName) {
   return value;
 }
 
+function assertBoundedInt(value, fieldName, min = 1) {
+  if (!Number.isInteger(value) || value < min) {
+    throw new TypeError(`${fieldName} must be an integer >= ${min}`);
+  }
+  return value;
+}
+
 function makePartitionKey(domain, scopeId, subjectId) {
   const d = validateReviewedDomain(domain, 'domain');
   const sc = assertNonEmptyString(scopeId, 'scopeId');
@@ -42,6 +51,13 @@ function makePartitionKey(domain, scopeId, subjectId) {
 
 function makeTopicLockKey(partitionKey, topicKey) {
   return makeCollisionFreeKey([partitionKey, assertNonEmptyString(topicKey, 'topicKey')]);
+}
+
+function parseProposalSeq(proposalId) {
+  const match = /^prop-\d+-(\d+)$/.exec(proposalId);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isSafeInteger(n) ? n : null;
 }
 
 export function createReviewedSession(options = {}) {
@@ -62,63 +78,252 @@ export function createReviewedSession(options = {}) {
       options.dedupeWindowMs !== undefined
         ? assertPositiveMs(options.dedupeWindowMs, 'dedupeWindowMs')
         : 60 * 60 * 1000,
+    maxProposals:
+      options.maxProposals !== undefined ? assertBoundedInt(options.maxProposals, 'maxProposals', 1) : 500,
+    maxCooldowns:
+      options.maxCooldowns !== undefined ? assertBoundedInt(options.maxCooldowns, 'maxCooldowns', 1) : 1000,
+    maxDedupe:
+      options.maxDedupe !== undefined ? assertBoundedInt(options.maxDedupe, 'maxDedupe', 1) : 1000,
+    maxRevocations:
+      options.maxRevocations !== undefined ? assertBoundedInt(options.maxRevocations, 'maxRevocations', 1) : 1000,
   };
 
   let seq = 0;
   let lastDecisionAt = null;
-  const proposals = new Map(); // proposalId -> record
-  const inFlightTopics = new Map(); // topicLockKey -> proposalId
-  const cooldowns = new Map(); // topicLockKey -> untilMs
-  const dedupe = new Map(); // dedupeKey -> expiresAtMs
-  const revocations = new Map(); // partitionKey -> revokedAtMs
+  let proposals = new Map();
+  let inFlightTopics = new Map();
+  let cooldowns = new Map();
+  let dedupe = new Map();
+  let revocations = new Map();
 
-  function hydrate(snapshot) {
+  function validateAndBuildFromSnapshot(snapshot) {
     if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
       throw new TypeError('snapshot must be a plain object');
     }
     if (snapshot.version !== MODULE_VERSION) {
       throw new TypeError(`Unsupported snapshot version: ${snapshot.version}`);
     }
-    seq = Number.isInteger(snapshot.seq) && snapshot.seq >= 0 ? snapshot.seq : 0;
-    lastDecisionAt =
+    if (!Number.isSafeInteger(snapshot.seq) || snapshot.seq < 0) {
+      throw new TypeError('snapshot.seq must be a non-negative safe integer');
+    }
+    const nextSeq = snapshot.seq;
+    const nextLastDecisionAt =
       snapshot.lastDecisionAt !== null && snapshot.lastDecisionAt !== undefined
         ? assertTimestamp(snapshot.lastDecisionAt, 'lastDecisionAt')
         : null;
 
-    proposals.clear();
-    if (Array.isArray(snapshot.proposals)) {
-      for (const p of snapshot.proposals) {
-        proposals.set(p.proposalId, { ...p, domain: { ...p.domain }, eventIds: [...p.eventIds] });
+    if (!Array.isArray(snapshot.proposals)) {
+      throw new TypeError('snapshot.proposals must be an array');
+    }
+
+    const nextProposals = new Map();
+    const nextInFlight = new Map();
+    let maxObservedSeq = 0;
+    let totalReserved = 0;
+
+    for (let i = 0; i < snapshot.proposals.length; i += 1) {
+      const p = snapshot.proposals[i];
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
+        throw new TypeError(`snapshot.proposals[${i}] must be a plain object`);
+      }
+      const proposalId = assertNonEmptyString(p.proposalId, `proposals[${i}].proposalId`);
+      if (nextProposals.has(proposalId)) {
+        throw new TypeError(`Duplicate proposalId in snapshot: ${proposalId}`);
+      }
+      const parsedSeq = parseProposalSeq(proposalId);
+      if (parsedSeq !== null && parsedSeq > maxObservedSeq) {
+        maxObservedSeq = parsedSeq;
+      }
+
+      if (!VALID_STATUS_SET.has(p.status)) {
+        throw new TypeError(`Invalid proposal status: ${p.status}`);
+      }
+      const domain = validateReviewedDomain(p.domain, `proposals[${i}].domain`);
+      const scopeId = assertNonEmptyString(p.scopeId, `proposals[${i}].scopeId`);
+      const subjectId = assertNonEmptyString(p.subjectId, `proposals[${i}].subjectId`);
+      const topicKey = assertNonEmptyString(p.topicKey, `proposals[${i}].topicKey`);
+
+      if (!Array.isArray(p.eventIds)) {
+        throw new TypeError(`proposals[${i}].eventIds must be an array`);
+      }
+      const cleanEventIds = [];
+      const seenEvents = new Set();
+      for (let j = 0; j < p.eventIds.length; j += 1) {
+        const eid = assertNonEmptyString(p.eventIds[j], `proposals[${i}].eventIds[${j}]`);
+        if (!seenEvents.has(eid)) {
+          seenEvents.add(eid);
+          cleanEventIds.push(eid);
+        }
+      }
+      cleanEventIds.sort();
+
+      const expectedPartitionKey = makePartitionKey(domain, scopeId, subjectId);
+      const expectedTopicLockKey = makeTopicLockKey(expectedPartitionKey, topicKey);
+      const expectedDedupeKey = makeCollisionFreeKey([expectedTopicLockKey, ...cleanEventIds]);
+
+      if (p.partitionKey !== expectedPartitionKey) {
+        throw new TypeError(`proposals[${i}].partitionKey mismatch with domain/scope/subject`);
+      }
+      if (p.topicLockKey !== expectedTopicLockKey) {
+        throw new TypeError(`proposals[${i}].topicLockKey mismatch`);
+      }
+      if (p.dedupeKey !== expectedDedupeKey) {
+        throw new TypeError(`proposals[${i}].dedupeKey mismatch`);
+      }
+
+      const reservedMicroCny = assertFiniteNumber(
+        p.reservedMicroCny,
+        `proposals[${i}].reservedMicroCny`,
+        { min: 0, max: Number.MAX_SAFE_INTEGER }
+      );
+      if (TERMINAL_STATUSES.has(p.status) && reservedMicroCny !== 0) {
+        throw new TypeError(`Terminal proposal ${proposalId} must have reservedMicroCny === 0`);
+      }
+      totalReserved += reservedMicroCny;
+      if (!Number.isSafeInteger(totalReserved) && totalReserved > Number.MAX_SAFE_INTEGER) {
+        throw new RangeError('Total reservedMicroCny exceeds safe integer limit');
+      }
+
+      const createdAt = assertPositiveMs(p.createdAt, `proposals[${i}].createdAt`);
+      const updatedAt = assertPositiveMs(p.updatedAt, `proposals[${i}].updatedAt`);
+      const expiresAt = assertPositiveMs(p.expiresAt, `proposals[${i}].expiresAt`);
+      if (updatedAt < createdAt || expiresAt <= createdAt) {
+        throw new TypeError(`Invalid timestamps on proposal ${proposalId}`);
+      }
+
+      const record = {
+        proposalId,
+        status: p.status,
+        partitionKey: expectedPartitionKey,
+        topicLockKey: expectedTopicLockKey,
+        dedupeKey: expectedDedupeKey,
+        domain,
+        scopeId,
+        subjectId,
+        topicKey,
+        eventIds: cleanEventIds,
+        reservedMicroCny,
+        createdAt,
+        updatedAt,
+        expiresAt,
+      };
+      nextProposals.set(proposalId, record);
+
+      if (p.status === SESSION_PROPOSAL_STATUSES.PENDING) {
+        if (nextInFlight.has(expectedTopicLockKey)) {
+          throw new TypeError(`Duplicate in-flight pending topicLockKey in snapshot: ${expectedTopicLockKey}`);
+        }
+        nextInFlight.set(expectedTopicLockKey, proposalId);
       }
     }
-    inFlightTopics.clear();
-    if (Array.isArray(snapshot.inFlightTopics)) {
-      for (const [k, v] of snapshot.inFlightTopics) {
-        inFlightTopics.set(k, v);
+
+    if (nextSeq < maxObservedSeq) {
+      throw new TypeError(`snapshot.seq (${nextSeq}) regressed below max proposal seq (${maxObservedSeq})`);
+    }
+
+    // Validate inFlightTopics matches rebuilt PENDING index
+    if (snapshot.inFlightTopics !== undefined) {
+      if (!Array.isArray(snapshot.inFlightTopics)) {
+        throw new TypeError('snapshot.inFlightTopics must be an array');
+      }
+      for (const entry of snapshot.inFlightTopics) {
+        if (!Array.isArray(entry) || entry.length !== 2) {
+          throw new TypeError('Invalid inFlightTopics entry');
+        }
+        const [lockKey, pid] = entry;
+        if (nextInFlight.get(lockKey) !== pid) {
+          throw new TypeError(`snapshot.inFlightTopics mismatch for ${lockKey}`);
+        }
+      }
+      if (snapshot.inFlightTopics.length !== nextInFlight.size) {
+        throw new TypeError('snapshot.inFlightTopics count mismatch with pending proposals');
       }
     }
-    cooldowns.clear();
-    if (Array.isArray(snapshot.cooldowns)) {
-      for (const [k, v] of snapshot.cooldowns) {
-        cooldowns.set(k, assertTimestamp(v, 'cooldown.until'));
+
+    const nextCooldowns = new Map();
+    if (snapshot.cooldowns !== undefined) {
+      if (!Array.isArray(snapshot.cooldowns)) throw new TypeError('snapshot.cooldowns must be an array');
+      for (const entry of snapshot.cooldowns) {
+        if (!Array.isArray(entry) || entry.length !== 2) throw new TypeError('Invalid cooldowns entry');
+        const k = assertNonEmptyString(entry[0], 'cooldown.key');
+        const until = assertPositiveMs(entry[1], 'cooldown.until');
+        nextCooldowns.set(k, until);
       }
     }
-    dedupe.clear();
-    if (Array.isArray(snapshot.dedupe)) {
-      for (const [k, v] of snapshot.dedupe) {
-        dedupe.set(k, assertTimestamp(v, 'dedupe.expiresAt'));
+
+    const nextDedupe = new Map();
+    if (snapshot.dedupe !== undefined) {
+      if (!Array.isArray(snapshot.dedupe)) throw new TypeError('snapshot.dedupe must be an array');
+      for (const entry of snapshot.dedupe) {
+        if (!Array.isArray(entry) || entry.length !== 2) throw new TypeError('Invalid dedupe entry');
+        const k = assertNonEmptyString(entry[0], 'dedupe.key');
+        const exp = assertPositiveMs(entry[1], 'dedupe.expiresAt');
+        nextDedupe.set(k, exp);
       }
     }
-    revocations.clear();
-    if (Array.isArray(snapshot.revocations)) {
-      for (const [k, v] of snapshot.revocations) {
-        revocations.set(k, assertTimestamp(v, 'revocation.at'));
+
+    const nextRevocations = new Map();
+    if (snapshot.revocations !== undefined) {
+      if (!Array.isArray(snapshot.revocations)) throw new TypeError('snapshot.revocations must be an array');
+      for (const entry of snapshot.revocations) {
+        if (!Array.isArray(entry) || entry.length !== 2) throw new TypeError('Invalid revocations entry');
+        const k = assertNonEmptyString(entry[0], 'revocation.key');
+        const at = assertPositiveMs(entry[1], 'revocation.at');
+        nextRevocations.set(k, at);
       }
     }
+
+    return {
+      nextSeq,
+      nextLastDecisionAt,
+      nextProposals,
+      nextInFlight,
+      nextCooldowns,
+      nextDedupe,
+      nextRevocations,
+    };
+  }
+
+  function hydrate(snapshot) {
+    // Atomic: validate completely before swapping any live reference
+    const validated = validateAndBuildFromSnapshot(snapshot);
+    seq = validated.nextSeq;
+    lastDecisionAt = validated.nextLastDecisionAt;
+    proposals = validated.nextProposals;
+    inFlightTopics = validated.nextInFlight;
+    cooldowns = validated.nextCooldowns;
+    dedupe = validated.nextDedupe;
+    revocations = validated.nextRevocations;
   }
 
   if (options.snapshot) {
     hydrate(options.snapshot);
+  }
+
+  function enforceBounds() {
+    while (proposals.size > cfg.maxProposals) {
+      let evicted = false;
+      for (const [id, p] of proposals.entries()) {
+        if (TERMINAL_STATUSES.has(p.status)) {
+          proposals.delete(id);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
+    while (cooldowns.size > cfg.maxCooldowns) {
+      const oldest = cooldowns.keys().next().value;
+      cooldowns.delete(oldest);
+    }
+    while (dedupe.size > cfg.maxDedupe) {
+      const oldest = dedupe.keys().next().value;
+      dedupe.delete(oldest);
+    }
+    while (revocations.size > cfg.maxRevocations) {
+      const oldest = revocations.keys().next().value;
+      revocations.delete(oldest);
+    }
   }
 
   function releaseProposalResources(proposal, { setCooldown = false, now = null } = {}) {
@@ -148,6 +353,7 @@ export function createReviewedSession(options = {}) {
         releaseProposalResources(proposal);
       }
     }
+    enforceBounds();
     return { releasedMicroCny: released };
   }
 
@@ -191,7 +397,6 @@ export function createReviewedSession(options = {}) {
 
     const partitionKey = makePartitionKey(context.domain, context.scopeId, context.subjectId);
 
-    // Check revocation boundary
     if (revocations.has(partitionKey)) {
       return Object.freeze({
         action: LIFE_ACTIONS.IDLE,
@@ -206,7 +411,6 @@ export function createReviewedSession(options = {}) {
       });
     }
 
-    // Filter interests by validity window, in-flight lock, cooldown, and cross-turn dedupe
     let sawExpiredInterest = false;
     let sawCooldownOrInFlight = false;
     let sawCrossTurnDuplicate = false;
@@ -214,7 +418,6 @@ export function createReviewedSession(options = {}) {
     const eligibleInterests = [];
     for (const item of interests) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) {
-        // Let planReviewed throw on malformed items
         eligibleInterests.push(item);
         continue;
       }
@@ -256,7 +459,10 @@ export function createReviewedSession(options = {}) {
       eligibleInterests.push(item);
     }
 
-    const remaining = assertFiniteNumber(context.remainingMicroCny, 'context.remainingMicroCny', { min: 0 });
+    const remaining = assertFiniteNumber(context.remainingMicroCny, 'context.remainingMicroCny', {
+      min: 0,
+      max: Number.MAX_SAFE_INTEGER,
+    });
     const reservedInPartition = getReservedMicroCny(partitionKey);
     const availableMicroCny = Math.max(0, remaining - reservedInPartition);
 
@@ -282,8 +488,15 @@ export function createReviewedSession(options = {}) {
       });
     }
 
-    // Reserve budget and create pending proposal
-    const cost = assertFiniteNumber(context.studyCostMicroCny, 'context.studyCostMicroCny', { min: 0 });
+    const cost = assertFiniteNumber(context.studyCostMicroCny, 'context.studyCostMicroCny', {
+      min: 0,
+      max: Number.MAX_SAFE_INTEGER,
+    });
+    const totalAfterReserve = getReservedMicroCny() + cost;
+    if (!Number.isSafeInteger(totalAfterReserve) && totalAfterReserve > Number.MAX_SAFE_INTEGER) {
+      throw new RangeError('Total reservedMicroCny overflow');
+    }
+
     const topicKey = assertNonEmptyString(decision.topicId, 'topicKey');
     const topicLockKey = makeTopicLockKey(partitionKey, topicKey);
     const matched = eligibleInterests.find(
@@ -317,6 +530,7 @@ export function createReviewedSession(options = {}) {
     proposals.set(proposalId, record);
     inFlightTopics.set(topicLockKey, proposalId);
     dedupe.set(dedupeKey, now + cfg.dedupeWindowMs);
+    enforceBounds();
 
     return Object.freeze({
       ...decision,
@@ -341,6 +555,7 @@ export function createReviewedSession(options = {}) {
         ok: false,
         status: 'not_found',
         reason: 'proposal_not_found',
+        releasedMicroCny: 0,
         willExecute: false,
       });
     }
@@ -352,6 +567,7 @@ export function createReviewedSession(options = {}) {
         status: SESSION_PROPOSAL_STATUSES.CONFIRMED,
         proposalId: id,
         reservedMicroCny: proposal.reservedMicroCny,
+        releasedMicroCny: 0,
         budgetOwner: 'caller_ledger_after_confirm',
         willExecute: false,
         executeSend: false,
@@ -365,6 +581,7 @@ export function createReviewedSession(options = {}) {
         idempotent: false,
         status: proposal.status,
         reason: 'invalid_state_transition',
+        releasedMicroCny: 0,
         willExecute: false,
       });
     }
@@ -374,6 +591,7 @@ export function createReviewedSession(options = {}) {
         ok: false,
         status: proposal.status,
         reason: REASON_CODES.STALE_TIME_IGNORED,
+        releasedMicroCny: 0,
         willExecute: false,
       });
     }
@@ -411,6 +629,7 @@ export function createReviewedSession(options = {}) {
         ok: false,
         status: proposal.status,
         reason: 'authorization_required',
+        releasedMicroCny: 0,
         willExecute: false,
       });
     }
@@ -419,6 +638,7 @@ export function createReviewedSession(options = {}) {
     proposal.updatedAt = ts;
     inFlightTopics.delete(proposal.topicLockKey);
     cooldowns.set(proposal.topicLockKey, ts + cfg.cooldownMs);
+    enforceBounds();
 
     return Object.freeze({
       ok: true,
@@ -426,6 +646,7 @@ export function createReviewedSession(options = {}) {
       status: SESSION_PROPOSAL_STATUSES.CONFIRMED,
       proposalId: id,
       reservedMicroCny: proposal.reservedMicroCny,
+      releasedMicroCny: 0,
       budgetOwner: 'caller_ledger_after_confirm',
       willExecute: false,
       executeSend: false,
@@ -437,12 +658,12 @@ export function createReviewedSession(options = {}) {
     const id = assertNonEmptyString(proposalId, 'proposalId');
     const ts = assertPositiveMs(now, 'now');
     const proposal = proposals.get(id);
-    if (!proposal) return { ok: false, status: 'not_found' };
+    if (!proposal) return { ok: false, status: 'not_found', releasedMicroCny: 0 };
     if (proposal.status === SESSION_PROPOSAL_STATUSES.SETTLED) {
       return { ok: true, idempotent: true, status: SESSION_PROPOSAL_STATUSES.SETTLED, releasedMicroCny: 0 };
     }
     if (proposal.status !== SESSION_PROPOSAL_STATUSES.CONFIRMED) {
-      return { ok: false, status: proposal.status, reason: 'invalid_state_transition' };
+      return { ok: false, status: proposal.status, reason: 'invalid_state_transition', releasedMicroCny: 0 };
     }
     const released = proposal.reservedMicroCny;
     proposal.status = SESSION_PROPOSAL_STATUSES.SETTLED;
@@ -455,17 +676,18 @@ export function createReviewedSession(options = {}) {
     const id = assertNonEmptyString(proposalId, 'proposalId');
     const ts = assertPositiveMs(now, 'now');
     const proposal = proposals.get(id);
-    if (!proposal) return { ok: false, status: 'not_found' };
+    if (!proposal) return { ok: false, status: 'not_found', releasedMicroCny: 0 };
     if (proposal.status === SESSION_PROPOSAL_STATUSES.FAILED) {
       return { ok: true, idempotent: true, status: SESSION_PROPOSAL_STATUSES.FAILED, releasedMicroCny: 0 };
     }
     if (TERMINAL_STATUSES.has(proposal.status)) {
-      return { ok: false, status: proposal.status, reason: 'invalid_state_transition' };
+      return { ok: false, status: proposal.status, reason: 'invalid_state_transition', releasedMicroCny: 0 };
     }
     const released = proposal.reservedMicroCny;
     proposal.status = SESSION_PROPOSAL_STATUSES.FAILED;
     proposal.updatedAt = ts;
     releaseProposalResources(proposal, { setCooldown: true, now: ts });
+    enforceBounds();
     return { ok: true, idempotent: false, status: SESSION_PROPOSAL_STATUSES.FAILED, releasedMicroCny: released };
   }
 
@@ -473,12 +695,12 @@ export function createReviewedSession(options = {}) {
     const id = assertNonEmptyString(proposalId, 'proposalId');
     const ts = assertPositiveMs(now, 'now');
     const proposal = proposals.get(id);
-    if (!proposal) return { ok: false, status: 'not_found' };
+    if (!proposal) return { ok: false, status: 'not_found', releasedMicroCny: 0 };
     if (proposal.status === SESSION_PROPOSAL_STATUSES.CANCELLED) {
       return { ok: true, idempotent: true, status: SESSION_PROPOSAL_STATUSES.CANCELLED, releasedMicroCny: 0 };
     }
     if (proposal.status !== SESSION_PROPOSAL_STATUSES.PENDING) {
-      return { ok: false, status: proposal.status, reason: 'invalid_state_transition' };
+      return { ok: false, status: proposal.status, reason: 'invalid_state_transition', releasedMicroCny: 0 };
     }
     const released = proposal.reservedMicroCny;
     proposal.status = SESSION_PROPOSAL_STATUSES.CANCELLED;
@@ -525,6 +747,7 @@ export function createReviewedSession(options = {}) {
         revokedIds.push(proposal.proposalId);
       }
     }
+    enforceBounds();
     return { revoked: true, revokedIds, releasedMicroCny: released };
   }
 
@@ -558,5 +781,14 @@ export function createReviewedSession(options = {}) {
     exportSnapshot,
     hydrateSnapshot: hydrate,
     getProposal: (id) => (proposals.has(id) ? { ...proposals.get(id) } : null),
+    getStats: () => ({
+      proposals: proposals.size,
+      inFlight: inFlightTopics.size,
+      cooldowns: cooldowns.size,
+      dedupe: dedupe.size,
+      revocations: revocations.size,
+      seq,
+      lastDecisionAt,
+    }),
   };
 }
