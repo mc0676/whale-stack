@@ -1,0 +1,52 @@
+# R8 自主生活模块 · 交接说明 (`modules/r8-life/`)
+
+独立离线 Node 24 ESM 模块（零外部依赖、无后台定时器、不执行发送、不联网、不读真实数据），用于接收兴趣、精力、未完事项、当前交互、冷却和预算，输出下一步行动建议。
+
+## 1. 文件结构
+
+```text
+modules/r8-life/
+├── TASK.md                  # 任务卡
+├── index.mjs                # 统一对外导出
+├── constants.mjs            # 冻结枚举（LIFE_ACTIONS, TASK_STATUSES, PERMISSION_SCOPES, REASON_CODES, DEFAULTS）
+├── validate.mjs             # 抽象数据约定校验（sourceDomain, eventId, timestamp, permissionScope）
+├── state.mjs                # 纯内存状态、兴趣衰减、去重表、冷却表与 JSON 快照导出/恢复
+├── planner.mjs              # createLifePlanner() 决策引擎（打断恢复、预算门控、兴趣变化、只出建议）
+├── test/
+│   ├── life.test.mjs        # 核心单测（无计划、用户优先、打断恢复、去重、预算耗尽、兴趣变化、冷却/权限/校验）
+│   └── replay.test.mjs      # 离线全生命周期回放（学习 -> 打断 -> 快照重启 -> 恢复 -> 预算耗尽 -> 休息 -> 分享建议）
+└── HANDOFF.md               # 本文档
+```
+
+## 2. 输入输出与抽象数据约定
+
+跨模块事件/兴趣/任务统一校验抽象信封字段，不依赖其他新分支，不接触真实聊天原文或昵称：
+- `sourceDomain`：来源域（非空字符串，如 `'study-queue'`、`'chat-session'`、`'memory'`）
+- `eventId`：事件标识（非空字符串）
+- `timestamp`：Unix 毫秒时间戳（非负整数）
+- `permissionScope`：许可范围（`none` / `local_only` / `study_allowed` / `private_share_allowed` / `autonomous_all`）
+
+主要输入接口（`createLifePlanner()`）：
+- `setEnergy({ current, max, updatedAt })`
+- `setBudget({ autonomousRemainingMicroCny, chatReserveMicroCny, exhausted, updatedAt })`
+- `setInteraction({ active, sourceDomain, eventId, timestamp, permissionScope, sessionKey })`
+- `recordInterest({ topicId, score, shareWorthy, targetDomain, sourceDomain, eventId, timestamp, permissionScope })`
+- `enqueueTask({ taskId, kind, topicId, priority, energyCost, budgetCostMicroCny, dedupeKey, sourceDomain, eventId, timestamp, permissionScope })`
+- `setCooldown({ key, until, reason })` / `completeTask(taskId, { now, progress })`
+- `exportSnapshot()` / `hydrateSnapshot(snapshot)`
+
+输出（`decide(now)`）：
+- 动作枚举 `LIFE_ACTIONS`：`respond_user` | `rest` | `defer` | `continue_study` | `suggest_private_share` | `idle`
+- 所有决策固定携带 `sideEffects: false`、`executeSend: false`、`backgroundTaskStarted: false`。
+- 优先级：正在交流的用户（打断当前自主任务保存为 `interrupted`） > 低精力休息（`rest`） > 恢复被打断任务（`resumed: true`） > 队列任务 > 高兴趣私下分享建议 / 自主学习 > 约束延后（`defer`） > 允许无计划（`idle`, `hasPlan: false, plan: null`）。
+
+## 3. 离线验收结果
+
+环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
+- `node --test modules/r8-life/test/*.test.mjs`：9/9 通过（0 失败，0 跳过）
+  - 覆盖：无计划 `idle`、用户交互优先、打断与跨重启恢复、事件/任务/分享去重、自主预算耗尽延后与 `respond_user` 隔离、兴趣衰减与转移、冷却与许可范围门控、低精力休息、标量契约校验。
+
+## 4. 未覆盖项与回退
+
+- **未覆盖项**：尚未接入真实主线调度器、真实预算账本（`contracts/budget.example.json` 运行时实例）或真实发送确认流；未在真实服务器环境联调（由 Codex 负责联合验收）。
+- **回退方式**：仅新增/修改 `modules/r8-life/`，无全局副作用；直接回退本提交即可。
