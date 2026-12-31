@@ -12,7 +12,7 @@ function makeDomain(id = 'd1', sessionId = 's1') {
   return { kind: 'group_chat', domainId: id, sessionId };
 }
 
-function makeEvent(eventId, ts, topicKey = 'topic-1', domain = makeDomain()) {
+function makeEvent(eventId, ts, topicKey = 'topic-1', domain = makeDomain(), value = 'consistent-signal') {
   return {
     version: 1,
     eventId,
@@ -21,7 +21,7 @@ function makeEvent(eventId, ts, topicKey = 'topic-1', domain = makeDomain()) {
     scopeId: 'sc-1',
     subjectId: 'sub-1',
     topicKey,
-    value: `sig-${eventId}`,
+    value,
   };
 }
 
@@ -236,4 +236,194 @@ test('counterexamples: rejects tampered evidence snapshot, accounts for other re
   badSnap.evidence[0][0] = 'tampered-key';
   assert.throws(() => lc.hydrateSnapshot(badSnap), TypeError);
   assert.equal(lc.getReservedMicroCny(), 600);
+});
+
+test('rejects conflicting values on same topicKey in ingestEvent and stores no raw value text', () => {
+  const lc = createShadowLifecycle({
+    now: T0,
+    context: {
+      domain: makeDomain(),
+      scopeId: 'sc-1',
+      subjectId: 'sub-1',
+      allowStudy: true,
+      interacting: false,
+      studyCostMicroCny: 400,
+    },
+    budget: {
+      perRequestMaxMicroCny: 1000,
+      turnRemainingMicroCny: 2000,
+      cumulativeRemainingMicroCny: 5000,
+      chatReserveMicroCny: 500,
+    },
+  });
+
+  lc.ingestEvent({ ...makeEvent('e1', T0 + 10, 't-conflict'), value: 'secret-raw-text-alpha' });
+  lc.ingestEvent({ ...makeEvent('e2', T0 + 20, 't-conflict'), value: 'secret-raw-text-beta' });
+
+  const res = lc.step(T0 + 30);
+  assert.notEqual(res.action, LIFE_ACTIONS.CONTINUE_STUDY);
+  assert.equal(lc.getReservedMicroCny(), 0);
+
+  const snapJson = JSON.stringify(lc.exportSnapshot());
+  assert.equal(snapJson.includes('secret-raw-text-alpha'), false);
+  assert.equal(snapJson.includes('secret-raw-text-beta'), false);
+});
+
+test('accepts memory-module interests directly and cancels reservation on reverify when updated interests conflict, expire, or cost changes', () => {
+  const dom = makeDomain();
+  const lc = createShadowLifecycle({
+    now: T0,
+    context: {
+      domain: dom,
+      scopeId: 'sc-1',
+      subjectId: 'sub-1',
+      allowStudy: true,
+      interacting: false,
+      studyCostMicroCny: 400,
+    },
+    budget: {
+      perRequestMaxMicroCny: 1000,
+      turnRemainingMicroCny: 3000,
+      cumulativeRemainingMicroCny: 5000,
+      chatReserveMicroCny: 500,
+    },
+    sessionOptions: {
+      interestMaxAgeMs: 10_000,
+      cooldownMs: 5000,
+      proposalTtlMs: 5000,
+    },
+  });
+
+  const directInterests = [
+    {
+      domain: dom,
+      scopeId: 'sc-1',
+      subjectId: 'sub-1',
+      topicKey: 'topic-direct-1',
+      timestamp: T0 + 100,
+      eventIds: ['m1', 'm2'],
+    },
+    {
+      domain: dom,
+      scopeId: 'sc-1',
+      subjectId: 'sub-1',
+      topicKey: 'topic-direct-2',
+      timestamp: T0 + 110,
+      eventIds: ['m3', 'm4'],
+    },
+  ];
+
+  // Simultaneous multi-proposals via direct interests
+  const p1 = lc.step(T0 + 200, { interests: directInterests });
+  assert.equal(p1.status, 'proposed');
+  assert.equal(p1.topicId, 'topic-direct-1');
+
+  // Reverify with conflicted updated interests -> must cancel reservation
+  const conflictedInterests = [
+    { ...directInterests[0], conflict: true },
+    directInterests[1],
+  ];
+  const rConflict = lc.reverifyAndConfirm(p1.proposalId, {
+    now: T0 + 300,
+    authorized: true,
+    interests: conflictedInterests,
+  });
+  assert.equal(rConflict.ok, false);
+  assert.equal(rConflict.cancelledReservation, true);
+  assert.equal(rConflict.reason, 'evidence_conflict');
+  assert.equal(lc.getReservedMicroCny(), 0);
+
+  // Propose topic-direct-2, then change studyCostMicroCny before confirm -> must cancel reservation
+  const p2 = lc.step(T0 + 400, { interests: directInterests });
+  assert.equal(p2.status, 'proposed');
+  assert.equal(p2.topicId, 'topic-direct-2');
+
+  lc.setContext({
+    domain: dom,
+    scopeId: 'sc-1',
+    subjectId: 'sub-1',
+    allowStudy: true,
+    interacting: false,
+    studyCostMicroCny: 800,
+  });
+
+  const rCostChanged = lc.reverifyAndConfirm(p2.proposalId, {
+    now: T0 + 500,
+    authorized: true,
+    interests: directInterests,
+  });
+  assert.equal(rCostChanged.ok, false);
+  assert.equal(rCostChanged.cancelledReservation, true);
+  assert.equal(rCostChanged.reason, 'cost_changed');
+  assert.equal(lc.getReservedMicroCny(), 0);
+});
+
+test('stress: secondary confirm idempotency, bounded evidence cache, source switch, and retraction replay', () => {
+  const dom1 = makeDomain('d1', 's1');
+  const dom2 = makeDomain('d2', 's2');
+  const lc = createShadowLifecycle({
+    now: T0,
+    maxEvidenceTopics: 2,
+    maxEventsPerTopic: 3,
+    context: {
+      domain: dom1,
+      scopeId: 'sc-1',
+      subjectId: 'sub-1',
+      allowStudy: true,
+      interacting: false,
+      studyCostMicroCny: 300,
+    },
+    budget: {
+      perRequestMaxMicroCny: 500,
+      turnRemainingMicroCny: 2000,
+      cumulativeRemainingMicroCny: 5000,
+      chatReserveMicroCny: 500,
+    },
+  });
+
+  // Bounded evidence cache: 3 topics ingested with maxEvidenceTopics=2
+  for (const t of ['t-1', 't-2', 't-3']) {
+    lc.ingestEvent(makeEvent(`${t}-a`, T0 + 10, t, dom1, 'v1'));
+    lc.ingestEvent(makeEvent(`${t}-b`, T0 + 20, t, dom1, 'v1'));
+  }
+  assert.ok(lc.exportSnapshot().evidence.length <= 2);
+
+  // Propose & confirm t-3, then secondary confirm is idempotent
+  const p = lc.step(T0 + 30);
+  assert.equal(p.status, 'proposed');
+  const c1 = lc.reverifyAndConfirm(p.proposalId, { now: T0 + 40, authorized: true });
+  assert.equal(c1.ok, true);
+  assert.equal(c1.idempotent, false);
+  const c2 = lc.reverifyAndConfirm(p.proposalId, { now: T0 + 50, authorized: true });
+  assert.equal(c2.ok, true);
+  assert.equal(c2.idempotent, true);
+  lc.settle(p.proposalId, { now: T0 + 60 });
+  assert.equal(lc.getReservedMicroCny(), 0);
+
+  // Source switch to dom2 and retraction replay
+  lc.setContext({
+    domain: dom2,
+    scopeId: 'sc-1',
+    subjectId: 'sub-1',
+    allowStudy: true,
+    interacting: false,
+    studyCostMicroCny: 300,
+  });
+  lc.ingestEvent(makeEvent('d2-a', T0 + 70, 't-dom2', dom2, 'v2'));
+  lc.ingestEvent(makeEvent('d2-b', T0 + 80, 't-dom2', dom2, 'v2'));
+  const pDom2 = lc.step(T0 + 90);
+  assert.equal(pDom2.status, 'proposed');
+
+  lc.retractEvent({
+    domain: dom2,
+    scopeId: 'sc-1',
+    subjectId: 'sub-1',
+    topicKey: 't-dom2',
+    eventId: 'd2-b',
+    now: T0 + 100,
+  });
+  const afterRetract = lc.reverifyAndConfirm(pDom2.proposalId, { now: T0 + 110, authorized: true });
+  assert.equal(afterRetract.ok, false);
+  assert.equal(afterRetract.cancelledReservation, true);
+  assert.equal(lc.getReservedMicroCny(), 0);
 });

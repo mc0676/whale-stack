@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { LIFE_ACTIONS, MODULE_VERSION, REASON_CODES } from './constants.mjs';
 import {
   makeCollisionFreeKey,
+  sameReviewedDomain,
   validateReviewedDomain,
   validateReviewedEvent,
 } from './reviewed.mjs';
@@ -12,6 +14,22 @@ function assertPositiveMs(value, fieldName) {
     throw new TypeError(`${fieldName} must be a positive integer ms`);
   }
   return value;
+}
+
+function digestValue(value) {
+  return createHash('sha256').update(value.trim()).digest('hex').slice(0, 16);
+}
+
+function hasDistinctValueDigests(activeEvents) {
+  let first = null;
+  for (const meta of activeEvents.values()) {
+    if (first === null) {
+      first = meta.valueDigest;
+    } else if (meta.valueDigest !== first) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function makePartitionKey(domain, scopeId, subjectId) {
@@ -94,6 +112,10 @@ function validateLifecycleContext(ctx) {
 export function createShadowLifecycle(options = {}) {
   const interestMaxAgeMs =
     options.interestMaxAgeMs ?? options.sessionOptions?.interestMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000;
+  const maxEvidenceTopics = options.maxEvidenceTopics ?? 200;
+  const maxEventsPerTopic = options.maxEventsPerTopic ?? 100;
+  const maxLatestInterests = options.maxLatestInterests ?? 200;
+
   const session = createReviewedSession({
     ...options.sessionOptions,
     interestMaxAgeMs,
@@ -101,7 +123,38 @@ export function createShadowLifecycle(options = {}) {
 
   let currentContext = validateLifecycleContext(options.context);
   let currentBudget = validateThreeTierBudget(options.budget);
-  let evidence = new Map(); // topicLockKey -> { domain, scopeId, subjectId, topicKey, activeEvents: Map, retractedEvents: Set }
+  let evidence = new Map(); // topicLockKey -> { domain, scopeId, subjectId, topicKey, activeEvents: Map<eid,{ts,valueDigest}>, retractedEvents: Set, conflict: boolean }
+  let latestInterests = null; // null | array of sanitized interest objects (no raw text)
+
+  function enforceEvidenceBounds() {
+    while (evidence.size > maxEvidenceTopics) {
+      const oldest = evidence.keys().next().value;
+      evidence.delete(oldest);
+    }
+  }
+
+  function sanitizeInterestsSnapshot(interests) {
+    if (!Array.isArray(interests)) {
+      throw new TypeError('interests must be an array');
+    }
+    return interests.slice(0, maxLatestInterests).map((item) => ({
+      domain: validateReviewedDomain(item.domain, 'interest.domain'),
+      scopeId: assertNonEmptyString(item.scopeId, 'interest.scopeId'),
+      subjectId: assertNonEmptyString(item.subjectId, 'interest.subjectId'),
+      topicKey: assertNonEmptyString(item.topicKey, 'interest.topicKey'),
+      timestamp: assertPositiveMs(item.timestamp, 'interest.timestamp'),
+      eventIds: Array.isArray(item.eventIds)
+        ? Array.from(new Set(item.eventIds.map((id) => assertNonEmptyString(id, 'interest.eventId'))))
+        : [],
+      conflict: Boolean(item.conflict),
+      retracted: Boolean(item.retracted),
+    }));
+  }
+
+  function setReviewedInterests(interests) {
+    latestInterests = sanitizeInterestsSnapshot(interests);
+    return latestInterests.length;
+  }
 
   function setContext(nextContext) {
     currentContext = validateLifecycleContext(nextContext);
@@ -114,6 +167,7 @@ export function createShadowLifecycle(options = {}) {
   }
 
   function ingestEvent(rawEvent) {
+    latestInterests = null;
     const e = validateReviewedEvent(rawEvent);
     const partitionKey = makePartitionKey(e.domain, e.scopeId, e.subjectId);
     const topicLockKey = makeTopicLockKey(partitionKey, e.topicKey);
@@ -126,28 +180,49 @@ export function createShadowLifecycle(options = {}) {
         topicKey: e.topicKey,
         activeEvents: new Map(),
         retractedEvents: new Set(),
+        conflict: false,
       };
       evidence.set(topicLockKey, entry);
+      enforceEvidenceBounds();
     }
     if (entry.retractedEvents.has(e.eventId)) {
-      return { accepted: false, retracted: true };
+      return { accepted: false, retracted: true, conflict: entry.conflict };
     }
-    entry.activeEvents.set(e.eventId, e.timestamp);
-    return { accepted: true, topicKey: e.topicKey, activeCount: entry.activeEvents.size };
+    entry.activeEvents.set(e.eventId, {
+      ts: e.timestamp,
+      valueDigest: digestValue(e.value),
+    });
+    while (entry.activeEvents.size > maxEventsPerTopic) {
+      const oldestId = entry.activeEvents.keys().next().value;
+      entry.activeEvents.delete(oldestId);
+    }
+    entry.conflict = hasDistinctValueDigests(entry.activeEvents);
+    return {
+      accepted: true,
+      topicKey: e.topicKey,
+      activeCount: entry.activeEvents.size,
+      conflict: entry.conflict,
+    };
   }
 
   function retractEvent({ domain, scopeId, subjectId, topicKey, eventId, now }) {
+    latestInterests = null;
     assertPositiveMs(now, 'now');
     const eid = assertNonEmptyString(eventId, 'eventId');
     const partitionKey = makePartitionKey(domain, scopeId, subjectId);
     const topicLockKey = makeTopicLockKey(partitionKey, topicKey);
     const entry = evidence.get(topicLockKey);
     if (!entry) {
-      return { retracted: false, activeCount: 0 };
+      return { retracted: false, activeCount: 0, conflict: false };
     }
     entry.activeEvents.delete(eid);
     entry.retractedEvents.add(eid);
-    return { retracted: true, activeCount: entry.activeEvents.size };
+    while (entry.retractedEvents.size > maxEventsPerTopic) {
+      const oldestId = entry.retractedEvents.values().next().value;
+      entry.retractedEvents.delete(oldestId);
+    }
+    entry.conflict = hasDistinctValueDigests(entry.activeEvents);
+    return { retracted: true, activeCount: entry.activeEvents.size, conflict: entry.conflict };
   }
 
   function isNightQuietHour(now) {
@@ -158,17 +233,17 @@ export function createShadowLifecycle(options = {}) {
     return hour >= currentContext.nightStartHour || hour < currentContext.nightEndHour;
   }
 
-  function buildEligibleInterestsForPartition(partitionKey, now) {
+  function buildEligibleInterestsFromEvidence(partitionKey, now) {
     const list = [];
     for (const entry of evidence.values()) {
       const pKey = makePartitionKey(entry.domain, entry.scopeId, entry.subjectId);
       if (pKey !== partitionKey) continue;
       const validIds = [];
       let latestTs = 0;
-      for (const [eid, ts] of entry.activeEvents.entries()) {
-        if (ts <= now && now - ts <= interestMaxAgeMs) {
+      for (const [eid, meta] of entry.activeEvents.entries()) {
+        if (meta.ts <= now && now - meta.ts <= interestMaxAgeMs) {
           validIds.push(eid);
-          if (ts > latestTs) latestTs = ts;
+          if (meta.ts > latestTs) latestTs = meta.ts;
         }
       }
       if (validIds.length > 0 && latestTs > 0) {
@@ -179,14 +254,19 @@ export function createShadowLifecycle(options = {}) {
           topicKey: entry.topicKey,
           timestamp: latestTs,
           eventIds: validIds,
+          conflict: entry.conflict,
         });
       }
     }
     return list;
   }
 
-  function step(now) {
+  function step(now, { interests } = {}) {
     assertPositiveMs(now, 'now');
+
+    if (interests !== undefined) {
+      setReviewedInterests(interests);
+    }
 
     if (currentContext.interacting) {
       session.interrupt({
@@ -215,15 +295,17 @@ export function createShadowLifecycle(options = {}) {
       currentContext.scopeId,
       currentContext.subjectId
     );
-    const interests = buildEligibleInterestsForPartition(partitionKey, now);
+    const activeInterests =
+      interests !== undefined
+        ? sanitizeInterestsSnapshot(interests)
+        : buildEligibleInterestsFromEvidence(partitionKey, now);
 
-    // Three-tier budget gate: per-request cap + min(turn, cumulative)
     const effectiveRemaining =
       currentContext.studyCostMicroCny > currentBudget.perRequestMaxMicroCny
         ? 0
         : Math.min(currentBudget.turnRemainingMicroCny, currentBudget.cumulativeRemainingMicroCny);
 
-    return session.propose(interests, {
+    return session.propose(activeInterests, {
       domain: currentContext.domain,
       scopeId: currentContext.scopeId,
       subjectId: currentContext.subjectId,
@@ -251,8 +333,64 @@ export function createShadowLifecycle(options = {}) {
     });
   }
 
-  function reverifyAndConfirm(proposalId, { now, authorized = true } = {}) {
+  function verifyEvidenceForProposal(proposal, now, directInterests) {
+    const sourceList = directInterests !== undefined ? sanitizeInterestsSnapshot(directInterests) : latestInterests;
+    if (sourceList !== null) {
+      const matching = sourceList.filter(
+        (item) =>
+          sameReviewedDomain(item.domain, proposal.domain) &&
+          item.scopeId === proposal.scopeId &&
+          item.subjectId === proposal.subjectId &&
+          item.topicKey === proposal.topicKey
+      );
+      if (matching.length === 0) {
+        return { ok: false, reason: 'evidence_retracted_or_expired' };
+      }
+      if (matching.some((item) => item.conflict || item.retracted)) {
+        return {
+          ok: false,
+          reason: matching.some((item) => item.conflict)
+            ? 'evidence_conflict'
+            : 'evidence_retracted_or_expired',
+        };
+      }
+      const validItem = matching.find(
+        (item) =>
+          item.timestamp <= now &&
+          now - item.timestamp <= interestMaxAgeMs &&
+          item.eventIds.length >= 2
+      );
+      if (!validItem) {
+        return { ok: false, reason: 'evidence_retracted_or_expired' };
+      }
+      return { ok: true, reason: null };
+    }
+
+    const entry = evidence.get(proposal.topicLockKey);
+    if (!entry) {
+      return { ok: false, reason: 'evidence_retracted_or_expired' };
+    }
+    if (entry.conflict) {
+      return { ok: false, reason: 'evidence_conflict' };
+    }
+    let validEvidenceCount = 0;
+    for (const meta of entry.activeEvents.values()) {
+      if (meta.ts <= now && now - meta.ts <= interestMaxAgeMs) {
+        validEvidenceCount += 1;
+      }
+    }
+    if (validEvidenceCount < 2) {
+      return { ok: false, reason: 'evidence_retracted_or_expired' };
+    }
+    return { ok: true, reason: null };
+  }
+
+  function reverifyAndConfirm(proposalId, { now, authorized = true, interests } = {}) {
     assertPositiveMs(now, 'now');
+    if (interests !== undefined) {
+      setReviewedInterests(interests);
+    }
+
     const proposal = session.getProposal(proposalId);
     if (!proposal) {
       return Object.freeze({
@@ -301,22 +439,17 @@ export function createShadowLifecycle(options = {}) {
       return cancelWithReason(proposalId, now, REASON_CODES.PERMISSION_DENIED);
     }
 
-    // 3. Re-verify latest valid evidence (>= 2 non-retracted, non-expired events)
-    const entry = evidence.get(proposal.topicLockKey);
-    let validEvidenceCount = 0;
-    if (entry) {
-      for (const ts of entry.activeEvents.values()) {
-        if (ts <= now && now - ts <= interestMaxAgeMs) {
-          validEvidenceCount += 1;
-        }
-      }
-    }
-    if (validEvidenceCount < 2) {
-      return cancelWithReason(proposalId, now, 'evidence_retracted_or_expired');
+    // 3. Re-verify entire evidence group (from latest interests snapshot or evidence store)
+    const evCheck = verifyEvidenceForProposal(proposal, now, interests);
+    if (!evCheck.ok) {
+      return cancelWithReason(proposalId, now, evCheck.reason);
     }
 
-    // 4. Re-verify three-tier budget (accounting for other active reservations)
+    // 4. Re-verify cost stability & three-tier budget
     const cost = proposal.reservedMicroCny;
+    if (currentContext.studyCostMicroCny !== cost) {
+      return cancelWithReason(proposalId, now, 'cost_changed');
+    }
     const otherReserved = Math.max(0, session.getReservedMicroCny() - cost);
     const budgetOk =
       cost <= currentBudget.perRequestMaxMicroCny &&
@@ -341,6 +474,7 @@ export function createShadowLifecycle(options = {}) {
       context: { ...currentContext, domain: { ...currentContext.domain } },
       budget: { ...currentBudget },
       session: session.exportSnapshot(),
+      latestInterests: latestInterests ? latestInterests.map((x) => ({ ...x, domain: { ...x.domain }, eventIds: [...x.eventIds] })) : null,
       evidence: Array.from(evidence.entries()).map(([k, v]) => [
         k,
         {
@@ -348,7 +482,8 @@ export function createShadowLifecycle(options = {}) {
           scopeId: v.scopeId,
           subjectId: v.subjectId,
           topicKey: v.topicKey,
-          activeEvents: Array.from(v.activeEvents.entries()),
+          conflict: Boolean(v.conflict),
+          activeEvents: Array.from(v.activeEvents.entries()).map(([eid, meta]) => [eid, { ...meta }]),
           retractedEvents: Array.from(v.retractedEvents.values()),
         },
       ]),
@@ -364,6 +499,11 @@ export function createShadowLifecycle(options = {}) {
     }
     const nextCtx = validateLifecycleContext(snap.context);
     const nextBudget = validateThreeTierBudget(snap.budget);
+    const nextLatestInterests =
+      snap.latestInterests !== null && snap.latestInterests !== undefined
+        ? sanitizeInterestsSnapshot(snap.latestInterests)
+        : null;
+
     const nextEvidence = new Map();
     if (Array.isArray(snap.evidence)) {
       for (const entryPair of snap.evidence) {
@@ -392,13 +532,19 @@ export function createShadowLifecycle(options = {}) {
               throw new TypeError('Invalid evidence.activeEvents entry');
             }
             const eid = assertNonEmptyString(pair[0], 'evidence.activeEventId');
-            const ts = assertPositiveMs(pair[1], 'evidence.activeEventTimestamp');
+            const meta = pair[1];
+            if (!meta || typeof meta !== 'object') {
+              throw new TypeError('Invalid evidence.activeEvent metadata');
+            }
+            const ts = assertPositiveMs(meta.ts, 'evidence.activeEventTimestamp');
+            const valueDigest = assertNonEmptyString(meta.valueDigest, 'evidence.valueDigest');
             if (retracted.has(eid)) {
               throw new TypeError(`Tampered snapshot: event ${eid} in both activeEvents and retractedEvents`);
             }
-            active.set(eid, ts);
+            active.set(eid, { ts, valueDigest });
           }
         }
+        const conflict = hasDistinctValueDigests(active);
         nextEvidence.set(k, {
           domain,
           scopeId,
@@ -406,18 +552,22 @@ export function createShadowLifecycle(options = {}) {
           topicKey,
           activeEvents: active,
           retractedEvents: retracted,
+          conflict,
         });
       }
     }
     session.hydrateSnapshot(snap.session);
     currentContext = nextCtx;
     currentBudget = nextBudget;
+    latestInterests = nextLatestInterests;
     evidence = nextEvidence;
+    enforceEvidenceBounds();
   }
 
   return {
     setContext,
     setBudget,
+    setReviewedInterests,
     ingestEvent,
     retractEvent,
     step,
@@ -490,11 +640,8 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
     const day = Math.floor(tick / 24);
     const hour = tick % 24;
 
-    // Reset turn budget each morning at 06:00; simulate zero-budget window on day 3 hours 12..15
     const zeroBudgetWindow = day === 3 && hour >= 12 && hour <= 15;
     const turnBudget = zeroBudgetWindow ? 0 : 2000;
-
-    // Busy user interaction windows at 10:00 and 20:00
     const interacting = hour === 10 || hour === 20;
 
     lc.setContext({
@@ -514,7 +661,6 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
       chatReserveMicroCny: 2000,
     });
 
-    // Day 5: simulate process restart via snapshot
     if (day === 5 && hour === 7) {
       const snap = JSON.parse(JSON.stringify(lc.exportSnapshot()));
       const nextLc = createShadowLifecycle({
@@ -531,7 +677,6 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
       lc = nextLc;
     }
 
-    // Feed abstract events periodically during daytime
     if (hour === 7 || hour === 14) {
       const topic = `topic-d${day}-h${hour}`;
       lc.ingestEvent({
@@ -542,7 +687,7 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
         scopeId: 'sc-sim',
         subjectId: 'sub-sim',
         topicKey: topic,
-        value: 'sig-a',
+        value: 'consistent-sig',
       });
       lc.ingestEvent({
         version: 1,
@@ -552,7 +697,7 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
         scopeId: 'sc-sim',
         subjectId: 'sub-sim',
         topicKey: topic,
-        value: 'sig-b',
+        value: 'consistent-sig',
       });
     }
 
@@ -575,7 +720,6 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
       recentSuggestedAt.set(res.topicId, now);
 
       if (day === 2 && hour === 7) {
-        // Day 2: session switch before confirm -> must cancel reservation
         lc.setContext({
           domain: dom2,
           scopeId: 'sc-sim',
@@ -587,7 +731,6 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
         const v = lc.reverifyAndConfirm(res.proposalId, { now: now + 100, authorized: true });
         if (v.cancelledReservation) cancelledOnReverifyCount += 1;
       } else if (day === 6 && hour === 7) {
-        // Day 6: retract evidence before confirm -> must cancel reservation
         lc.retractEvent({
           domain: dom1,
           scopeId: 'sc-sim',
@@ -599,7 +742,6 @@ export function runShadowSimulation({ startMs, days = 7 } = {}) {
         const v = lc.reverifyAndConfirm(res.proposalId, { now: now + 100, authorized: true });
         if (v.cancelledReservation) cancelledOnReverifyCount += 1;
       } else if (day === 4 && hour === 7) {
-        // Day 4: tool failure after confirm -> release reservation
         const v = lc.reverifyAndConfirm(res.proposalId, { now: now + 100, authorized: true });
         if (v.ok) {
           confirmedCount += 1;

@@ -91,6 +91,10 @@ function validateReviewedInterest(item, index) {
       uniqueEventIds.push(eid);
     }
   }
+  const conflict =
+    item.conflict === undefined ? false : assertBoolean(item.conflict, `interests[${index}].conflict`);
+  const retracted =
+    item.retracted === undefined ? false : assertBoolean(item.retracted, `interests[${index}].retracted`);
   return {
     domain,
     scopeId,
@@ -98,6 +102,8 @@ function validateReviewedInterest(item, index) {
     topicKey,
     timestamp,
     eventIds: uniqueEventIds,
+    conflict,
+    retracted,
   };
 }
 
@@ -161,6 +167,7 @@ export function planReviewed(interests, context) {
 
   let rejectedByScopeOrDomain = false;
   let rejectedByEventCount = false;
+  let rejectedByConflictOrRetract = false;
 
   for (const item of validatedInterests) {
     const matchesFullDomain =
@@ -170,6 +177,11 @@ export function planReviewed(interests, context) {
 
     if (!matchesFullDomain) {
       rejectedByScopeOrDomain = true;
+      continue;
+    }
+
+    if (item.conflict || item.retracted) {
+      rejectedByConflictOrRetract = true;
       continue;
     }
 
@@ -213,11 +225,13 @@ export function planReviewed(interests, context) {
     decision.action === LIFE_ACTIONS.SUGGEST_PRIVATE_SHARE ? LIFE_ACTIONS.IDLE : decision.action;
   const reason =
     safeAction === LIFE_ACTIONS.IDLE && decision.reason === REASON_CODES.NO_PLAN_IDLE
-      ? rejectedByScopeOrDomain
-        ? REASON_CODES.PERMISSION_DENIED
-        : rejectedByEventCount
-          ? 'insufficient_independent_events'
-          : decision.reason
+      ? rejectedByConflictOrRetract
+        ? 'evidence_conflict'
+        : rejectedByScopeOrDomain
+          ? REASON_CODES.PERMISSION_DENIED
+          : rejectedByEventCount
+            ? 'insufficient_independent_events'
+            : decision.reason
       : decision.reason;
 
   return Object.freeze({

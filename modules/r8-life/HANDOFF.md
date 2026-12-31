@@ -48,7 +48,7 @@ modules/r8-life/
 - `createReviewedSession({ interestMaxAgeMs, cooldownMs, proposalTtlMs, dedupeWindowMs, snapshot })`：复用 `planReviewed()`，按 `(domain, scopeId, subjectId)` 隔离状态，提供 `propose` / `confirm` / `settle` / `fail` / `cancel` / `sweepExpired` / `interrupt` / `revoke` / `exportSnapshot` / `hydrateSnapshot`。
   - **确认前后预算责任**：
     - **确认前（`propose` 阶段）**：由 `createReviewedSession` 负责本地预算预留（`reservedMicroCny` 从 `remainingMicroCny` 扣减，防止并发提议超卖）；超时、取消、失败、用户打断或撤权时由 `createReviewedSession` 自动释放预留。
-- `createShadowLifecycle({ context, budget, sessionOptions })` & `runShadowSimulation({ startMs, days })`：统一离线生命周期入口，在 `reverifyAndConfirm()` 阶段使用最新有效证据、当前权限、当前会话与三层预算（单次 `perRequestMaxMicroCny`、整轮 `turnRemainingMicroCny`、累计 `cumulativeRemainingMicroCny`）复核，任一失效即取消预留并释放预算；7 天可控时钟演练输出无隐私统计并验证无反复建议、无预算挤占、无饥饿。
+- `createShadowLifecycle({ context, budget, sessionOptions })` & `runShadowSimulation({ startMs, days })`：统一离线生命周期入口，支持直接接收记忆模块导出的 `interests`（`step(now, { interests })` / `setReviewedInterests(interests)`）并兼容 `ingestEvent`；派生缓存严格有界（`maxEvidenceTopics`、`maxEventsPerTopic`、`maxLatestInterests`）且仅保存 SHA-256 摘要，不存正文。在 `reverifyAndConfirm()` 阶段使用最新整组证据（过期/撤回/不同 `value` 冲突均取消预留）、当前权限、当前会话、成本一致性及三层预算（单次、整轮、累计）复核，任一失效即取消预留并释放预算；7 天可控时钟演练输出无隐私统计并验证无反复建议、无预算挤占、无饥饿。
 
 输出（`decide(now)`）：
 - 动作枚举 `LIFE_ACTIONS`：`respond_user` | `rest` | `defer` | `continue_study` | `suggest_private_share` | `idle`
@@ -58,8 +58,8 @@ modules/r8-life/
 ## 3. 离线验收结果
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- `node --test modules/r8-life/test/*.test.mjs`：32/32 通过（0 失败，0 跳过）
-  - 覆盖：上述全部核心/契约/会话/并发/模糊测试，以及建议生成后撤回证据、切换会话、三层预算失效取消预留、反例校验和 7 天可控时钟影子演练（无反复建议、无预算挤占、无饥饿、零预留泄漏）。
+- `node --test modules/r8-life/test/*.test.mjs`：35/35 通过（0 失败，0 跳过）
+  - 覆盖：上述全部核心/契约/会话/并发/模糊测试，以及直接接入 `interests`、同主题不同 `value` 冲突拦截（不存正文）、二次确认幂等、同时多建议、成本变更、预算缩减、来源/会话切换、撤回重放、有界缓存与 7 天可控时钟影子演练。
 
 ## 4. 未覆盖项与剩余风险
 
