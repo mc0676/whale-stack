@@ -32,6 +32,11 @@ export {
 } from './session.mjs';
 
 export {
+  createShadowLifecycle,
+  runShadowSimulation,
+} from './lifecycle.mjs';
+
+export {
   canPrivateShareWithScope,
   canStudyWithScope,
   normalizePermissionScope,

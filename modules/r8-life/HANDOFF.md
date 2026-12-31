@@ -12,6 +12,7 @@ modules/r8-life/
 ├── validate.mjs                # 抽象数据约定校验（sourceDomain, eventId, timestamp, permissionScope）
 ├── reviewed.mjs                # 三模块联合验收离线接口：validateReviewedEvent() 与 planReviewed()
 ├── session.mjs                 # createReviewedSession() 跨轮会话状态机（有效期、冷却、去重、预留、撤权、快照）
+├── lifecycle.mjs               # createShadowLifecycle() 统一生命周期入口（执行前复核、三层预算）与 7 天影子演练
 ├── state.mjs                   # 纯内存状态、兴趣衰减、去重表、冷却表与 JSON 快照导出/恢复
 ├── planner.mjs                 # createLifePlanner() 决策引擎（打断恢复、预算门控、兴趣变化、只出建议）
 ├── test/
@@ -19,7 +20,8 @@ modules/r8-life/
 │   ├── replay.test.mjs         # 离线全生命周期回放（学习 -> 打断 -> 快照重启 -> 恢复 -> 预算耗尽 -> 休息 -> 分享建议）
 │   ├── reviewed.test.mjs       # 三模块联合验收契约单测（公共事件校验、完整域/许可/预算/独立事件门槛、防拼接碰撞）
 │   ├── session.test.mjs        # 会话并发、乱序、跨天边界、重启与故障回放单测
-│   └── session-fuzz.test.mjs   # 篡改快照原子拒绝、内存上限、过期不重复扣款及随机状态机重启对比测试
+│   ├── session-fuzz.test.mjs   # 篡改快照原子拒绝、内存上限、过期不重复扣款及随机状态机重启对比测试
+│   └── lifecycle.test.mjs      # 撤回证据/切换会话/三层预算失效取消预留、反例与 7 天影子演练测试
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -46,7 +48,7 @@ modules/r8-life/
 - `createReviewedSession({ interestMaxAgeMs, cooldownMs, proposalTtlMs, dedupeWindowMs, snapshot })`：复用 `planReviewed()`，按 `(domain, scopeId, subjectId)` 隔离状态，提供 `propose` / `confirm` / `settle` / `fail` / `cancel` / `sweepExpired` / `interrupt` / `revoke` / `exportSnapshot` / `hydrateSnapshot`。
   - **确认前后预算责任**：
     - **确认前（`propose` 阶段）**：由 `createReviewedSession` 负责本地预算预留（`reservedMicroCny` 从 `remainingMicroCny` 扣减，防止并发提议超卖）；超时、取消、失败、用户打断或撤权时由 `createReviewedSession` 自动释放预留。
-    - **确认后（`confirm` 阶段）**：`confirm(id, { now, authorized: true })` 仅做幂等状态确认（无 `authorized: true` 不推进，绝不实际执行），实际扣费与外部预算账本结算由**调用方/主线账本**负责；结算或失败后调用 `settle()` / `fail()` 释放本地预留计数。
+- `createShadowLifecycle({ context, budget, sessionOptions })` & `runShadowSimulation({ startMs, days })`：统一离线生命周期入口，在 `reverifyAndConfirm()` 阶段使用最新有效证据、当前权限、当前会话与三层预算（单次 `perRequestMaxMicroCny`、整轮 `turnRemainingMicroCny`、累计 `cumulativeRemainingMicroCny`）复核，任一失效即取消预留并释放预算；7 天可控时钟演练输出无隐私统计并验证无反复建议、无预算挤占、无饥饿。
 
 输出（`decide(now)`）：
 - 动作枚举 `LIFE_ACTIONS`：`respond_user` | `rest` | `defer` | `continue_study` | `suggest_private_share` | `idle`
@@ -56,8 +58,8 @@ modules/r8-life/
 ## 3. 离线验收结果
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- `node --test modules/r8-life/test/*.test.mjs`：27/27 通过（0 失败，0 跳过）
-  - 覆盖：上述核心与契约能力、`createReviewedSession` 并发/乱序/跨天/重启/故障回放，以及篡改快照（负预留、跨域篡改、重复 `proposalId`、回退 `seq`、索引失配）原子拒绝、内存上限淘汰、过期确认不重复扣款与 80 步随机状态机重启一致性对比。
+- `node --test modules/r8-life/test/*.test.mjs`：32/32 通过（0 失败，0 跳过）
+  - 覆盖：上述全部核心/契约/会话/并发/模糊测试，以及建议生成后撤回证据、切换会话、三层预算失效取消预留、反例校验和 7 天可控时钟影子演练（无反复建议、无预算挤占、无饥饿、零预留泄漏）。
 
 ## 4. 未覆盖项与剩余风险
 
