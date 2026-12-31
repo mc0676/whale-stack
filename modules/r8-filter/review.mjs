@@ -7,6 +7,7 @@ import {
   isSafeToken,
   isValidTimestamp,
 } from './contract.mjs';
+import { registerVerifiedResult } from './policy.mjs';
 import { redactText } from './redact.mjs';
 import { detectAuthorityEscalationInText, detectInstructionInjection } from './rules.mjs';
 
@@ -174,10 +175,12 @@ export function reviewEvent(rawEvent, rawTargetDomain) {
       value: cleanEvent.value,
     });
 
-    return Object.freeze({
-      decision: DECISIONS.PASS,
-      event: whitelistedEvent,
-    });
+    return registerVerifiedResult(
+      Object.freeze({
+        decision: DECISIONS.PASS,
+        event: whitelistedEvent,
+      }),
+    );
   } catch {
     return Object.freeze({ decision: DECISIONS.BLOCK, event: null });
   }

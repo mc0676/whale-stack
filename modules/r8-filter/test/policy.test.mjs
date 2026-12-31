@@ -85,11 +85,18 @@ test('upstream block/redact/abstract cannot be overwritten by downstream raw tex
   });
   assert.equal(upstreamRedact.decision, DECISIONS.REDACT);
 
-  const outboundAfterRedact = guardOutbound({
+  const outboundUnapproved = guardOutbound({
     parts: ['Clean summary without secret.'],
     upstream: upstreamRedact,
   });
+  assert.equal(outboundUnapproved.decision, DECISIONS.BLOCK);
+
+  const outboundAfterRedact = guardOutbound({
+    parts: [upstreamRedact.text],
+    upstream: upstreamRedact,
+  });
   assert.equal(outboundAfterRedact.decision, DECISIONS.REDACT);
+  assert.equal(outboundAfterRedact.text, upstreamRedact.text);
 });
 
 test('explainable reasons and abstract presentation contain zero raw text and zero identifiable IDs', () => {

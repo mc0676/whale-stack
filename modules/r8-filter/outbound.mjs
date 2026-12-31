@@ -1,6 +1,12 @@
 import { DECISIONS, LIMITS, REASON_CODES } from './constants.mjs';
 import { hasUnsafeControlChars, isPlainObject, isSafeToken } from './contract.mjs';
-import { buildExplanation, extractUpstreamState, maxDecision } from './policy.mjs';
+import {
+  buildExplanation,
+  extractUpstreamState,
+  isUnapprovedReplayAfterRedact,
+  maxDecision,
+  registerVerifiedResult,
+} from './policy.mjs';
 import { redactText } from './redact.mjs';
 
 const INTROSPECTION_TAGS = [
@@ -290,12 +296,28 @@ export function guardOutbound(input, options = {}) {
         : null;
 
     if (!parts || parts.some((p) => typeof p !== 'string')) {
-      return Object.freeze({
-        decision: DECISIONS.BLOCK,
-        text: '[BLOCKED_BY_R8_FILTER]',
-        parts: Object.freeze([]),
-        reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
-      });
+      return registerVerifiedResult(
+        Object.freeze({
+          decision: DECISIONS.BLOCK,
+          text: '[BLOCKED_BY_R8_FILTER]',
+          parts: Object.freeze([]),
+          reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+        }),
+      );
+    }
+
+    const joined = parts.join('');
+    if (isUnapprovedReplayAfterRedact(upstream, joined)) {
+      const reasons = [REASON_CODES.INVALID_CONTRACT_DEGRADED];
+      return registerVerifiedResult(
+        Object.freeze({
+          decision: DECISIONS.BLOCK,
+          text: '[BLOCKED_BY_R8_FILTER]',
+          parts: Object.freeze([]),
+          reasons: Object.freeze(reasons),
+          explanation: buildExplanation({ decision: DECISIONS.BLOCK, channel: 'output', reasons, degraded: true }),
+        }),
+      );
     }
 
     const totalLen = parts.reduce((acc, p) => acc + p.length, 0);
@@ -320,7 +342,6 @@ export function guardOutbound(input, options = {}) {
     }
 
     // Derive ALL sendable fields (text & parts) from ONE single final sanitized result.
-    const joined = parts.join('');
     const finalResult = sanitizeOutsideCodeBlocks(joined, { redactPii });
     const finalText = finalResult.text;
     const sanitizedParts = finalResult.modified
@@ -338,17 +359,19 @@ export function guardOutbound(input, options = {}) {
     ];
     if (reasons.length === 0) reasons.push(REASON_CODES.CLEAN);
 
-    return Object.freeze({
-      decision,
-      text: finalText,
-      parts: Object.freeze(sanitizedParts),
-      reasons: Object.freeze([...new Set(reasons)]),
-      explanation: buildExplanation({
+    return registerVerifiedResult(
+      Object.freeze({
         decision,
-        channel: 'output',
-        reasons,
+        text: finalText,
+        parts: Object.freeze(sanitizedParts),
+        reasons: Object.freeze([...new Set(reasons)]),
+        explanation: buildExplanation({
+          decision,
+          channel: 'output',
+          reasons,
+        }),
       }),
-    });
+    );
   } catch {
     return Object.freeze({
       decision: DECISIONS.BLOCK,
@@ -384,13 +407,32 @@ export function createOutboundGuard(options = {}) {
     }
   }
 
-  function push(turnId, chunk) {
+  const defaultUpstream = options.upstream;
+
+  function push(turnId, chunk, pushOptions = {}) {
     if (!isSafeToken(turnId) || typeof chunk !== 'string') {
       return Object.freeze({
         emitted: '',
         decision: DECISIONS.BLOCK,
         heldLength: 0,
         reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      });
+    }
+    const upstream = extractUpstreamState(pushOptions.upstream ?? defaultUpstream);
+    if (
+      !upstream.valid ||
+      upstream.decision === DECISIONS.BLOCK ||
+      upstream.decision === DECISIONS.ABSTRACT ||
+      isUnapprovedReplayAfterRedact(upstream, chunk)
+    ) {
+      markClosed(turnId);
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze(
+          upstream.reasons.length > 0 ? upstream.reasons : [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+        ),
       });
     }
     if (closedSet.has(turnId)) {

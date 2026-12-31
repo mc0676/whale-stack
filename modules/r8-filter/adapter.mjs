@@ -16,7 +16,14 @@ import {
   normalizeMediaDescriptions,
   normalizePermissionScope,
 } from './contract.mjs';
-import { buildExplanation, extractUpstreamState, maxDecision } from './policy.mjs';
+import { guardOutbound } from './outbound.mjs';
+import {
+  buildExplanation,
+  extractUpstreamState,
+  isUnapprovedReplayAfterRedact,
+  maxDecision,
+  registerVerifiedResult,
+} from './policy.mjs';
 import {
   buildAbstractHint,
   redactCrossParts,
@@ -56,8 +63,9 @@ function buildAdapterBlocked({
   targetDomain = null,
   degraded = false,
 }) {
-  return Object.freeze({
-    decision: DECISIONS.BLOCK,
+  return registerVerifiedResult(
+    Object.freeze({
+      decision: DECISIONS.BLOCK,
     factBoundary: FACT_BOUNDARIES.BLOCKED,
     platform,
     text: '[BLOCKED_BY_R8_FILTER]',
@@ -87,7 +95,7 @@ function buildAdapterBlocked({
       targetDomainKind: targetDomain?.kind ?? null,
       degraded,
     }),
-  });
+  }));
 }
 
 function validateTrustedContext(ctx) {
@@ -143,11 +151,16 @@ function checkTextSegment(rawText, { redactPii }) {
     authorityStripped = true;
     text = `[UNTRUSTED_CLAIM_NO_AUTHORITY] ${text}`;
   }
-  const redacted = redactText(text, { redactPii });
+  const outbound = guardOutbound(text, { redactPii });
+  if (outbound.decision === DECISIONS.BLOCK) {
+    return { ok: false, reason: REASON_CODES.INSTRUCTION_INJECTION_DETECTED };
+  }
+  const finalText = outbound.text;
+  const redactedCount = outbound.decision === DECISIONS.REDACT ? 1 : 0;
   return {
     ok: true,
-    text: redacted.text,
-    redactedCount: redacted.redactedCount,
+    text: finalText,
+    redactedCount,
     authorityStripped,
   };
 }
@@ -286,6 +299,26 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
         targetDomain: ctx.targetDomain,
         degraded: true,
       });
+    }
+
+    if (upstream.decision === DECISIONS.REDACT) {
+      const candidateText = typeof rawPayload.text === 'string' ? rawPayload.text : '';
+      const hasExtraContent =
+        (Array.isArray(rawPayload.segments) && rawPayload.segments.length > 0) ||
+        rawPayload.quote !== undefined ||
+        (Array.isArray(rawPayload.media) && rawPayload.media.length > 0);
+      if (hasExtraContent || isUnapprovedReplayAfterRedact(upstream, candidateText)) {
+        return buildAdapterBlocked({
+          reasons: [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+          degraded: true,
+        });
+      }
     }
 
     // 1. Cross-domain check uses caller's trustedContext ONLY, and blocks explicit domain conflicts in payload.
@@ -696,7 +729,28 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
           targetDomain: ctx.targetDomain,
         });
       }
-      const crossRedacted = redactCrossParts(rawParts, { redactPii });
+      const crossOutbound = guardOutbound(joinedNoSpace, { redactPii });
+      if (crossOutbound.decision === DECISIONS.BLOCK) {
+        return buildAdapterBlocked({
+          reasons: [REASON_CODES.INSTRUCTION_INJECTION_DETECTED],
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+        });
+      }
+      if (crossOutbound.decision === DECISIONS.REDACT) {
+        redactedCount += 1;
+        reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+        decision = DECISIONS.REDACT;
+        crossRefs[0].set(crossOutbound.text);
+        for (let i = 1; i < crossRefs.length; i += 1) {
+          crossRefs[i].set('');
+        }
+      }
+      const crossRedacted = redactCrossParts(crossRefs.map((r) => r.get()), { redactPii });
       if (crossRedacted.redactedCount > 0) {
         redactedCount += crossRedacted.redactedCount;
         reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
@@ -744,49 +798,51 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
         ? FACT_BOUNDARIES.EXTERNAL_CLAIM
         : FACT_BOUNDARIES.OBSERVED_FACT;
 
-    return Object.freeze({
-      decision,
-      factBoundary,
-      platform: ctx.platform,
-      text: finalText,
-      segments: Object.freeze(safeSegments),
-      quote: finalQuote,
-      media: Object.freeze(safeMedia),
-      structured: finalStructured,
-      explanation: buildExplanation({
+    return registerVerifiedResult(
+      Object.freeze({
         decision,
-        channel: ctx.channel,
-        sourceDomainKind: ctx.sourceDomain.kind,
-        targetDomainKind: ctx.targetDomain.kind,
-        reasons,
-        degraded,
-      }),
-      provenance: Object.freeze({
+        factBoundary,
         platform: ctx.platform,
-        channel: ctx.channel,
-        eventId: ctx.eventId,
-        at: ctx.at,
-        sourceDomain: ctx.sourceDomain,
-        targetDomain: ctx.targetDomain,
-        trusted: ctx.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
-        authorityGranted: false,
+        text: finalText,
+        segments: Object.freeze(safeSegments),
+        quote: finalQuote,
+        media: Object.freeze(safeMedia),
+        structured: finalStructured,
+        explanation: buildExplanation({
+          decision,
+          channel: ctx.channel,
+          sourceDomainKind: ctx.sourceDomain.kind,
+          targetDomainKind: ctx.targetDomain.kind,
+          reasons,
+          degraded,
+        }),
+        provenance: Object.freeze({
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomain: ctx.sourceDomain,
+          targetDomain: ctx.targetDomain,
+          trusted: ctx.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
+          authorityGranted: false,
+        }),
+        diagnostic: Object.freeze({
+          ruleVersion: LIMITS.RULE_VERSION,
+          decision,
+          reasons: Object.freeze([...new Set(reasons)]),
+          platform: ctx.platform,
+          channel: ctx.channel,
+          eventId: ctx.eventId,
+          at: ctx.at,
+          sourceDomainKind: ctx.sourceDomain.kind,
+          targetDomainKind: ctx.targetDomain.kind,
+          redactedCount,
+          authorityStrippedCount,
+          mediaCount: safeMedia.length,
+          degraded,
+        }),
       }),
-      diagnostic: Object.freeze({
-        ruleVersion: LIMITS.RULE_VERSION,
-        decision,
-        reasons: Object.freeze([...new Set(reasons)]),
-        platform: ctx.platform,
-        channel: ctx.channel,
-        eventId: ctx.eventId,
-        at: ctx.at,
-        sourceDomainKind: ctx.sourceDomain.kind,
-        targetDomainKind: ctx.targetDomain.kind,
-        redactedCount,
-        authorityStrippedCount,
-        mediaCount: safeMedia.length,
-        degraded,
-      }),
-    });
+    );
   } catch {
     return buildAdapterBlocked({
       reasons: [REASON_CODES.INTERNAL_ERROR_DEGRADED],

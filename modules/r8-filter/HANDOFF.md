@@ -5,7 +5,7 @@
 ## 1. 模块结构
 
 - `constants.mjs` / `contract.mjs` / `rules.mjs` / `redact.mjs`：基础枚举、信封与可见性校验、完整隔离键规则、跨段遮蔽与无 ID 抽象提示。
-- `policy.mjs`：统一离线策略核心（`DECISION_SEVERITY`、`maxDecision`、`extractUpstreamState`、`buildExplanation`、`toShadowResult`），确保四阶段单调不降级（`block > abstract > redact > pass`），禁止上游 `block`/`redact`/`abstract` 在下游被原文覆盖，且所有可解释原因与抽象呈现不含原文和可识别 ID。
+- `policy.mjs`：统一离线策略核心（`VERIFIED_RESULTS` 不可伪造上游登记、`DECISION_SEVERITY`、`maxDecision`、`extractUpstreamState`、`isUnapprovedReplayAfterRedact`、`buildExplanation`、`toShadowResult`）。拒绝伪造或标签与 `diagnostic` 不一致的 `upstream`；当上游已受限（`redact`/`abstract`/`block`）时，严禁下游重放未经核准的新内容，仅允许继续传递已核准的脱敏/抽象结果。
 - `filter.mjs`：旧入口 `createCognitiveFilter(options)` / `filterContent(rawInput, options)`（支持 `mode: 'shadow'` 仅观测模式，并在 `output` 通道共用 `guardOutbound`）。
 - `review.mjs`：三模块联合验收接口 `reviewEvent(e, targetDomain)`。
 - `adapter.mjs`：面向 `qq`/`bili`/`web`/`tool_result` 的统一输入适配 `adaptUnifiedInput(rawPayload, trustedContext)`（支持 `upstream` 单调继承，区分策略阻断与契约/异常降级）。
@@ -18,10 +18,10 @@
 环境：Node `v24.16.0`（Windows PowerShell），纯抽象夹具。
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 33 | pass 33 | fail 0 | skipped 0`（约 382 ms）
+- 结果：`tests 36 | pass 36 | fail 0 | skipped 0`（约 445 ms）
 - 已覆盖：
   - 旧入口（11 项）、`reviewEvent`（6 项）、`adaptUnifiedInput` 与 `evaluateBatch`（5 项）、`guardOutbound` 与 `createOutboundGuard`（7 项）。
-  - 统一策略与影子评估（4 项）：跨阶段 `upstream` `block`/`redact`/`abstract` 单调不可逆覆盖、无原文/无 ID 可解释原因与抽象提示、`createCognitiveFilter({ mode: 'shadow' })` 及 `evaluateBatch(..., { shadow: true })` 观测/强制分离与降级可见、抽象样本矩阵（同名人物跨区、跨渠道、嵌套引用、多媒体、流式回执与 `abort` 取消）误伤 `0%`、漏出 `0%` 与延迟测量。
+  - 安全防旁路与随机变形矩阵（3 项）：复现并阻断 `adaptUnifiedInput` `redact` 后下游重放未核准新秘密值（覆盖 `guardOutbound`/`adaptUnifiedInput`/`filterContent`/`createOutboundGuard`），拒绝伪造与标签不一致上游，30 组随机切点变形矩阵覆盖全部出口零泄漏。
 
 ## 3. 剩余风险与未覆盖项
 

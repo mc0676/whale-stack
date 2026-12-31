@@ -11,7 +11,9 @@ import { guardOutbound } from './outbound.mjs';
 import {
   buildExplanation,
   extractUpstreamState,
+  isUnapprovedReplayAfterRedact,
   maxDecision,
+  registerVerifiedResult,
   toShadowResult,
 } from './policy.mjs';
 import { buildAbstractHint, redactText, sanitizeStructured } from './redact.mjs';
@@ -119,7 +121,10 @@ export function createCognitiveFilter(options = {}) {
   const shadowMode = options.mode === 'shadow';
 
   function evaluate(rawInput) {
-    const finish = (res) => (shadowMode ? toShadowResult(res) : res);
+    const finish = (res) => {
+    registerVerifiedResult(res);
+    return shadowMode ? toShadowResult(res) : res;
+  };
     try {
       const validation = validateEnvelope(rawInput);
       if (!validation.ok) {
@@ -137,7 +142,11 @@ export function createCognitiveFilter(options = {}) {
 
       const envelope = validation.envelope;
       const upstream = extractUpstreamState(envelope.upstream);
-      if (!upstream.valid || upstream.decision === DECISIONS.BLOCK) {
+      if (
+        !upstream.valid ||
+        upstream.decision === DECISIONS.BLOCK ||
+        isUnapprovedReplayAfterRedact(upstream, envelope.text)
+      ) {
         return finish(
           buildBlockedResult({
             reasons: upstream.reasons.length > 0 ? upstream.reasons : [REASON_CODES.INVALID_CONTRACT_DEGRADED],
@@ -146,7 +155,7 @@ export function createCognitiveFilter(options = {}) {
             at: envelope.at,
             sourceDomain: envelope.sourceDomain,
             targetDomain: envelope.targetDomain,
-            degraded: !upstream.valid,
+            degraded: !upstream.valid || isUnapprovedReplayAfterRedact(upstream, envelope.text),
           }),
         );
       }

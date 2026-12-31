@@ -1,6 +1,15 @@
 import { DECISIONS, REASON_CODES, VALID_DECISIONS } from './constants.mjs';
 import { hasUnsafePropertyDescriptor, isPlainObject } from './contract.mjs';
 
+const VERIFIED_RESULTS = new WeakSet();
+
+export function registerVerifiedResult(result) {
+  if (result && typeof result === 'object' && Object.isFrozen(result)) {
+    VERIFIED_RESULTS.add(result);
+  }
+  return result;
+}
+
 export const DECISION_SEVERITY = Object.freeze({
   [DECISIONS.PASS]: 0,
   [DECISIONS.REDACT]: 1,
@@ -21,6 +30,7 @@ export function extractUpstreamState(rawUpstream) {
       valid: true,
       decision: DECISIONS.PASS,
       reasons: Object.freeze([]),
+      verifiedText: null,
       abstractText: null,
     });
   }
@@ -30,6 +40,18 @@ export function extractUpstreamState(rawUpstream) {
       valid: false,
       decision: DECISIONS.BLOCK,
       reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      verifiedText: null,
+      abstractText: null,
+    });
+  }
+  // Reject forged or unverified upstream objects not produced by this module.
+  if (!VERIFIED_RESULTS.has(rawUpstream)) {
+    return Object.freeze({
+      present: true,
+      valid: false,
+      decision: DECISIONS.BLOCK,
+      reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      verifiedText: null,
       abstractText: null,
     });
   }
@@ -39,6 +61,21 @@ export function extractUpstreamState(rawUpstream) {
       valid: false,
       decision: DECISIONS.BLOCK,
       reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      verifiedText: null,
+      abstractText: null,
+    });
+  }
+  // Reject label vs diagnostic/factBoundary mismatch.
+  if (
+    rawUpstream.diagnostic &&
+    rawUpstream.diagnostic.decision !== rawUpstream.decision
+  ) {
+    return Object.freeze({
+      present: true,
+      valid: false,
+      decision: DECISIONS.BLOCK,
+      reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
+      verifiedText: null,
       abstractText: null,
     });
   }
@@ -53,11 +90,19 @@ export function extractUpstreamState(rawUpstream) {
     valid: true,
     decision: rawUpstream.decision,
     reasons: Object.freeze(reasons),
+    verifiedText: typeof rawUpstream.text === 'string' ? rawUpstream.text : null,
     abstractText:
       rawUpstream.decision === DECISIONS.ABSTRACT && typeof rawUpstream.text === 'string'
         ? rawUpstream.text
         : null,
   });
+}
+
+export function isUnapprovedReplayAfterRedact(upstream, candidateText) {
+  if (!upstream.present || upstream.decision !== DECISIONS.REDACT) {
+    return false;
+  }
+  return candidateText !== upstream.verifiedText;
 }
 
 export function buildExplanation({
