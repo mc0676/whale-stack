@@ -26,6 +26,20 @@ const INTROSPECTION_TAGS = [
   'developer_message',
 ];
 
+// Pre-compile tag RegExps once at module load to avoid per-chunk allocation in streaming.
+const INTROSPECTION_MATCHERS = Object.freeze(
+  INTROSPECTION_TAGS.map((tag) =>
+    Object.freeze({
+      openHalf: new RegExp(`<${tag}\\b[^>]*>`, 'gi'),
+      closeHalf: new RegExp(`<\\/${tag}>`, 'gi'),
+      openFull: new RegExp(`＜${tag}[^＞]*＞`, 'gi'),
+      closeFull: new RegExp(`＜\\/${tag}＞`, 'gi'),
+      holdHalf: new RegExp(`<${tag}(?:\\b|>|[^a-zA-Z]|$)`, 'i'),
+      holdFull: new RegExp(`＜${tag}(?:＞|[^a-zA-Z]|$)`, 'i'),
+    }),
+  ),
+);
+
 const MODEL_BOUNDARY_RE =
   /(?:<\|(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|introspect|analysis|user_message|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)\|>|＜｜(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|introspect|analysis|user_message|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)｜＞|\[\/?INST\]|<<\/?SYS>>)/gi;
 
@@ -107,31 +121,32 @@ function stripIntrospectionBlocks(text, { stripUnclosed = true } = {}) {
   let out = text;
   let stripped = false;
 
-  for (const tag of INTROSPECTION_TAGS) {
-    const resHalf = stripBalancedTag(
-      out,
-      new RegExp(`<${tag}\\b[^>]*>`, 'gi'),
-      new RegExp(`<\\/${tag}>`, 'gi'),
-      { stripUnclosed },
-    );
-    out = resHalf.text;
-    if (resHalf.stripped) stripped = true;
-
-    const resFull = stripBalancedTag(
-      out,
-      new RegExp(`＜${tag}[^＞]*＞`, 'gi'),
-      new RegExp(`＜\\/${tag}＞`, 'gi'),
-      { stripUnclosed },
-    );
-    out = resFull.text;
-    if (resFull.stripped) stripped = true;
+  if (out.includes('<') || out.includes('＜')) {
+    for (const m of INTROSPECTION_MATCHERS) {
+      if (out.includes('<')) {
+        m.openHalf.lastIndex = 0;
+        m.closeHalf.lastIndex = 0;
+        const resHalf = stripBalancedTag(out, m.openHalf, m.closeHalf, { stripUnclosed });
+        out = resHalf.text;
+        if (resHalf.stripped) stripped = true;
+      }
+      if (out.includes('＜')) {
+        m.openFull.lastIndex = 0;
+        m.closeFull.lastIndex = 0;
+        const resFull = stripBalancedTag(out, m.openFull, m.closeFull, { stripUnclosed });
+        out = resFull.text;
+        if (resFull.stripped) stripped = true;
+      }
+    }
   }
 
   // Strip bracketed thought lines
-  out = out.replace(BRACKET_THOUGHT_LINE_RE, (m) => {
-    stripped = true;
-    return m.startsWith('\n') ? '\n' : '';
-  });
+  if (out.includes('【') || out.includes('[')) {
+    out = out.replace(BRACKET_THOUGHT_LINE_RE, (m) => {
+      stripped = true;
+      return m.startsWith('\n') ? '\n' : '';
+    });
+  }
 
   return { text: out, stripped };
 }
@@ -190,25 +205,31 @@ function findHoldIndex(buffer) {
   let holdAt = buffer.length;
 
   // 1. Unclosed introspection opening tags
-  for (const tag of INTROSPECTION_TAGS) {
-    const openHalf = new RegExp(`<${tag}(?:\\b|>|[^a-zA-Z]|$)`, 'i');
-    const openFull = new RegExp(`＜${tag}(?:＞|[^a-zA-Z]|$)`, 'i');
-    const mHalf = openHalf.exec(buffer);
-    if (mHalf && mHalf.index < holdAt) {
-      holdAt = mHalf.index;
-    }
-    const mFull = openFull.exec(buffer);
-    if (mFull && mFull.index < holdAt) {
-      holdAt = mFull.index;
+  if (buffer.includes('<') || buffer.includes('＜')) {
+    for (const m of INTROSPECTION_MATCHERS) {
+      if (buffer.includes('<')) {
+        const mHalf = m.holdHalf.exec(buffer);
+        if (mHalf && mHalf.index < holdAt) {
+          holdAt = mHalf.index;
+        }
+      }
+      if (buffer.includes('＜')) {
+        const mFull = m.holdFull.exec(buffer);
+        if (mFull && mFull.index < holdAt) {
+          holdAt = mFull.index;
+        }
+      }
     }
   }
 
   // 2. Unclosed fenced code block
-  const fenceMatches = [...buffer.matchAll(/```/g)];
-  if (fenceMatches.length % 2 === 1) {
-    const lastFence = fenceMatches[fenceMatches.length - 1].index;
-    if (lastFence < holdAt) {
-      holdAt = lastFence;
+  if (buffer.includes('```')) {
+    const fenceMatches = [...buffer.matchAll(/```/g)];
+    if (fenceMatches.length % 2 === 1) {
+      const lastFence = fenceMatches[fenceMatches.length - 1].index;
+      if (lastFence < holdAt) {
+        holdAt = lastFence;
+      }
     }
   }
 
@@ -392,17 +413,20 @@ export function createOutboundGuard(options = {}) {
   const redactPii = options.redactPii !== false;
 
   const turns = new Map();
-  const closedTurnIds = [];
   const closedSet = new Set();
 
   function markClosed(turnId) {
-    turns.delete(turnId);
+    const existing = turns.get(turnId);
+    if (existing) {
+      // Explicitly clear buffer before deleting so no sensitive text lingers.
+      existing.buffer = '';
+      turns.delete(turnId);
+    }
     if (!closedSet.has(turnId)) {
       closedSet.add(turnId);
-      closedTurnIds.push(turnId);
-      if (closedTurnIds.length > 512) {
-        const evicted = closedTurnIds.shift();
-        closedSet.delete(evicted);
+      if (closedSet.size > 512) {
+        const oldest = closedSet.values().next().value;
+        closedSet.delete(oldest);
       }
     }
   }

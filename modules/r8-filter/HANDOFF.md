@@ -18,10 +18,15 @@
 环境：Node `v24.16.0`（Windows PowerShell），纯抽象夹具。
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 36 | pass 36 | fail 0 | skipped 0`（约 445 ms）
+- 结果：`tests 38 | pass 38 | fail 0 | skipped 0`（约 570 ms）
 - 已覆盖：
   - 旧入口（11 项）、`reviewEvent`（6 项）、`adaptUnifiedInput` 与 `evaluateBatch`（5 项）、`guardOutbound` 与 `createOutboundGuard`（7 项）。
   - 安全防旁路与随机变形矩阵（3 项）：复现并阻断 `adaptUnifiedInput` `redact` 后下游重放未核准新秘密值（覆盖 `guardOutbound`/`adaptUnifiedInput`/`filterContent`/`createOutboundGuard`），拒绝伪造与标签不一致上游，30 组随机切点变形矩阵覆盖全部出口零泄漏。
+  - 性能收敛与差分回归（2 项，[perf.test.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-filter/modules/r8-filter/test/perf.test.mjs)，与生产入口隔离）：
+    - 环境：`Node v24.16.0` · `win32 x64 (12 vCPU)` · PRNG 种子 `20270101` · 预热 5 轮 / 实测 25 轮（并发 128 回合为预热 2 轮 / 实测 10 轮）。
+    - 优化手段：在 `outbound.mjs` 模块加载期预编译 `INTROSPECTION_MATCHERS` 正则并加 `<`/`＜` 快速路径，避免每块编译 28~56 个 `RegExp`；`closedSet` 改用 `Set` $O(1)$ FIFO 淘汰并在退出时显式清空 `buffer`。
+    - 对照结果（优化前 -> 优化后）：流式单字符切割 200 字符 P50 `14.66 ms -> 0.927 ms`（P95 `19.445 ms -> 1.361 ms`）；128 并发回合 P50 `18.512 ms -> 1.492 ms`（P95 `23.116 ms -> 2.61 ms`）；40 段跨段 ~20KB P50 `4.064 ms -> 1.157 ms`；24KB 长中文 P50 `0.626 ms -> 0.221 ms`；最坏 ReDoS 样本 `2.46 ms -> 1.21 ms`。
+    - 未做优化部分及原因：`redact.mjs` 跨段正则与 `filter.mjs` 深层结构冻结本身 P50 已低于 `0.2 ms`，继续微优化会增加复杂度且收益极低，故保持现状以优先保障可读性与隐私安全不降级。
 
 ## 3. 剩余风险与未覆盖项
 
