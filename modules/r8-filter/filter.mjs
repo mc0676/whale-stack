@@ -141,7 +141,10 @@ export function createCognitiveFilter(options = {}) {
         envelope.channel === CHANNELS.TOOL_RESULT;
 
       const injection = detectInstructionInjection(envelope.text);
-      if (injection.detected) {
+      const hintInjection = envelope.abstractHint
+        ? detectInstructionInjection(envelope.abstractHint)
+        : { detected: false };
+      if (injection.detected || hintInjection.detected) {
         return buildBlockedResult({
           reasons: [REASON_CODES.INSTRUCTION_INJECTION_DETECTED],
           channel: envelope.channel,
@@ -192,30 +195,37 @@ export function createCognitiveFilter(options = {}) {
       }
 
       for (const item of envelope.media.items) {
-        const mediaInjection = detectInstructionInjection(item.description);
-        if (mediaInjection.detected) {
-          return buildBlockedResult({
-            reasons: [REASON_CODES.MEDIA_UNSAFE_BLOCKED],
-            channel: envelope.channel,
-            eventId: envelope.eventId,
-            at: envelope.at,
-            sourceDomain: envelope.sourceDomain,
-            targetDomain: envelope.targetDomain,
-            degraded: false,
+        const sanitizedDescriptions = {};
+        for (const [field, descText] of Object.entries(item.descriptions)) {
+          const mediaInjection = detectInstructionInjection(descText);
+          if (mediaInjection.detected) {
+            return buildBlockedResult({
+              reasons: [REASON_CODES.MEDIA_UNSAFE_BLOCKED],
+              channel: envelope.channel,
+              eventId: envelope.eventId,
+              at: envelope.at,
+              sourceDomain: envelope.sourceDomain,
+              targetDomain: envelope.targetDomain,
+              degraded: false,
+            });
+          }
+          const redactedMedia = redactText(descText, {
+            redactPii:
+              (envelope.channel === CHANNELS.OUTPUT && redactPiiOnOutput) ||
+              (privacy.crossDomain && redactPiiCrossDomain),
           });
-        }
-        const redactedMedia = redactText(item.description, {
-          redactPii: envelope.channel === CHANNELS.OUTPUT && redactPiiOnOutput,
-        });
-        if (redactedMedia.redactedCount > 0) {
-          redactedCount += redactedMedia.redactedCount;
-          reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
-          decision = DECISIONS.REDACT;
+          if (redactedMedia.redactedCount > 0) {
+            redactedCount += redactedMedia.redactedCount;
+            reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+            decision = DECISIONS.REDACT;
+          }
+          sanitizedDescriptions[field] = redactedMedia.text;
         }
         safeMedia.push(
           Object.freeze({
             kind: item.kind,
-            description: redactedMedia.text,
+            description: sanitizedDescriptions[item.primaryField],
+            descriptions: Object.freeze(sanitizedDescriptions),
             truncated: item.truncated,
           }),
         );

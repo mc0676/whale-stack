@@ -108,16 +108,27 @@ export function normalizeMediaDescriptions(rawMedia) {
       continue;
     }
     const kind = isSafeToken(entry.kind) ? entry.kind : 'media';
-    const rawDesc =
-      typeof entry.description === 'string'
-        ? entry.description
-        : typeof entry.caption === 'string'
-          ? entry.caption
-          : typeof entry.altText === 'string'
-            ? entry.altText
-            : typeof entry.transcript === 'string'
-              ? entry.transcript
-              : '';
+    const descFields = ['description', 'caption', 'altText', 'transcript'];
+    const descriptions = {};
+    let primaryField = null;
+    let truncated = false;
+
+    for (const field of descFields) {
+      if (typeof entry[field] === 'string') {
+        const trimmed = entry[field].trim();
+        if (trimmed.length > 0) {
+          if (primaryField === null) {
+            primaryField = field;
+          }
+          if (trimmed.length > LIMITS.MAX_DESCRIPTION_LENGTH) {
+            descriptions[field] = trimmed.slice(0, LIMITS.MAX_DESCRIPTION_LENGTH);
+            truncated = true;
+          } else {
+            descriptions[field] = trimmed;
+          }
+        }
+      }
+    }
 
     // Never accept raw binary data, base64 blobs, or fetchable URLs.
     if (
@@ -130,28 +141,20 @@ export function normalizeMediaDescriptions(rawMedia) {
       strippedRawPayloads += 1;
     }
 
-    const trimmed = rawDesc.trim();
-    if (!trimmed) {
+    if (primaryField === null) {
       invalidCount += 1;
       continue;
     }
-    if (trimmed.length > LIMITS.MAX_DESCRIPTION_LENGTH) {
-      items.push(
-        Object.freeze({
-          kind,
-          description: trimmed.slice(0, LIMITS.MAX_DESCRIPTION_LENGTH),
-          truncated: true,
-        }),
-      );
-    } else {
-      items.push(
-        Object.freeze({
-          kind,
-          description: trimmed,
-          truncated: false,
-        }),
-      );
-    }
+
+    items.push(
+      Object.freeze({
+        kind,
+        primaryField,
+        description: descriptions[primaryField],
+        descriptions: Object.freeze(descriptions),
+        truncated,
+      }),
+    );
   }
 
   return Object.freeze({
@@ -175,13 +178,13 @@ export function validateEnvelope(input) {
     return { ok: false, reason: 'invalid_timestamp' };
   }
 
-  const sourceDomain = normalizeDomain(input.sourceDomain, 'external');
+  const sourceDomain = normalizeDomain(input.sourceDomain, 'unknown');
   if (!sourceDomain) {
     return { ok: false, reason: 'invalid_source_domain' };
   }
 
   const targetDomain = input.targetDomain
-    ? normalizeDomain(input.targetDomain, 'internal')
+    ? normalizeDomain(input.targetDomain, 'unknown')
     : sourceDomain;
   if (!targetDomain) {
     return { ok: false, reason: 'invalid_target_domain' };
@@ -217,7 +220,7 @@ export function validateEnvelope(input) {
       text,
       structured: input.structured,
       media,
-      abstractHint: typeof input.abstractHint === 'string' ? input.abstractHint.slice(0, 240) : null,
+      abstractHint: typeof input.abstractHint === 'string' ? input.abstractHint : null,
     }),
   };
 }

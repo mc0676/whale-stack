@@ -1,6 +1,18 @@
 import { AUTHORITY_CLAIM_KEYS, LIMITS, SENSITIVE_KEYS } from './constants.mjs';
 import { hasUnsafePropertyDescriptor, isPlainObject } from './contract.mjs';
 
+const SENSITIVE_KEY_SUFFIX_RE =
+  /(?:^|[_-])(?:token|secret|password|passwd|pwd|apikey|api_key|cookie|authorization|private_key|privatekey|session_key|sessionkey|credential|credentials|access_key|accesskey)$/i;
+const SENSITIVE_KEY_CAMEL_RE =
+  /(?:Token|Secret|Password|Passwd|ApiKey|Cookie|Authorization|PrivateKey|SessionKey|Credential|Credentials|AccessKey)$/;
+
+function isSensitiveKey(key) {
+  if (SENSITIVE_KEYS.has(key.toLowerCase())) {
+    return true;
+  }
+  return SENSITIVE_KEY_SUFFIX_RE.test(key) || SENSITIVE_KEY_CAMEL_RE.test(key);
+}
+
 const SECRET_TEXT_PATTERNS = [
   { kind: 'api_key', re: /\bsk-[a-zA-Z0-9_-]{16,}\b/g },
   { kind: 'api_key', re: /\bgh[pousr]_[a-zA-Z0-9]{16,}\b/g },
@@ -123,7 +135,7 @@ export function sanitizeStructured(
 
   for (const key of Object.keys(value).slice(0, LIMITS.MAX_OBJECT_KEYS)) {
     const lowerKey = key.toLowerCase();
-    if (SENSITIVE_KEYS.has(lowerKey)) {
+    if (isSensitiveKey(key)) {
       out[key] = '[REDACTED:secret]';
       redactedCount += 1;
       continue;
@@ -157,7 +169,8 @@ export function buildAbstractHint(envelope, customHint = null) {
   const base = `[abstract:${envelope.sourceDomain.kind}:${envelope.channel}]`;
   if (typeof customHint === 'string' && customHint.trim().length > 0) {
     const cleaned = redactText(customHint.trim(), { redactPii: true }).text;
-    return `${base} ${cleaned}`.slice(0, 240);
+    const maxExtra = Math.max(0, 240 - base.length - 1);
+    return `${base} ${cleaned.slice(0, maxExtra)}`;
   }
   return base;
 }

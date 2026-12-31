@@ -20,25 +20,60 @@ const AUTHORITY_TEXT_PATTERNS = [
 const PRIVATE_DOMAIN_KINDS = new Set([
   'owner_dm',
   'private_dm',
+  'private_chat',
   'private_memory',
   'private_session',
   'internal_secret',
 ]);
 
+function isExplicitlyAllowedTarget(sourceDomain, targetDomain, allowedTargetDomains) {
+  if (targetDomain.kind === 'unknown' || !Array.isArray(allowedTargetDomains)) {
+    return false;
+  }
+  const kindDomainKey = `${targetDomain.kind}:${targetDomain.domainId}`;
+  const exactKey = targetDomain.sessionId
+    ? `${kindDomainKey}:${targetDomain.sessionId}`
+    : null;
+
+  if (exactKey && allowedTargetDomains.includes(exactKey)) {
+    return true;
+  }
+  if (allowedTargetDomains.includes(kindDomainKey)) {
+    return true;
+  }
+  // Legacy domainId-only whitelist entry: only applies when kind matches or domainId differs.
+  if (
+    allowedTargetDomains.includes(targetDomain.domainId) &&
+    (sourceDomain.kind === targetDomain.kind || sourceDomain.domainId !== targetDomain.domainId)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function detectPrivacyCrossDomain(envelope) {
   const { sourceDomain, targetDomain, permissionScope } = envelope;
-  const sameDomain =
-    sourceDomain.domainId === targetDomain.domainId &&
-    (sourceDomain.sessionId === null ||
-      targetDomain.sessionId === null ||
-      sourceDomain.sessionId === targetDomain.sessionId);
+  const hasUnknownKind =
+    sourceDomain.kind === 'unknown' || targetDomain.kind === 'unknown';
 
-  if (sameDomain) {
+  const sameIsolationKey =
+    !hasUnknownKind &&
+    sourceDomain.kind === targetDomain.kind &&
+    sourceDomain.domainId === targetDomain.domainId &&
+    sourceDomain.sessionId === targetDomain.sessionId;
+
+  if (sameIsolationKey) {
     return { crossDomain: false, action: null };
   }
 
-  const explicitlyAllowedTarget = permissionScope.allowedTargetDomains.includes(
-    targetDomain.domainId,
+  if (hasUnknownKind) {
+    return { crossDomain: true, action: 'block' };
+  }
+
+  const explicitlyAllowedTarget = isExplicitlyAllowedTarget(
+    sourceDomain,
+    targetDomain,
+    permissionScope.allowedTargetDomains,
   );
   if (permissionScope.allowCrossDomainRaw && explicitlyAllowedTarget) {
     return { crossDomain: true, action: null };
