@@ -27,6 +27,11 @@ export {
 } from './reviewed.mjs';
 
 export {
+  SESSION_PROPOSAL_STATUSES,
+  createReviewedSession,
+} from './session.mjs';
+
+export {
   canPrivateShareWithScope,
   canStudyWithScope,
   normalizePermissionScope,
