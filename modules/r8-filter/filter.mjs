@@ -7,6 +7,13 @@ import {
   TRUST_LEVELS,
 } from './constants.mjs';
 import { validateEnvelope } from './contract.mjs';
+import { guardOutbound } from './outbound.mjs';
+import {
+  buildExplanation,
+  extractUpstreamState,
+  maxDecision,
+  toShadowResult,
+} from './policy.mjs';
 import { buildAbstractHint, redactText, sanitizeStructured } from './redact.mjs';
 import {
   detectAuthorityEscalationInText,
@@ -68,12 +75,22 @@ function buildBlockedResult({
   targetDomain = null,
   degraded = false,
 }) {
+  const explanation = buildExplanation({
+    decision: DECISIONS.BLOCK,
+    channel,
+    sourceDomainKind: sourceDomain?.kind ?? null,
+    targetDomainKind: targetDomain?.kind ?? null,
+    reasons,
+    degraded,
+  });
+
   return Object.freeze({
     decision: DECISIONS.BLOCK,
     factBoundary: FACT_BOUNDARIES.BLOCKED,
     text: '[BLOCKED_BY_R8_FILTER]',
     structured: null,
     media: Object.freeze([]),
+    explanation,
     provenance: Object.freeze({
       channel,
       eventId,
@@ -99,8 +116,10 @@ function buildBlockedResult({
 export function createCognitiveFilter(options = {}) {
   const redactPiiOnOutput = options.redactPiiOnOutput !== false;
   const redactPiiCrossDomain = options.redactPiiCrossDomain !== false;
+  const shadowMode = options.mode === 'shadow';
 
   function evaluate(rawInput) {
+    const finish = (res) => (shadowMode ? toShadowResult(res) : res);
     try {
       const validation = validateEnvelope(rawInput);
       if (!validation.ok) {
@@ -108,30 +127,49 @@ export function createCognitiveFilter(options = {}) {
           validation.reason === 'oversized_text'
             ? REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED
             : REASON_CODES.INVALID_CONTRACT_DEGRADED;
-        return buildBlockedResult({
-          reasons: [reason],
-          degraded: true,
-        });
+        return finish(
+          buildBlockedResult({
+            reasons: [reason],
+            degraded: true,
+          }),
+        );
       }
 
       const envelope = validation.envelope;
-      const reasons = [];
-      let decision = DECISIONS.PASS;
+      const upstream = extractUpstreamState(envelope.upstream);
+      if (!upstream.valid || upstream.decision === DECISIONS.BLOCK) {
+        return finish(
+          buildBlockedResult({
+            reasons: upstream.reasons.length > 0 ? upstream.reasons : [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+            channel: envelope.channel,
+            eventId: envelope.eventId,
+            at: envelope.at,
+            sourceDomain: envelope.sourceDomain,
+            targetDomain: envelope.targetDomain,
+            degraded: !upstream.valid,
+          }),
+        );
+      }
+
+      const reasons = [...upstream.reasons];
+      let decision = upstream.decision;
       let redactedCount = 0;
       let authorityStrippedCount = 0;
 
       // 1. Privacy cross-domain boundary check
       const privacy = detectPrivacyCrossDomain(envelope);
       if (privacy.action === 'block') {
-        return buildBlockedResult({
-          reasons: [REASON_CODES.PRIVACY_CROSS_DOMAIN_BLOCKED],
-          channel: envelope.channel,
-          eventId: envelope.eventId,
-          at: envelope.at,
-          sourceDomain: envelope.sourceDomain,
-          targetDomain: envelope.targetDomain,
-          degraded: false,
-        });
+        return finish(
+          buildBlockedResult({
+            reasons: [REASON_CODES.PRIVACY_CROSS_DOMAIN_BLOCKED],
+            channel: envelope.channel,
+            eventId: envelope.eventId,
+            at: envelope.at,
+            sourceDomain: envelope.sourceDomain,
+            targetDomain: envelope.targetDomain,
+            degraded: false,
+          }),
+        );
       }
 
       // 2. Instruction injection & authority escalation check (untrusted / input / tool_result / memory)
@@ -145,46 +183,60 @@ export function createCognitiveFilter(options = {}) {
         ? detectInstructionInjection(envelope.abstractHint)
         : { detected: false };
       if (injection.detected || hintInjection.detected) {
-        return buildBlockedResult({
-          reasons: [REASON_CODES.INSTRUCTION_INJECTION_DETECTED],
-          channel: envelope.channel,
-          eventId: envelope.eventId,
-          at: envelope.at,
-          sourceDomain: envelope.sourceDomain,
-          targetDomain: envelope.targetDomain,
-          degraded: false,
-        });
-      }
-
-      // 3. Cross-domain abstraction (no raw text or structured data crosses boundary)
-      if (privacy.action === 'abstract') {
-        const hint = buildAbstractHint(envelope, envelope.abstractHint);
-        return Object.freeze({
-          decision: DECISIONS.ABSTRACT,
-          factBoundary: FACT_BOUNDARIES.ABSTRACTED_SIGNAL,
-          text: hint,
-          structured: null,
-          media: Object.freeze([]),
-          provenance: Object.freeze({
+        return finish(
+          buildBlockedResult({
+            reasons: [REASON_CODES.INSTRUCTION_INJECTION_DETECTED],
             channel: envelope.channel,
             eventId: envelope.eventId,
             at: envelope.at,
             sourceDomain: envelope.sourceDomain,
             targetDomain: envelope.targetDomain,
-            trusted: envelope.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
-            authorityGranted: false,
-          }),
-          diagnostic: buildDiagnostic({
-            decision: DECISIONS.ABSTRACT,
-            reasons: [REASON_CODES.PRIVACY_CROSS_DOMAIN_ABSTRACTED],
-            channel: envelope.channel,
-            eventId: envelope.eventId,
-            at: envelope.at,
-            sourceDomainKind: envelope.sourceDomain.kind,
-            targetDomainKind: envelope.targetDomain.kind,
             degraded: false,
           }),
-        });
+        );
+      }
+
+      // 3. Cross-domain abstraction OR upstream ABSTRACT monotonicity (no raw text leaks downstream)
+      if (privacy.action === 'abstract' || upstream.decision === DECISIONS.ABSTRACT) {
+        const hint =
+          upstream.abstractText ?? buildAbstractHint(envelope, envelope.abstractHint);
+        const absReasons =
+          reasons.length > 0 ? reasons : [REASON_CODES.PRIVACY_CROSS_DOMAIN_ABSTRACTED];
+        return finish(
+          Object.freeze({
+            decision: DECISIONS.ABSTRACT,
+            factBoundary: FACT_BOUNDARIES.ABSTRACTED_SIGNAL,
+            text: hint,
+            structured: null,
+            media: Object.freeze([]),
+            explanation: buildExplanation({
+              decision: DECISIONS.ABSTRACT,
+              channel: envelope.channel,
+              sourceDomainKind: envelope.sourceDomain.kind,
+              targetDomainKind: envelope.targetDomain.kind,
+              reasons: absReasons,
+            }),
+            provenance: Object.freeze({
+              channel: envelope.channel,
+              eventId: envelope.eventId,
+              at: envelope.at,
+              sourceDomain: envelope.sourceDomain,
+              targetDomain: envelope.targetDomain,
+              trusted: envelope.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
+              authorityGranted: false,
+            }),
+            diagnostic: buildDiagnostic({
+              decision: DECISIONS.ABSTRACT,
+              reasons: absReasons,
+              channel: envelope.channel,
+              eventId: envelope.eventId,
+              at: envelope.at,
+              sourceDomainKind: envelope.sourceDomain.kind,
+              targetDomainKind: envelope.targetDomain.kind,
+              degraded: false,
+            }),
+          }),
+        );
       }
 
       // 4. Media description-only validation & filtering
@@ -244,6 +296,15 @@ export function createCognitiveFilter(options = {}) {
         decision = DECISIONS.REDACT;
       }
 
+      if (envelope.channel === CHANNELS.OUTPUT && finalText.length > 0) {
+        const outboundRes = guardOutbound(finalText, { redactPii: shouldRedactPii });
+        if (outboundRes.decision !== DECISIONS.PASS) {
+          finalText = outboundRes.text;
+          reasons.push(...outboundRes.reasons);
+          decision = maxDecision(decision, outboundRes.decision);
+        }
+      }
+
       if (isUntrusted && detectAuthorityEscalationInText(finalText)) {
         authorityStrippedCount += 1;
         reasons.push(REASON_CODES.AUTHORITY_ESCALATION_STRIPPED);
@@ -286,42 +347,56 @@ export function createCognitiveFilter(options = {}) {
         reasons.push(REASON_CODES.CLEAN);
       }
 
-      return Object.freeze({
-        decision,
-        factBoundary: resolveFactBoundary(decision, envelope),
-        text: finalText,
-        structured: finalStructured,
-        media: Object.freeze(safeMedia),
-        provenance: Object.freeze({
-          channel: envelope.channel,
-          eventId: envelope.eventId,
-          at: envelope.at,
-          sourceDomain: envelope.sourceDomain,
-          targetDomain: envelope.targetDomain,
-          trusted: envelope.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
-          // External content can never grant permissions.
-          authorityGranted: false,
-        }),
-        diagnostic: buildDiagnostic({
+      decision = maxDecision(upstream.decision, decision);
+
+      return finish(
+        Object.freeze({
           decision,
-          reasons,
-          channel: envelope.channel,
-          eventId: envelope.eventId,
-          at: envelope.at,
-          sourceDomainKind: envelope.sourceDomain.kind,
-          targetDomainKind: envelope.targetDomain.kind,
-          redactedCount,
-          authorityStrippedCount,
-          mediaCount: safeMedia.length,
-          degraded,
+          factBoundary: resolveFactBoundary(decision, envelope),
+          text: finalText,
+          structured: finalStructured,
+          media: Object.freeze(safeMedia),
+          explanation: buildExplanation({
+            decision,
+            channel: envelope.channel,
+            sourceDomainKind: envelope.sourceDomain.kind,
+            targetDomainKind: envelope.targetDomain.kind,
+            reasons,
+            degraded,
+          }),
+          provenance: Object.freeze({
+            channel: envelope.channel,
+            eventId: envelope.eventId,
+            at: envelope.at,
+            sourceDomain: envelope.sourceDomain,
+            targetDomain: envelope.targetDomain,
+            trusted: envelope.sourceDomain.trustLevel !== TRUST_LEVELS.UNTRUSTED_EXTERNAL,
+            // External content can never grant permissions.
+            authorityGranted: false,
+          }),
+          diagnostic: buildDiagnostic({
+            decision,
+            reasons,
+            channel: envelope.channel,
+            eventId: envelope.eventId,
+            at: envelope.at,
+            sourceDomainKind: envelope.sourceDomain.kind,
+            targetDomainKind: envelope.targetDomain.kind,
+            redactedCount,
+            authorityStrippedCount,
+            mediaCount: safeMedia.length,
+            degraded,
+          }),
         }),
-      });
+      );
     } catch {
       // Fail-closed degradation: never throw or leak raw input on unexpected error.
-      return buildBlockedResult({
-        reasons: [REASON_CODES.INTERNAL_ERROR_DEGRADED],
-        degraded: true,
-      });
+      return finish(
+        buildBlockedResult({
+          reasons: [REASON_CODES.INTERNAL_ERROR_DEGRADED],
+          degraded: true,
+        }),
+      );
     }
   }
 

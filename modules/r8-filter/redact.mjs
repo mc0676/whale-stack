@@ -259,10 +259,14 @@ export function redactCrossParts(parts, { redactPii = false } = {}) {
   return { texts: out, redactedCount: totalRedacted };
 }
 
+const IDENTIFIABLE_ID_RE =
+  /\b(?:evt|sess|dom|subj|actor|qq|user|group|private)[_-][a-zA-Z0-9_.:-]+\b/gi;
+
 export function buildAbstractHint(envelope, customHint = null) {
   const base = `[abstract:${envelope.sourceDomain.kind}:${envelope.channel}]`;
   if (typeof customHint === 'string' && customHint.trim().length > 0) {
-    const cleaned = redactText(customHint.trim(), { redactPii: true }).text;
+    const cleaned = redactText(customHint.trim(), { redactPii: true })
+      .text.replace(IDENTIFIABLE_ID_RE, '[id]');
     const maxExtra = Math.max(0, 240 - base.length - 1);
     return `${base} ${cleaned.slice(0, maxExtra)}`;
   }

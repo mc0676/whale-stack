@@ -16,6 +16,7 @@ import {
   normalizeMediaDescriptions,
   normalizePermissionScope,
 } from './contract.mjs';
+import { buildExplanation, extractUpstreamState, maxDecision } from './policy.mjs';
 import {
   buildAbstractHint,
   redactCrossParts,
@@ -36,6 +37,14 @@ const PLATFORM_DEFAULT_CHANNEL = Object.freeze({
   web: CHANNELS.INPUT,
   tool_result: CHANNELS.TOOL_RESULT,
 });
+
+function isDegradedReason(reason) {
+  return (
+    reason === REASON_CODES.INVALID_CONTRACT_DEGRADED ||
+    reason === REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED ||
+    reason === REASON_CODES.INTERNAL_ERROR_DEGRADED
+  );
+}
 
 function buildAdapterBlocked({
   reasons,
@@ -114,6 +123,7 @@ function validateTrustedContext(ctx) {
     sourceDomain,
     targetDomain,
     permissionScope,
+    upstream: ctx.upstream,
   });
 }
 
@@ -251,6 +261,20 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
       });
     }
 
+    const upstream = extractUpstreamState(ctx.upstream);
+    if (!upstream.valid || upstream.decision === DECISIONS.BLOCK) {
+      return buildAdapterBlocked({
+        reasons: upstream.reasons.length > 0 ? upstream.reasons : [REASON_CODES.INVALID_CONTRACT_DEGRADED],
+        platform: ctx.platform,
+        channel: ctx.channel,
+        eventId: ctx.eventId,
+        at: ctx.at,
+        sourceDomain: ctx.sourceDomain,
+        targetDomain: ctx.targetDomain,
+        degraded: !upstream.valid,
+      });
+    }
+
     if (!isPlainObject(rawPayload) || hasUnsafePropertyDescriptor(rawPayload)) {
       return buildAdapterBlocked({
         reasons: [REASON_CODES.INVALID_CONTRACT_DEGRADED],
@@ -298,7 +322,7 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
       });
     }
 
-    if (privacy.action === 'abstract') {
+    if (privacy.action === 'abstract' || upstream.decision === DECISIONS.ABSTRACT) {
       const rawHint = typeof rawPayload.abstractHint === 'string' ? rawPayload.abstractHint : null;
       if (rawHint && (hasUnsafeControlChars(rawHint) || detectInstructionInjection(rawHint).detected)) {
         return buildAdapterBlocked({
@@ -311,10 +335,13 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
           targetDomain: ctx.targetDomain,
         });
       }
-      const hint = buildAbstractHint(
-        { sourceDomain: ctx.sourceDomain, channel: ctx.channel },
-        rawHint,
-      );
+      const hint =
+        upstream.abstractText ??
+        buildAbstractHint({ sourceDomain: ctx.sourceDomain, channel: ctx.channel }, rawHint);
+      const absReasons =
+        upstream.reasons.length > 0
+          ? upstream.reasons
+          : [REASON_CODES.PRIVACY_CROSS_DOMAIN_ABSTRACTED];
       return Object.freeze({
         decision: DECISIONS.ABSTRACT,
         factBoundary: FACT_BOUNDARIES.ABSTRACTED_SIGNAL,
@@ -324,6 +351,13 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
         quote: null,
         media: Object.freeze([]),
         structured: null,
+        explanation: buildExplanation({
+          decision: DECISIONS.ABSTRACT,
+          channel: ctx.channel,
+          sourceDomainKind: ctx.sourceDomain.kind,
+          targetDomainKind: ctx.targetDomain.kind,
+          reasons: absReasons,
+        }),
         provenance: Object.freeze({
           platform: ctx.platform,
           channel: ctx.channel,
@@ -337,7 +371,7 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
         diagnostic: Object.freeze({
           ruleVersion: LIMITS.RULE_VERSION,
           decision: DECISIONS.ABSTRACT,
-          reasons: Object.freeze([REASON_CODES.PRIVACY_CROSS_DOMAIN_ABSTRACTED]),
+          reasons: Object.freeze(absReasons),
           platform: ctx.platform,
           channel: ctx.channel,
           eventId: ctx.eventId,
@@ -350,8 +384,8 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
     }
 
     const redactPii = privacy.crossDomain || ctx.channel === CHANNELS.OUTPUT;
-    const reasons = [];
-    let decision = DECISIONS.PASS;
+    const reasons = [...upstream.reasons];
+    let decision = upstream.decision;
     let redactedCount = 0;
     let authorityStrippedCount = 0;
 
@@ -368,7 +402,7 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
           at: ctx.at,
           sourceDomain: ctx.sourceDomain,
           targetDomain: ctx.targetDomain,
-          degraded: textCheck.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+          degraded: isDegradedReason(textCheck.reason),
         });
       }
       finalText = textCheck.text;
@@ -397,7 +431,7 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
           at: ctx.at,
           sourceDomain: ctx.sourceDomain,
           targetDomain: ctx.targetDomain,
-          degraded: qCheck.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+          degraded: isDegradedReason(qCheck.reason),
         });
       }
       finalQuote = qCheck.quote;
@@ -454,7 +488,7 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
               at: ctx.at,
               sourceDomain: ctx.sourceDomain,
               targetDomain: ctx.targetDomain,
-              degraded: segCheck.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+              degraded: isDegradedReason(segCheck.reason),
             });
           }
           if (segCheck.redactedCount > 0) {
@@ -479,7 +513,7 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
               at: ctx.at,
               sourceDomain: ctx.sourceDomain,
               targetDomain: ctx.targetDomain,
-              degraded: segQuote.reason !== REASON_CODES.INSTRUCTION_INJECTION_DETECTED,
+              degraded: isDegradedReason(segQuote.reason),
             });
           }
           if (segQuote.redactedCount > 0) {
@@ -703,6 +737,8 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
       reasons.push(REASON_CODES.CLEAN);
     }
 
+    decision = maxDecision(upstream.decision, decision);
+
     const factBoundary =
       ctx.sourceDomain.trustLevel === TRUST_LEVELS.UNTRUSTED_EXTERNAL
         ? FACT_BOUNDARIES.EXTERNAL_CLAIM
@@ -717,6 +753,14 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
       quote: finalQuote,
       media: Object.freeze(safeMedia),
       structured: finalStructured,
+      explanation: buildExplanation({
+        decision,
+        channel: ctx.channel,
+        sourceDomainKind: ctx.sourceDomain.kind,
+        targetDomainKind: ctx.targetDomain.kind,
+        reasons,
+        degraded,
+      }),
       provenance: Object.freeze({
         platform: ctx.platform,
         channel: ctx.channel,

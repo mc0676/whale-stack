@@ -241,6 +241,7 @@ export function validateEnvelope(input) {
       structured: input.structured,
       media,
       abstractHint: typeof input.abstractHint === 'string' ? input.abstractHint : null,
+      upstream: input.upstream,
     }),
   };
 }

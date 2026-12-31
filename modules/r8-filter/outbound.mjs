@@ -1,5 +1,6 @@
 import { DECISIONS, LIMITS, REASON_CODES } from './constants.mjs';
 import { hasUnsafeControlChars, isPlainObject, isSafeToken } from './contract.mjs';
+import { buildExplanation, extractUpstreamState, maxDecision } from './policy.mjs';
 import { redactText } from './redact.mjs';
 
 const INTROSPECTION_TAGS = [
@@ -256,6 +257,31 @@ export function guardOutbound(input, options = {}) {
   const redactPii = options.redactPii !== false;
 
   try {
+    const upstream = extractUpstreamState(
+      isPlainObject(input) ? input.upstream : undefined,
+    );
+    if (!upstream.valid || upstream.decision === DECISIONS.BLOCK) {
+      const reasons = upstream.reasons.length > 0 ? upstream.reasons : [REASON_CODES.INVALID_CONTRACT_DEGRADED];
+      return Object.freeze({
+        decision: DECISIONS.BLOCK,
+        text: '[BLOCKED_BY_R8_FILTER]',
+        parts: Object.freeze([]),
+        reasons: Object.freeze(reasons),
+        explanation: buildExplanation({ decision: DECISIONS.BLOCK, channel: 'output', reasons, degraded: !upstream.valid }),
+      });
+    }
+    if (upstream.decision === DECISIONS.ABSTRACT) {
+      const absText = upstream.abstractText ?? '[abstract:output:upstream_signal]';
+      const reasons = upstream.reasons.length > 0 ? upstream.reasons : [REASON_CODES.PRIVACY_CROSS_DOMAIN_ABSTRACTED];
+      return Object.freeze({
+        decision: DECISIONS.ABSTRACT,
+        text: absText,
+        parts: Object.freeze([absText]),
+        reasons: Object.freeze(reasons),
+        explanation: buildExplanation({ decision: DECISIONS.ABSTRACT, channel: 'output', reasons }),
+      });
+    }
+
     const isMultiPart = isPlainObject(input) && Array.isArray(input.parts);
     const parts = isMultiPart
       ? input.parts
@@ -302,15 +328,26 @@ export function guardOutbound(input, options = {}) {
         ? [finalText]
         : []
       : [...parts];
-    const decision = finalResult.modified ? DECISIONS.REDACT : DECISIONS.PASS;
+    const decision = maxDecision(
+      upstream.decision,
+      finalResult.modified ? DECISIONS.REDACT : DECISIONS.PASS,
+    );
+    const reasons = [
+      ...upstream.reasons,
+      ...(finalResult.modified ? [REASON_CODES.SENSITIVE_FIELD_REDACTED] : []),
+    ];
+    if (reasons.length === 0) reasons.push(REASON_CODES.CLEAN);
 
     return Object.freeze({
       decision,
       text: finalText,
       parts: Object.freeze(sanitizedParts),
-      reasons: Object.freeze([
-        finalResult.modified ? REASON_CODES.SENSITIVE_FIELD_REDACTED : REASON_CODES.CLEAN,
-      ]),
+      reasons: Object.freeze([...new Set(reasons)]),
+      explanation: buildExplanation({
+        decision,
+        channel: 'output',
+        reasons,
+      }),
     });
   } catch {
     return Object.freeze({
