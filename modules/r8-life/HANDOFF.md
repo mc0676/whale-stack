@@ -14,6 +14,7 @@ modules/r8-life/
 ├── session.mjs                 # createReviewedSession() 跨轮会话状态机（有效期、冷却、去重、预留、撤权、快照）
 ├── lifecycle.mjs               # createShadowLifecycle() 统一生命周期入口（长期兴趣衰减、反馈、私聊分享门控、执行前复核）与 7 天演练
 ├── longterm-sim.mjs            # runLongTermSimulation() 30 天虚拟时钟多主体跨日断电回放
+├── adapter.mjs                 # createLifeAdapter() 无副作用适配层（默认关闭灰度、nextWakeAt、预算/DND/暂停适配）与 dry-run
 ├── state.mjs                   # 纯内存状态、兴趣衰减、去重表、冷却表与 JSON 快照导出/恢复
 ├── planner.mjs                 # createLifePlanner() 决策引擎（打断恢复、预算门控、兴趣变化、只出建议）
 ├── test/
@@ -24,7 +25,8 @@ modules/r8-life/
 │   ├── session-fuzz.test.mjs   # 篡改快照原子拒绝、内存上限、过期不重复扣款及随机状态机重启对比测试
 │   ├── lifecycle.test.mjs      # 撤回证据/切换会话/三层预算失效取消预留、反例与 7 天影子演练测试
 │   ├── longterm.test.mjs       # 长期兴趣衰减、用户反馈/新证据重开、私聊分享门控与精力/分区隔离测试
-│   └── property.test.mjs       # 30 天断电回放与独立基准模型/性质测试（时钟跳变、缓存有界、不变量）
+│   ├── property.test.mjs       # 30 天断电回放与独立基准模型/性质测试（时钟跳变、缓存有界、不变量）
+│   └── adapter.test.mjs        # 工程可用性适配层测试（默认关闭、DND 时区边界、nextWakeAt、暂停撤权、并发、dry-run）
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -61,15 +63,32 @@ modules/r8-life/
 - 所有决策固定携带 `sideEffects: false`、`executeSend: false`、`backgroundTaskStarted: false`。
 - 优先级：正在交流的用户（打断当前自主任务保存为 `interrupted`） > 低精力休息（`rest`） > 恢复被打断任务（`resumed: true`） > 队列任务 > 高兴趣私下分享建议 / 自主学习 > 约束延后（`defer`） > 允许无计划（`idle`, `hasPlan: false, plan: null`）。
 
-## 3. 离线验收结果与可复跑数据
+## 3. 工程接入差距表与默认关闭灰度设计
+
+### 接入差距表
+| 现有公开契约 | 现有口径 | 接入差距 | `r8-life` 适配层处理（`adapter.mjs`） |
+| --- | --- | --- | --- |
+| 预算（`contracts/budget.example.json`） | `autonomous.micro_cny`、`chatReserve.micro_cny` | 缺单次上限与在途预留持有 | `adaptBudgetContract()` 映射为三层预算，预留从 `autonomous.micro_cny` 扣除，不触碰 `chatReserve`；耗尽返回 `defer` + `nextWakeAt: null` |
+| B 站只读浏览（`modules/bili-adapter/index.mjs`） | `createBiliAdapter` 仅回合内 `effect: 'read'` 工具执行 | 无离线抽象阅读建议与 `nextWakeAt` | 仅输出 `kind: 'abstract_read_suggestion'`、`allowedEffects: ['read']`、`willExecute: false`，不调用真实工具 |
+| 活动信号与勿扰/提醒（`social` / `private-windows`） | 主人私聊活跃、`UTC+8` 跨日、轮询式提醒 | 缺统一 `globalLurk`、时区化 `dnd`、手动暂停与事件驱动 `nextWakeAt` | `createLifeAdapter` 统一响应 `globalLurk`、`dnd`（支持任意 `timezoneOffsetMinutes`）、`manualPaused`/`revoke`（立即作废排队与在途提议并释放预留），无活动返回 `nextWakeAt: null` |
+
+### 默认关闭的灰度设计
+1. **默认关闭**：`createLifeAdapter({ enabled: false })` 默认关闭；未显式开启时 `evaluate()` 固定返回 `enabled: false, reason: 'feature_disabled', nextWakeAt: null, willExecute: false`。
+2. **只读灰度**：开启后仅输出抽象阅读建议（`allowedEffects: ['read']`），`reverifyAndConfirm()` 仍受 `enabled && !manualPaused && !globalLurk` 门控。
+3. **随时回退**：`setEnabled(false)` 或 `setManualPaused(true, { now })` 立即阻断新建议并释放全部未确认预留。
+
+## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **41/41 通过**（0 失败，0 跳过）
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **47/47 通过**（0 失败，0 跳过）
+- 端到端 dry-run 可复跑命令：
+  `node -e "import('./modules/r8-life/index.mjs').then(m => console.log(JSON.stringify(m.runAdapterDryRun(), null, 2)))"`
+  - 实测输出：`{ "darkLaunchBlocked": true, "pauseInvalidatedReserved": true, "allSuggestionsReadOnly": true, "allNonExecuting": true, "finalReservedMicroCny": 0 }`
 - 30 天多主体跨日断电回放可复跑命令：
   `node -e "import('./modules/r8-life/index.mjs').then(m => console.log(JSON.stringify(m.runLongTermSimulation({ days: 30 }), null, 2)))"`
   - 实测输出（720 ticks，9 次断电重启）：`repeatRate: 0`、`userInterrupts: 60`、`idleOverhead: 0.5153`、`budgetImpact: { initialCumulativeMicroCny: 50000, spentMicroCny: 18000, remainingCumulativeMicroCny: 32000, finalReservedMicroCny: 0 }`、`actionCounts: { respond_user: 60, rest: 210, continue_study: 75, suggest_private_share: 0, defer: 4, idle: 371 }`。
 
-## 4. 未覆盖项与剩余风险
+## 5. 未覆盖项与剩余风险
 
 - **未覆盖项**：尚未接入真实主线调度器、真实预算账本（`contracts/budget.example.json` 运行时实例）或真实发送确认流；未在真实服务器环境联调（由 Codex 负责联合验收）。
 - **剩余风险**：

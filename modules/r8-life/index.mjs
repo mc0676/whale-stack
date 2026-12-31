@@ -41,6 +41,12 @@ export {
 } from './longterm-sim.mjs';
 
 export {
+  adaptBudgetContract,
+  createLifeAdapter,
+  runAdapterDryRun,
+} from './adapter.mjs';
+
+export {
   canPrivateShareWithScope,
   canStudyWithScope,
   normalizePermissionScope,
