@@ -41,12 +41,10 @@ function loadJson(file, fallback) {
 }
 
 function saveJson(file, value) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', 'utf8');
-  } catch (err) {
-    console.warn(`[whale-qzone] state write failed: ${err.message}`);
-  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, file);
 }
 
 function readGatewayToken() {
@@ -82,7 +80,8 @@ export function computeLogicalDay(nowMs = Date.now()) {
 
 export function shouldTriggerQzone(info, cfg, plan = {}) {
   if (!cfg || cfg.enabled === false) return false;
-  if (Number(plan?.firedDayKey) === info.dayKey) return false;
+  if (Number(plan?.firedDayKey) === info.dayKey &&
+      !(plan.status === 'rejected' && plan.attempts < 3 && info.nowMs >= plan.retryAt)) return false;
   const th = Math.max(0, Math.min(23, Number(cfg.triggerHour ?? 3)));
   const tm = Math.max(0, Math.min(54, Number(cfg.triggerMinute ?? 0)));
   return info.cstHour === th && info.cstMinute >= tm && info.cstMinute < 55;
@@ -119,7 +118,7 @@ export async function runQzoneTick(ctx, {
     return { status: 'no-controller' };
   }
   const info = computeLogicalDay(nowMs);
-  if (!shouldTriggerQzone(info, cfg, plan)) {
+  if (!shouldTriggerQzone({ ...info, nowMs }, cfg, plan)) {
     return { status: 'not-due', dayKey: info.dayKey };
   }
 
@@ -154,13 +153,20 @@ export async function runQzoneTick(ctx, {
   let createdSession = null;
   if (typeof ctx.sessionController.create === 'function') {
     try {
-      const created = await ctx.sessionController.create({ id: sid, cwd: homeDir });
-      createdSession = created?.session || created || null;
+      const created = await ctx.sessionController.create({ sessionId: sid, cwd: homeDir });
+      const actual = created?.sessionId ?? created?.session?.id ?? created?.id;
+      // Archived or non-reusable windows can cause DSH to mint a different ID.
+      if (actual !== sid) {
+        savePlan({ firedDayKey: info.dayKey, date: info.dateCompact, status: 'session-mismatch', at: nowMs });
+        logger.warn?.('[whale-qzone] daily session identity unconfirmed');
+        return { status: 'session-mismatch', dayKey: info.dayKey };
+      }
+      createdSession = created?.session ?? (created?.id === sid ? created : null);
     } catch (err) {
       const msg = String(err?.message || '');
-      if (!/exist|duplicate|already/i.test(msg)) {
-        logger.warn?.(`[whale-qzone] session create failed (${sid}): ${msg}`);
-        return { status: 'create-error', error: msg };
+      if (!/already exists|duplicate session/i.test(msg) || ctx.sessions?.get?.(sid)?.id !== sid) {
+        logger.warn?.('[whale-qzone] session create failed');
+        return { status: 'create-error' };
       }
     }
   }
@@ -176,23 +182,37 @@ export async function runQzoneTick(ctx, {
     logger.warn?.(`[whale-qzone] title rename skipped (${sid}): ${err.message}`);
   }
 
-  const nextPlan = { firedDayKey: info.dayKey, date: info.dateCompact, sessionId: sid, title: titleText, status: 'firing', at: nowMs };
+  const nextPlan = { firedDayKey: info.dayKey, date: info.dateCompact, sessionId: sid, title: titleText, status: 'firing', at: nowMs,
+    attempts: Number(plan.firedDayKey) === info.dayKey ? Number(plan.attempts) + 1 : 1 };
   savePlan(nextPlan);
+  const controller = new AbortController();
+  let timer;
+  let status = 'prompt-unknown';
   try {
-    await ctx.sessionController.prompt({
-      requestId: `whale-qzone-${info.dateCompact}-${nowMs}`,
-      sessionId: sid,
-      mode: 'queue',
-      content: [{ type: 'text', text: buildQzonePrompt(stream, cfg) }],
-    }, new AbortController().signal);
-    savePlan({ ...nextPlan, status: 'fired' });
-    logger.log?.(`[whale-qzone] prompted ${sid} (title=${titleText}, msgs=${stream.messageCount}, digests=${stream.digestCount})`);
-    return { status: 'fired', sessionId: sid, title: titleText, dayKey: info.dayKey };
-  } catch (err) {
-    logger.warn?.(`[whale-qzone] prompt failed (${sid}): ${err.message}`);
-    savePlan({ ...nextPlan, status: 'prompt-error', error: err.message });
-    return { status: 'prompt-error', error: err.message };
+    const result = await Promise.race([
+      ctx.sessionController.prompt({
+        requestId: sid, sessionId: sid, mode: 'queue',
+        content: [{ type: 'text', text: buildQzonePrompt(stream, cfg) }],
+      }, controller.signal),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => { reject(new Error('deadline')); controller.abort(); }, 60000);
+      }),
+    ]);
+    // Retry only definite non-acceptance, never a policy block or an uncertain dispatch.
+    if (result?.blocked || ['blocked', 'denied'].includes(result?.status)) status = 'blocked';
+    else if (result === false || result?.accepted === false) status = 'rejected';
+    else if (result === true || result?.accepted === true || (result?.ok === true && !result.error)) status = 'fired';
+  } catch {
+    logger.warn?.('[whale-qzone] dispatch unconfirmed');
+  } finally {
+    clearTimeout(timer);
   }
+  if (status === 'rejected' && nextPlan.attempts < 3) {
+    nextPlan.retryAt = nowMs + (nextPlan.attempts === 1 ? 120000 : 300000);
+  }
+  savePlan({ ...nextPlan, status });
+  logger.log?.('[whale-qzone] ' + status + ' ' + sid);
+  return { status, sessionId: sid, title: titleText, dayKey: info.dayKey };
 }
 
 export function apply(ctx) {

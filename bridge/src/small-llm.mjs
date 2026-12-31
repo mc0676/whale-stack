@@ -30,7 +30,7 @@ export class SmallLlmClient {
     this.runner = runner;
     this.env = env;
     this.defaultTimeoutMs = defaultTimeoutMs;
-    this.limits = {};
+    this.limits = Object.create(null);
     for (const [k, def] of Object.entries(DEFAULT_ORIGIN_LIMITS)) {
       this.limits[k] = { ...def, ...(limits[k] || {}) };
     }
@@ -45,7 +45,7 @@ export class SmallLlmClient {
     return this.limits[origin] || this.limits.unknown || DEFAULT_ORIGIN_LIMITS.unknown;
   }
 
-  _ensureState(origin, nowMs) {
+  _rollDay(nowMs) {
     const day = calendarDayKey(Math.floor(nowMs / 1000));
     if (day !== this.lastDay) {
       this.lastDay = day;
@@ -55,6 +55,10 @@ export class SmallLlmClient {
         st.skippedCircuit = 0;
       }
     }
+  }
+
+  _ensureState(origin, nowMs) {
+    this._rollDay(nowMs);
     let st = this.stateByOrigin.get(origin);
     if (!st) {
       st = {
@@ -84,7 +88,8 @@ export class SmallLlmClient {
     const opts = typeof optsOrTurnId === 'string'
       ? { origin: 'unknown', turnId: optsOrTurnId }
       : (optsOrTurnId || {});
-    const origin = String(opts.origin || 'unknown').trim() || 'unknown';
+    const key = String(opts.origin || '').trim();
+    const origin = Object.hasOwn(this.limits, key) ? key : 'unknown';
     const turnId = String(opts.turnId || '');
     const nowMs = this.now();
     const lim = this._limitFor(origin);
@@ -102,7 +107,7 @@ export class SmallLlmClient {
     }
 
     const cappedMaxTokens = Number.isFinite(lim.maxTokens) && lim.maxTokens > 0
-      ? Math.min(Number(input?.maxTokens) || lim.maxTokens, lim.maxTokens)
+      ? Math.max(1, Math.floor(Math.min(Number(input?.maxTokens) || lim.maxTokens, lim.maxTokens)))
       : input?.maxTokens;
     const payload = cappedMaxTokens !== undefined
       ? { ...input, maxTokens: cappedMaxTokens }
@@ -205,6 +210,7 @@ export class SmallLlmClient {
   }
 
   stats(nowMs = this.now()) {
+    this._rollDay(nowMs);
     const out = {};
     for (const [origin, st] of this.stateByOrigin.entries()) {
       out[origin] = {

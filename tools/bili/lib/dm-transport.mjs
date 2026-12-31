@@ -110,6 +110,26 @@ export function createBiliWebImTransport({
   const effTimeout = Math.max(500, Number(timeoutMs) || 8000);
   const transportKind = 'bili-web-im';
 
+  // fetch() resolves at the headers. Bound the response body with the same
+  // deadline, even for a transport shim that does not honor AbortSignal.
+  async function requestJson(url, options) {
+    const controller = new AbortController();
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(Object.assign(new Error('response deadline exceeded'), { name: 'TimeoutError' }));
+        controller.abort();
+      }, effTimeout);
+    });
+    try {
+      const res = await Promise.race([fetchImpl(url, { ...options, signal: controller.signal }), deadline]);
+      const json = res?.ok ? await Promise.race([res.json(), deadline]) : null;
+      return { res, json };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function sendText({ accountMid, targetMid, text, idempotencyKey = '' } = {}) {
     const acc = String(accountMid ?? '').trim();
     const dst = String(targetMid ?? '').trim();
@@ -143,28 +163,22 @@ export function createBiliWebImTransport({
       csrf: cred.biliJct,
     });
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), effTimeout);
-    timer.unref?.();
-    let res;
+    let res, json;
     try {
-      res = await fetchImpl(SEND_MSG_URL, {
+      ({ res, json } = await requestJson(SEND_MSG_URL, {
         method: 'POST',
         headers: {
           ...buildHeaders(cred),
           'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
         },
         body: params.toString(),
-        signal: controller.signal,
-      });
+      }));
     } catch (err) {
       return {
         status: 'unknown',
         errorCode: isAbortLikeError(err) ? BILI_ERROR_CODES.TRANSPORT_TIMEOUT : BILI_ERROR_CODES.TRANSPORT_NETWORK_UNCERTAIN,
         transportKind,
       };
-    } finally {
-      clearTimeout(timer);
     }
 
     if (!res) {
@@ -183,12 +197,6 @@ export function createBiliWebImTransport({
       return { status: 'failed', errorCode: BILI_ERROR_CODES.BILI_API_REJECTED, transportKind };
     }
 
-    let json = null;
-    try {
-      json = await res.json();
-    } catch {
-      return { status: 'unknown', errorCode: BILI_ERROR_CODES.TRANSPORT_NETWORK_UNCERTAIN, transportKind };
-    }
     if (!json || typeof json !== 'object') {
       return { status: 'unknown', errorCode: BILI_ERROR_CODES.TRANSPORT_NETWORK_UNCERTAIN, transportKind };
     }
@@ -220,24 +228,18 @@ export function createBiliWebImTransport({
     }
 
     const url = `${FETCH_MSGS_URL}?talker_id=${encodeURIComponent(dst)}&session_type=1&size=30&build=0&mobi_app=web`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), effTimeout);
-    timer.unref?.();
-    let res;
+    let res, body;
     try {
-      res = await fetchImpl(url, {
+      ({ res, json: body } = await requestJson(url, {
         method: 'GET',
         headers: buildHeaders(cred),
-        signal: controller.signal,
-      });
+      }));
     } catch (err) {
       return {
         status: 'unknown',
         errorCode: isAbortLikeError(err) ? BILI_ERROR_CODES.TRANSPORT_TIMEOUT : BILI_ERROR_CODES.VERIFY_ERROR,
         transportKind,
       };
-    } finally {
-      clearTimeout(timer);
     }
 
     if (!res || !res.ok) {
@@ -250,12 +252,6 @@ export function createBiliWebImTransport({
       };
     }
 
-    let body = null;
-    try {
-      body = await res.json();
-    } catch {
-      return { status: 'unknown', errorCode: BILI_ERROR_CODES.VERIFY_ERROR, transportKind };
-    }
     if (!body || Number(body.code) !== 0 || !Array.isArray(body.data?.messages)) {
       return {
         status: 'unknown',
@@ -266,16 +262,22 @@ export function createBiliWebImTransport({
 
     const wantKey = String(msgKey ?? '').trim();
     const wantText = normalizeText(text);
-    const minTs = Number(sentAfterSec) > 0 ? Number(sentAfterSec) - 5 : 0;
-    const maxTs = Number(sentAfterSec) > 0 ? Number(sentAfterSec) + 300 : Number.MAX_SAFE_INTEGER;
+    const minTs = Number(sentAfterSec);
+    if (!wantKey && (!wantText || !Number.isSafeInteger(minTs) || minTs <= 0)) {
+      return { status: 'unknown', errorCode: BILI_ERROR_CODES.VERIFY_UNAVAILABLE, transportKind };
+    }
+    const maxTs = minTs + Math.min(300, Math.ceil(effTimeout / 1000));
+    let candidate;
 
     for (const raw of body.data.messages) {
       if (!raw || typeof raw !== 'object') continue;
       const senderUid = String(raw.sender_uid ?? raw.senderUid ?? '').trim();
+      const recipient = String(raw.receiver_id ?? raw.receiverId ?? '').trim();
+      if (recipient && recipient !== dst) continue;
       const rawKey = String(raw.msg_key ?? raw.msgKey ?? '').trim();
       const seqno = Number(raw.msg_seqno ?? raw.seqno ?? 0);
       const ts = Number(raw.timestamp ?? raw.ts ?? 0);
-      if (wantKey && rawKey && rawKey === wantKey && senderUid === acc) {
+      if (wantKey && rawKey && rawKey !== '0' && rawKey === wantKey && senderUid === acc) {
         return {
           status: 'confirmed',
           msgKey: rawKey,
@@ -285,8 +287,13 @@ export function createBiliWebImTransport({
       }
       if (!wantKey && senderUid === acc && wantText) {
         const msgText = normalizeText(parseDmContent(raw.content ?? raw.text ?? ''));
-        if (msgText === wantText && ts >= minTs && ts <= maxTs) {
-          return {
+        if (msgText === wantText && Number.isSafeInteger(ts) && ts >= minTs && ts <= maxTs) {
+          // The gateway rounds the send start down to a whole second. Text
+          // alone cannot prove which side of that boundary a message was on.
+          if (ts === minTs || !rawKey || rawKey === '0' || (candidate && candidate.msgKey !== rawKey)) {
+            return { status: 'unknown', errorCode: BILI_ERROR_CODES.VERIFY_ERROR, transportKind };
+          }
+          candidate = {
             status: 'confirmed',
             msgKey: rawKey,
             seqno: Number.isFinite(seqno) ? seqno : 0,
@@ -296,7 +303,7 @@ export function createBiliWebImTransport({
       }
     }
 
-    return { status: 'not_found', transportKind };
+    return candidate || { status: 'not_found', transportKind };
   }
 
   return { transportKind, sendText, verifyReceipt };

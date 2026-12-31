@@ -312,6 +312,7 @@ export function auditDeliveryRecords({
 
   // 临时内存索引：仅存活于本次调用内，用于归属与重复确认计数，绝不输出原始键
   const confirmedReplyKeys = new Set();
+  const replyKey = (channel, row, mid) => JSON.stringify([channel, row.chat ?? row.chatId ?? row.chat_id ?? '', mid]);
   const knownTraceKeys = new Set();
   const biliTurnHasReply = new Set();
   const seenReplyBase = new Map();
@@ -334,7 +335,7 @@ export function auditDeliveryRecords({
     if (Array.isArray(t.replyKeys)) {
       for (const rk of t.replyKeys) {
         if (typeof rk === 'string' && rk) {
-          confirmedReplyKeys.add(`${channel}\0${rk}`);
+          confirmedReplyKeys.add(replyKey(channel,t,rk));
           if (channel === 'bili' && traceKey) biliTurnHasReply.add(traceKey);
         }
       }
@@ -390,7 +391,7 @@ export function auditDeliveryRecords({
       deliveryAnomalies.unknownReceipts += 1;
       deliveryAnomalies.byChannel[channel] += 1;
     } else if (baseKey) {
-      const dedupKey = `${channel}\0${baseKey}`;
+      const dedupKey = replyKey(channel,m,baseKey);
       const count = (seenReplyBase.get(dedupKey) ?? 0) + 1;
       seenReplyBase.set(dedupKey, count);
       if (count > 1) {
@@ -623,7 +624,7 @@ export function auditSqliteReadOnly({
       const tables = tableSet(db);
       const from = Number.isSafeInteger(sinceMs) ? sinceMs : 0;
       const to = Number.isSafeInteger(untilMs) ? untilMs : Number.MAX_SAFE_INTEGER;
-      const fromSec = Math.floor(from / 1000);
+      const fromSec = Math.ceil(from / 1000);
       const toSec = Math.ceil(to / 1000);
 
       if (tables.has('console_turns')) {
@@ -642,6 +643,7 @@ export function auditSqliteReadOnly({
             : (healthId ? 0 : null);
           turns.push({
             traceKey: String(row.trace || ''),
+            chat: row.chat || parsed.chat || '',
             channel,
             at: Number(parsed.at) || Number(row.at) || 0,
             endedAt: Number.isSafeInteger(parsed.endedAt) ? parsed.endedAt : null,
@@ -672,7 +674,7 @@ export function auditSqliteReadOnly({
 
       if (tables.has('messages')) {
         const rows = db.prepare(
-          'SELECT chat_type, chat_id, message_id, ts, raw_text, text_summary FROM messages WHERE is_bot = 1 AND ts >= ? AND ts <= ? ORDER BY seq ASC',
+          'SELECT chat_type, chat_id, message_id, ts, raw_text, text_summary FROM messages WHERE is_bot = 1 AND ts >= ? AND ts < ? ORDER BY seq ASC',
         ).all(fromSec, toSec);
         for (const row of rows) {
           const channel = normalizeChannel(row.chat_type || row.chat_id);
@@ -682,6 +684,7 @@ export function auditSqliteReadOnly({
           messages.push({
             channel,
             midKey: typeof row.message_id === 'string' ? row.message_id : '',
+            chat: row.chat_id || '',
             ts: (Number(row.ts) || 0) * 1000,
             text,
           });

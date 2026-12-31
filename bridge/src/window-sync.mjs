@@ -1101,7 +1101,8 @@ export class WindowSync {
         'SELECT * FROM whale_window_state WHERE bot = ? AND identity = ? AND sid = ?'
       ).get(p.bot, p.identity, p.sid);
 
-      if (existing && Number(existing.generation) > p.generation) {
+      if (existing && (Number(existing.generation) > p.generation ||
+          (Number(existing.pending_compact) === 1 && Number(existing.generation) === p.generation))) {
         staleGeneration = true;
       } else {
         const isFirstAck = !existing || Number(existing.first_ack_at) === 0;

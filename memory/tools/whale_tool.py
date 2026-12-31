@@ -93,6 +93,24 @@ def current_day(db,scope,seq,qq,allowed,phrase='',mid=None):
             if phrase.casefold() in text.casefold() and allowed(scope,str(author),str(m),legacy) is True]
 
 
+def _unscoped_filter(db, actor=''):
+    """Raw fallbacks may only read unscoped facts. Identity is never inferred from text."""
+    cols={r[1] for r in db.execute('PRAGMA table_info(memories)')}
+    sql=''
+    params=[]
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_scoped'").fetchone():
+        sql+=" AND NOT EXISTS(SELECT 1 FROM whale_scoped WHERE legacy=memories.id)"
+    if 'source' in cols:
+        sql+=" AND lower(coalesce(source,'')) NOT LIKE 'chat:%'"
+    if actor:
+        if 'actor_qq' not in cols:
+            sql+=" AND 0"
+        else:
+            sql+=" AND CAST(actor_qq AS TEXT)=?"
+            params.append(actor)
+    return sql,params,cols
+
+
 def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
     if refs is None:
         refs={}
@@ -217,18 +235,21 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
         cursor=None
         if is_priv or is_bili:
             priv_uid=sender if is_bili else scope.split(':',1)[1]
+            revoked=''
+            if db.execute("SELECT 1 FROM g.sqlite_master WHERE name='whale_revoked'").fetchone():
+                revoked=" AND NOT EXISTS(SELECT 1 FROM g.whale_revoked x WHERE x.scope=r.chat_id AND x.mid=r.message_id)"
             rows_iter=db.execute("""SELECT r.seq,r.message_id,r.user_id,r.ts,r.raw_text,m.id
                 FROM whale_scoped s JOIN memories m ON s.legacy=m.id JOIN g.messages r
                 ON r.chat_id=s.scope AND r.seq=s.seq AND r.raw_text=m.content
                 WHERE s.scope=? AND r.chat_type='private' AND r.seq<? AND r.ts BETWEEN ? AND ?
                 AND m.source='chat:'||s.scope AND m.privacy IN (0,1) AND m.retired=0 AND m.is_active=1
                 AND r.is_bot=0 AND CAST(r.user_id AS TEXT)=? AND (?='' OR CAST(r.user_id AS TEXT)=?)
-                ORDER BY r.seq DESC""",(target_scope,offset or chat_seq,start,stamp[0],priv_uid,owner,owner))
+                """+revoked+" ORDER BY r.seq DESC",(target_scope,offset or chat_seq,start,stamp[0],priv_uid,owner,owner))
             for item in rows_iter:
                 n,m,author,at,raw,legacy=item
                 if not isinstance(raw,str) or not m or phrase.casefold() not in raw.casefold():
                     continue
-                if not is_bili and allowed(target_scope,str(author),str(m),legacy) is not True:
+                if allowed(target_scope,str(author),str(m),legacy) is not True:
                     continue
                 brief=[str(m),str(author),at,raw[:90]]
                 if size(encode({'rows':page+[brief],'next':n}))>budget:
@@ -240,11 +261,12 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
                 cursor=None
             # Also surface today/recent Bilibili privacy-pool memories in owner private & Bilibili sessions
             if (not offset or is_bili) and not owner:
+                exclusion,_,_=_unscoped_filter(db)
                 bili_rows=db.execute("""SELECT id, content, CAST(strftime('%s', created_at) AS INTEGER) ts
                     FROM memories WHERE lower(coalesce(source,'')) LIKE 'bili:%'
                     AND privacy=1 AND is_active=1 AND retired=0
                     AND CAST(strftime('%s', created_at) AS INTEGER) BETWEEN ? AND ?
-                    ORDER BY id DESC""",(start,stamp[0]))
+                    """+exclusion+" ORDER BY id DESC",(start,stamp[0]))
                 for bid,btxt,bts in bili_rows:
                     if not btxt or phrase.casefold() not in btxt.casefold():
                         continue
@@ -289,20 +311,17 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
                 FROM memories
                 WHERE privacy IN (0,1) AND is_active=1 AND retired=0
                   AND kind IN ('fact','preference','rule','note')"""
-            params=[]
+            exclusion,params,_=_unscoped_filter(db,actor)
+            sql+=exclusion
             if offset>0:
                 sql+=" AND id<?"
                 params.append(offset)
-            if _is_trusted_private(scope) and db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_scoped'").fetchone():
-                sql+=" AND NOT EXISTS(SELECT 1 FROM whale_scoped WHERE legacy=memories.id)"
             # Apply user filters before the result cap, including Unicode casefold.
             sql+=" ORDER BY id DESC"
             matched=[]
             for mid,dt,cnt,cxt in db.execute(sql,params):
                 hay=(cnt or '')+' '+(cxt or '')
                 if topic and topic.casefold() not in hay.casefold():
-                    continue
-                if actor and actor not in hay:
                     continue
                 matched.append((mid,dt,cnt))
                 if len(matched)>=60:
@@ -363,10 +382,7 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
         if actor and not re.fullmatch('[1-9][0-9]{3,19}',actor):
             return ''
         out=[]
-        exclusion=''
-        if _is_trusted_private(scope) and db.execute("SELECT 1 FROM sqlite_master WHERE name='whale_scoped'").fetchone():
-            exclusion=" AND NOT EXISTS(SELECT 1 FROM whale_scoped WHERE legacy=memories.id)"
-        mem_cols={r[1] for r in db.execute('PRAGMA table_info(memories)')}
+        exclusion,params,mem_cols=_unscoped_filter(db,actor)
         has_actor_qq='actor_qq' in mem_cols
         has_actor_nick='actor_nick' in mem_cols
         extra_cols=(", coalesce(actor_qq,'')" if has_actor_qq else ", ''")+(", coalesce(actor_nick,'')" if has_actor_nick else ", ''")
@@ -374,11 +390,9 @@ def action(db, context, args, budget, allowed, rehearsal=None,refs=None):
             FROM memories
             WHERE privacy IN (0,1) AND is_active=1 AND retired=0
               AND kind IN ('fact','preference','rule','note')
-            """+exclusion+" ORDER BY id DESC"):
+            """+exclusion+" ORDER BY id DESC",params):
             hay=(cnt or '')+' '+(cxt or '')+' '+str(aqq or '')+' '+str(anick or '')
             if phrase and phrase.casefold() not in hay.casefold():
-                continue
-            if actor and actor not in hay:
                 continue
             txt=(cnt or '').replace('\n',' ').strip()
             if size(txt)>120:

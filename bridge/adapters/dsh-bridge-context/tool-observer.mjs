@@ -15,7 +15,7 @@ export function observeTools(base,token,send=async body=>{
   if(!res.ok)throw Error('report unavailable');
   await res.body?.cancel();
 }){
-  const routing=new Map(),turns=new WeakMap();
+  const routing=new Map(),turns=new WeakMap(),ended=new WeakSet();
   let warned=false;
   const warn=()=>{if(!warned){warned=true;console.warn('[whale] tool observation unavailable')}};
   const trace=createToolTrace({allowedNames:OBSERVED_NAMES,timeoutMs:15*60000,onEmitError:warn,
@@ -29,13 +29,14 @@ export function observeTools(base,token,send=async body=>{
   const timer=setInterval(()=>trace.sweep(),60000);
   timer.unref();
   function event(info,e){
-    if(!info?.traceId || !e?.data || info.turn!==e.data.turn)return;
+    if(!info?.traceId || ended.has(info) || !e?.data || info.turn!==e.data.turn)return;
+    if(e.type!=='tool/call' && e.type!=='tool/result')return;
     const d=e.data;
     const raw=e.type==='tool/call'?d.callId:d.message?.toolCallId;
     if(typeof raw!=='string'||!raw||raw.length>512)return;
     let turn=turns.get(info);
+    if(!turn){turn={id:randomUUID(),seen:new Map(),pending:new Map(),early:new Map()};turns.set(info,turn)}
     if(e.type==='tool/call'){
-      if(!turn){turn={id:randomUUID(),seen:new Map(),pending:new Map()};turns.set(info,turn)}
       if(turn.seen.has(raw)||turn.seen.size>=1024)return;
       const id=randomUUID();
       const rawRetry=typeof d.retryOf==='string'&&d.retryOf.trim()?d.retryOf.trim():'';
@@ -44,10 +45,17 @@ export function observeTools(base,token,send=async body=>{
       turn.seen.set(raw,id);
       turn.pending.set(raw,id);
       routing.set(id,{traceId:info.traceId,pending:turn.pending,raw,retryOf});
+      if(turn.early.has(raw)){
+        const state=turn.early.get(raw);
+        turn.early.delete(raw);
+        trace.finish({id,state});
+      }
     }else if(e.type==='tool/result'){
       const id=turn?.pending.get(raw);
-      if(!id)return;
+      if(!id && (turn.seen.has(raw)||turn.early.has(raw)||turn.early.size>=1024))return;
       const state=d.error?classifyError(d.error):d.message.isError?'error':'ok';
+      // Out-of-order results retain only their terminal enum, never the tool payload.
+      if(!id){turn.early.set(raw,state);return}
       trace.finish({id,state});
     }
   }
@@ -75,6 +83,8 @@ export function observeTools(base,token,send=async body=>{
     Promise.resolve(send({traceId:info.traceId,checks})).catch(warn);
   }
   return {event,end(info,outcome,session){
+    if(!info || ended.has(info))return;
+    ended.add(info);
     const turn=turns.get(info);
     try{check(info,session,turn)}catch{warn()}
     if(!turn)return;

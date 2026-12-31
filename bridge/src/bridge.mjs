@@ -4286,6 +4286,12 @@ export function sanitizeOutboundLeak(message, { chatType = 'group' } = {}) {
   }
   const hasContentNonText = Array.isArray(next) && next.some((seg) => seg && !['text', 'reply'].includes(seg.type));
   const plain = outboundText(next).trim();
+  // A standalone transport tombstone must never be relayed as a reply.
+  const visible = plain.replace(/^(?:\[CQ:(?:reply|at),[^\]]+\]\s*)+/i, '').replace(/\s+/g, ' ');
+  if (/^\[the message was recalled by the sender\]$/i.test(visible)
+      && (!Array.isArray(next) || next.every(seg => ['text', 'reply', 'at'].includes(seg?.type)))) {
+    return { message: next, changed, drop: true, reason: 'recall_placeholder' };
+  }
   if (changed && !plain && !hasContentNonText) {
     return { message: next, changed: true, drop: true, reason: 'empty_after_think_strip' };
   }
