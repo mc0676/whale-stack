@@ -11,18 +11,18 @@
 | 文件 | 覆盖维度 | 说明 |
 |---|---|---|
 | `qa/r6-platform/helpers/fixtures.mjs` | 公共固件与网络守卫 | 匿名标量事件/资源/能力/动作构造器、`withNetworkGuard`（拦截意外真实出网）、`captureUnhandledRejections` |
-| `qa/r6-platform/helpers/mock-plugins.mjs` | 模拟服务与参考插件 | 完整离线三组插件（`dm` / `browse` / `social`）模拟实现、副作用探针、`createSpyServiceProxy`（供合入后离线探测真实插件） |
+| `qa/r6-platform/helpers/mock-plugins.mjs` | 模拟服务与参考插件 | 完整离线三组插件（`dm` / `browse` / `social`）模拟实现、副作用探针、`createOfflineDomainService`（普通对象替身，明确区分可调用服务方法与可选配置属性，不伪造 `quietAfterDays` 等配置键） |
 | `qa/r6-platform/test/01-protocol-and-compat.test.mjs` | 协议与接口兼容性 | 冻结公开导出面校验、`version === 1` 兼容矩阵、跨平台嵌入资源保留原提供方、深拷贝与深冻结防篡改、事件类型与空内容边界、64 段/120 字符标签/128 字符 token/UTF-8 65536B 与 16384B 限额、14 个保留路由/权限参数与标量类型校验 |
 | `qa/r6-platform/test/02-registry-and-host-lifecycle.test.mjs` | 注册表与宿主生命周期 | 首次 `begin()` 永久封缄（`close` 后不解封）、按场景发现、原子 `open`/`whale_open`（1–3 批与全成功/全失败）、`snapshot()` 数组防污染、`turn_in_use` 与旧句柄 `close()` 不误关新回合、每回合资源表（`remember`/幂等/`resource_conflict`/256 上限）、动作幂等与 128 上限（前置失败不占额度）、`host.dispose()` 并发中止在途请求 |
-| `qa/r6-platform/test/03-permission-isolation.test.mjs` | 权限隔离与动态复核 | `authorize` 三阶段（`list`/`open`/`execute`）上下文不可变审计、回合中动态撤权（宿主自动驱逐可见工具且复权后须重新 `whale_open`）、参数级拒绝、fail-closed（缺省/抛错/异步 Promise/真值非布尔全拒）、主人与陌生人并发回合工具/资源/关闭三隔离、`createBiliAdapter` 插件白名单/前缀/场景/效果/服务隔离与强制只读闸门 |
+| `qa/r6-platform/test/03-permission-isolation.test.mjs` | 权限隔离与动态复核 | `authorize` 三阶段（`list`/`open`/`execute`）上下文不可变审计、**按阶段隔离的三组撤权用例**（参数级拒绝→验证收回 `not_open`→重开复查执行权限；执行阶段撤权→验证零业务调用与收回→重开恢复；列表阶段撤权→宿主驱逐可见工具→复权仍须显式重开）、fail-closed（缺省/抛错/异步 Promise/真值非布尔全拒）、主人与陌生人并发回合三隔离、`createBiliAdapter` 插件白名单/前缀/场景/效果/服务隔离与强制只读闸门 |
 | `qa/r6-platform/test/04-anomaly-and-boundaries.test.mjs` | 异常与安全边界 | 非纯对象/`Object.create(null)`/`JSON.parse("__proto__")` 与权限字段注入拒收、入站同事件资源冲突与相同重复、`authorize` 重入 `close()` 绝不执行 handler、handler 异常后回合可恢复与关闭后 `remember()` 拒收、畸形调用入参及重复 `close`/`dispose` 幂等 |
 | `qa/r6-platform/test/05-bili-plugins-mock-e2e.test.mjs` | 三组插件离线模拟联调 | `browse -> watch` 跨工具资源引用接力与 `save` 拦截；`dm` 主人/访客并发归属隔离与零手发工具；`social` 通知/动态/主人互动判定与 `publish`/`delete` 硬拦截；`browse -> watch -> dm -> social` 连续切场景工具与引用零残留 |
-| `qa/r6-platform/test/06-real-modules-integration.test.mjs` | 合入后真实插件离线联调 | 自动探测 `modules/bili-adapter/{dm,browse,social}/index.mjs`；当前孤立分支缺失时显式 `skip`，合入后自动挂载真实 `install({register,service})` + 离线 `createSpyServiceProxy` + `withNetworkGuard` 验证命名空间、场景隔离、只读边界与三插件联合挂载零冲突 |
+| `qa/r6-platform/test/06-real-modules-integration.test.mjs` | 合入后真实插件离线联调 | 使用 `createOfflineDomainService` 普通对象替身验证方法/配置分离；自动探测 `modules/bili-adapter/{dm,browse,social}/index.mjs`（设 `R6_REQUIRE_PLUGINS=1` 时缺模块直接失败，不跳过）；验证三组最小工具（`bili.dm_recent`、`bili.browse_feed`、`bili.social_notifications`）真实加载、执行拒权零服务调用、重开后空参数 `{}` 真实执行并断言命中 `service.recent` / `service.feed` / `service.notifications`；保留 `social` 非法 `quietAfterDays` 拒绝测试（`invalid_quiet_days`）与三插件联合挂载零冲突测试 |
 | `qa/r6-platform/test/07-baseline-defect-probes.test.mjs` | 基线严格缺陷探针 | 不弱化断言，直接针对基线 `1098892` 的安全与健壮性缺陷断言应有契约（D1a、D1b、D2、D3a、D3b、D4a、D4b）；生产修复后自动转绿 |
 
 ---
 
-## 2. 实际测试命令与连续两次运行结果
+## 2. 实际测试命令与连续两次运行结果（一轮返工后）
 
 运行环境：Windows PowerShell 5.1，Node `v24.16.0`。
 
@@ -34,24 +34,35 @@ node --test qa/r6-platform/test/*.test.mjs
 
 | 轮次 | 总计 | 通过 | 失败 | 跳过 | 取消 | 退出码 | 说明 |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Run 1 | 39 | 28 | 7 | 4 | 0 | 1 | 7 项失败全部命中 `07-baseline-defect-probes.test.mjs`（基线真实缺陷）；4 项跳过为尚未合入的真实插件联调 |
-| Run 2 | 39 | 28 | 7 | 4 | 0 | 1 | 与 Run 1 完全一致，无抖动、无临时文件残留 |
+| Run 1 | 43 | 29 | 9 | 5 | 0 | 1 | 9 项失败 = `07` 基线缺陷探针 7 项 + `03` 执行/参数拒绝后收回工具契约 2 项（依赖 `registry` 保守收回实现，合入联调时转绿）；5 项跳过为孤立分支尚未合入的真实插件联调 |
+| Run 2 | 43 | 29 | 9 | 5 | 0 | 1 | 与 Run 1 完全一致，无抖动、无临时文件残留 |
 
-### 2.2 契约、模拟 E2E 与真实模块占位子集（`01`–`06`）
+### 2.2 `R6_REQUIRE_PLUGINS=1` 严格模式检查
 
 ```sh
-node --test qa/r6-platform/test/01-*.test.mjs qa/r6-platform/test/02-*.test.mjs qa/r6-platform/test/03-*.test.mjs qa/r6-platform/test/04-*.test.mjs qa/r6-platform/test/05-*.test.mjs qa/r6-platform/test/06-*.test.mjs
+R6_REQUIRE_PLUGINS=1 node --test qa/r6-platform/test/06-real-modules-integration.test.mjs
 ```
 
-- 结果：`32 tests -> 28 pass / 0 fail / 4 skip`（退出码 `0`，耗时 ~337 ms）。
+- 孤立分支结果：`6 tests -> 1 pass / 5 fail / 0 skip`（缺少真实插件目录时严格失败，绝不静默跳过）。
+- 联调组装 `dm` / `browse` / `social` 返工提交后预期：`6/6 pass, 0 skip`。
 
-### 2.3 既有冻结测试回归验证
+### 2.3 既有冻结测试与 `git diff --check`
 
 ```sh
 node --test modules/platform-core/test/protocol.test.mjs tools/bili/test/r6-receipt.test.mjs tools/bili/test/r5-bili-dm-transport.test.mjs tools/bili/test/scheduler.test.mjs
+git diff --check
 ```
 
-- 结果：`27 tests -> 27 pass / 0 fail / 0 skip`（退出码 `0`，耗时 ~705 ms）。
+- 既有冻结测试：`27 tests -> 27 pass / 0 fail / 0 skip`（退出码 `0`）。
+- `git diff --check`：退出码 `0`（无尾随空白与多余空行）。
+
+---
+
+## 2.4 一轮联合验收返工改动摘要（针对 `qa · 62b63cc`）
+
+1. **修复全函数 Proxy（对应验收项 115、116）**：移除会把 `quietAfterDays` 等可选配置键也返回为异步函数的 `createSpyServiceProxy`，替换为普通对象工厂 `createOfflineDomainService`，明确区分领域只读方法、写入陷阱与可选配置覆盖。
+2. **补齐三个最小工具真实调用断言与非法配置拒绝**：在 `06-real-modules-integration.test.mjs` 中为 `bili.dm_recent`、`bili.browse_feed`、`bili.social_notifications` 增加真实加载、执行拒权零服务调用、打开后空参数 `{}` 调用及 `service.recent` / `service.feed` / `service.notifications` 命中断言；保留 `social` 传入函数型 `quietAfterDays` 触发 `invalid_quiet_days` 的拒绝用例；支持 `R6_REQUIRE_PLUGINS=1` 禁止跳过。
+3. **撤权用例按阶段隔离（对应验收项 100）**：将 `03-permission-isolation.test.mjs` 原混写撤权用例拆分为三项独立用例——参数拒绝（验证 `forbidden` → 验证收回 `not_open` → `whale_open` 重开后复查执行权）、执行阶段撤权、列表阶段撤权；全部拒绝断言严格匹配错误码且断言业务 handler 零调用。
 
 ---
 
@@ -113,11 +124,11 @@ node --test modules/platform-core/test/protocol.test.mjs tools/bili/test/r6-rece
 合入 `feature/r6-core`、`feature/r6-registry`、`feature/r6-dm`、`feature/r6-browse`、`feature/r6-social` 后，无需修改测试代码，直接执行：
 
 ```sh
-# 1. 全量独立回归 + 真实三插件自动激活联调 + 缺陷修复核验
-node --test qa/r6-platform/test/*.test.mjs
+# 1. 全量独立回归 + 真实三插件自动激活联调 + 缺陷修复核验（禁止跳过）
+R6_REQUIRE_PLUGINS=1 node --test qa/r6-platform/test/*.test.mjs
 
-# 2. 单独复跑合入后的真实插件离线联调（此时 4 项 skip 应全部激活为 pass）
-node --test qa/r6-platform/test/06-real-modules-integration.test.mjs
+# 2. 单独复跑合入后的真实插件离线联调（6/6 应全绿，0 skip）
+R6_REQUIRE_PLUGINS=1 node --test qa/r6-platform/test/06-real-modules-integration.test.mjs
 
 # 3. 核验既有冻结测试未回归
 node --test modules/platform-core/test/protocol.test.mjs tools/bili/test/r6-receipt.test.mjs tools/bili/test/r5-bili-dm-transport.test.mjs tools/bili/test/scheduler.test.mjs
@@ -127,7 +138,7 @@ node --test modules/platform-core/test/protocol.test.mjs tools/bili/test/r6-rece
 
 ## 5. 未覆盖项
 
-1. **真实三组 B 站插件（`dm/`、`browse/`、`social/`）逻辑执行**：当前孤立分支 `feature/r6-qa` 不含上述目录（`06-real-modules-integration.test.mjs` 4 项显式 `skip`）；本分支已完成模拟服务全流程验证，真实模块的内部业务行为（视频核心复用、公开审核/限额实现、私信收发归属细节）须在合入后复跑 `06` 并结合各组单测验收。
+1. **真实三组 B 站插件（`dm/`、`browse/`、`social/`）逻辑执行**：当前孤立分支 `feature/r6-qa` 不含上述目录（默认模式下 `06-real-modules-integration.test.mjs` 5 项显式 `skip`，设 `R6_REQUIRE_PLUGINS=1` 时严格失败）；真实模块的内部业务行为须在合入后复跑 `06` 并结合各组单测验收。
 2. **线上真实 B 站网络/Cookie/真实发送**：按规则严格离线，未访问真实账号、线上接口或服务器环境。
 3. **DSH 运行时宿主联调**：本轮验证覆盖 `platform-core`、`bridge/adapters/platform-v1/host.mjs` 与 `modules/bili-adapter/index.mjs`；与真实 DSH `agent/inbox/claimed` 宿主循环的实机衔接不在本分支离线范围内。
 4. **Linux / WSL 环境复跑**：本次仅在 Windows PowerShell 5.1 + Node `v24.16.0` 验证，建议合入后在 Linux/WSL 复跑一次确认跨平台一致。

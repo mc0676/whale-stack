@@ -36,8 +36,7 @@ test('authorize receives exact phase, request, and immutable context across list
   turn.close();
 });
 
-test('dynamic mid-turn policy revocation evicts visible tools in host and blocks execution without invoking handler', async () => {
-  let allowList = true;
+test('parameter-level deny at execute phase reclaims opened tool before re-open and execute-policy recheck', async () => {
   let allowExecute = true;
   let handlerCalls = 0;
 
@@ -49,52 +48,135 @@ test('dynamic mid-turn policy revocation evicts visible tools in host and blocks
 
   const host = createHost(reg);
   const turn = host.start(makeEvent(), {
-    turnId: 'turn-revoke',
+    turnId: 'turn-param-deny',
     scene: 'watch',
     authorize(ctx) {
       if (ctx.phase === 'execute') return allowExecute && ctx.request.args.query !== 'blocked_word';
-      return allowList;
+      return true;
     },
   });
 
   turn.whale_open(['bili.browse_check']);
   assert.equal(turn.snapshot().tools.length, 1);
 
-  // Argument-level deny at execute phase
+  // 1. Argument-level deny at execute phase must reject with forbidden and make zero handler calls
   await assert.rejects(
     turn.call({ version: 1, id: 'a-blocked-arg', name: 'bili.browse_check', args: { query: 'blocked_word' } }),
     { code: 'forbidden' },
   );
   assert.equal(handlerCalls, 0);
 
-  // Execute-phase global revoke
+  // 2. Conservative reclamation: subsequent call without re-open must fail with not_open (zero handler calls)
+  await assert.rejects(
+    turn.call({ version: 1, id: 'a-after-reclaim', name: 'bili.browse_check', args: { query: 'ok' } }),
+    { code: 'not_open' },
+  );
+  assert.equal(handlerCalls, 0);
+
+  // 3. Re-open explicitly, then verify execute-phase policy is still enforced on the re-opened tool
+  turn.whale_open(['bili.browse_check']);
   allowExecute = false;
   await assert.rejects(
-    turn.call({ version: 1, id: 'a-exec-revoked', name: 'bili.browse_check', args: { query: 'ok' } }),
+    turn.call({ version: 1, id: 'a-exec-revoked-after-reopen', name: 'bili.browse_check', args: { query: 'ok' } }),
     { code: 'forbidden' },
   );
   assert.equal(handlerCalls, 0);
 
-  // List-phase revoke evicts opened tool from host visibility
+  // 4. Re-open once execute policy is restored -> succeeds
   allowExecute = true;
+  turn.whale_open(['bili.browse_check']);
+  assert.equal(await turn.call({ version: 1, id: 'a-restored', name: 'bili.browse_check', args: { query: 'ok' } }), 'executed');
+  assert.equal(handlerCalls, 1);
+
+  host.dispose();
+});
+
+test('execute-phase policy revocation blocks opened tool with zero handler calls and requires re-open', async () => {
+  let allowExecute = true;
+  let handlerCalls = 0;
+
+  const reg = createRegistry();
+  reg.register(makeCapability({ name: 'bili.browse_exec_rev', scenes: ['watch'], params: { query: 'text' } }), () => {
+    handlerCalls += 1;
+    return 'executed';
+  });
+
+  const host = createHost(reg);
+  const turn = host.start(makeEvent(), {
+    turnId: 'turn-exec-revoke',
+    scene: 'watch',
+    authorize(ctx) {
+      return ctx.phase === 'execute' ? allowExecute : true;
+    },
+  });
+
+  turn.whale_open(['bili.browse_exec_rev']);
+  allowExecute = false;
+  await assert.rejects(
+    turn.call({ version: 1, id: 'a-exec-deny', name: 'bili.browse_exec_rev', args: { query: 'ok' } }),
+    { code: 'forbidden' },
+  );
+  assert.equal(handlerCalls, 0);
+
+  // Tool was reclaimed on execute deny; re-granting execute still requires whale_open
+  allowExecute = true;
+  await assert.rejects(
+    turn.call({ version: 1, id: 'a-needs-reopen', name: 'bili.browse_exec_rev', args: { query: 'ok' } }),
+    { code: 'not_open' },
+  );
+  assert.equal(handlerCalls, 0);
+
+  turn.whale_open(['bili.browse_exec_rev']);
+  assert.equal(await turn.call({ version: 1, id: 'a-exec-ok', name: 'bili.browse_exec_rev', args: { query: 'ok' } }), 'executed');
+  assert.equal(handlerCalls, 1);
+
+  host.dispose();
+});
+
+test('list-phase policy revocation evicts visible tools in host and requires explicit re-open after re-grant', async () => {
+  let allowList = true;
+  let handlerCalls = 0;
+
+  const reg = createRegistry();
+  reg.register(makeCapability({ name: 'bili.browse_list_rev', scenes: ['watch'], params: { query: 'text' } }), () => {
+    handlerCalls += 1;
+    return 'executed';
+  });
+
+  const host = createHost(reg);
+  const turn = host.start(makeEvent(), {
+    turnId: 'turn-list-revoke',
+    scene: 'watch',
+    authorize() {
+      return allowList;
+    },
+  });
+
+  turn.whale_open(['bili.browse_list_rev']);
+  assert.equal(turn.snapshot().tools.length, 1);
+
+  // List-phase revoke evicts opened tool from host visibility
   allowList = false;
   assert.deepEqual(turn.snapshot().directory, []);
   assert.deepEqual(turn.snapshot().tools, []);
   await assert.rejects(
-    turn.call({ version: 1, id: 'a-evicted', name: 'bili.browse_check', args: { query: 'ok' } }),
+    turn.call({ version: 1, id: 'a-evicted', name: 'bili.browse_list_rev', args: { query: 'ok' } }),
     { code: 'not_open' },
   );
+  assert.equal(handlerCalls, 0);
 
   // Re-granting list does NOT silently re-open evicted tool; caller must call whale_open again
   allowList = true;
-  assert.deepEqual(turn.snapshot().directory, ['bili.browse_check']);
+  assert.deepEqual(turn.snapshot().directory, ['bili.browse_list_rev']);
   assert.deepEqual(turn.snapshot().tools, []);
   await assert.rejects(
-    turn.call({ version: 1, id: 'a-still-closed', name: 'bili.browse_check', args: { query: 'ok' } }),
+    turn.call({ version: 1, id: 'a-still-closed', name: 'bili.browse_list_rev', args: { query: 'ok' } }),
     { code: 'not_open' },
   );
-  turn.whale_open(['bili.browse_check']);
-  assert.equal(await turn.call({ version: 1, id: 'a-reopened', name: 'bili.browse_check', args: { query: 'ok' } }), 'executed');
+  assert.equal(handlerCalls, 0);
+
+  turn.whale_open(['bili.browse_list_rev']);
+  assert.equal(await turn.call({ version: 1, id: 'a-reopened', name: 'bili.browse_list_rev', args: { query: 'ok' } }), 'executed');
   assert.equal(handlerCalls, 1);
 
   host.dispose();

@@ -367,20 +367,64 @@ export function createMockBiliPlugins() {
   };
 }
 
+const DOMAIN_READ_METHODS = Object.freeze({
+  dm: Object.freeze({
+    recent: () => [],
+    readThread: () => [],
+    inspectMessage: () => null,
+    receiptStatus: () => ({ status: 'not_found' }),
+  }),
+  browse: Object.freeze({
+    feed: () => [],
+    recommend: () => [],
+    search: () => [],
+    watch: () => null,
+    readComments: () => [],
+    readDanmaku: () => [],
+  }),
+  social: Object.freeze({
+    notifications: () => [],
+    feed: () => [],
+    listNotifications: () => [],
+    listFeed: () => [],
+    inspectItem: () => null,
+  }),
+});
+
+const DOMAIN_WRITE_METHODS = Object.freeze({
+  dm: Object.freeze(['send', 'sendText', 'reply']),
+  browse: Object.freeze(['favorite', 'save']),
+  social: Object.freeze(['publish', 'publishReply', 'publishDynamic', 'reply', 'share', 'delete', 'deleteItem']),
+});
+
 /**
- * Offline spy proxy service used when probing real merged plugins without
- * assuming their internal method names or touching live network/filesystem.
+ * Plain-object offline service stub for real merged plugins.
+ * Explicitly separates callable service methods from optional configuration
+ * properties (e.g. quietAfterDays stays undefined unless provided in
+ * configOverrides) so plugins apply their own config validation cleanly.
  */
-export function createSpyServiceProxy(domain, accessLog) {
-  return new Proxy(Object.create(null), {
-    get(_target, prop) {
-      if (typeof prop === 'symbol') return undefined;
-      if (prop === 'then') return undefined;
-      accessLog.push({ domain, kind: 'get', prop });
-      return async (...args) => {
-        accessLog.push({ domain, kind: 'call', prop, argCount: args.length });
-        return { ok: true, stub: true, domain, op: String(prop), items: [], results: [] };
-      };
-    },
-  });
+export function createOfflineDomainService(domain, callLog = [], sideEffects = [], configOverrides = {}) {
+  const readSpec = DOMAIN_READ_METHODS[domain];
+  const writeSpec = DOMAIN_WRITE_METHODS[domain];
+  if (!readSpec || !writeSpec) {
+    throw new Error(`unknown mock service domain: ${String(domain)}`);
+  }
+
+  const service = {};
+  for (const [op, makeResult] of Object.entries(readSpec)) {
+    service[op] = (...args) => {
+      callLog.push({ domain, op, argCount: args.length });
+      return makeResult(...args);
+    };
+  }
+  for (const op of writeSpec) {
+    service[op] = (...args) => {
+      sideEffects.push({ domain, op, argCount: args.length });
+      throw new Error(`SIDE_EFFECT_FORBIDDEN_IN_READONLY_QA:${domain}.${op}`);
+    };
+  }
+  for (const [key, value] of Object.entries(configOverrides)) {
+    service[key] = value;
+  }
+  return service;
 }
