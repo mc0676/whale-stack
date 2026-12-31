@@ -129,3 +129,99 @@ test('offline lifecycle replay: study -> user interrupt -> snapshot restart -> r
   assert.equal(step7.executeSend, false);
   assert.equal(step7.sideEffects, false);
 });
+
+test('offline replay: due scheduling, cross-domain same ID, dedupe window expiry, and interrupt/resume', () => {
+  let now = 1_700_000_000_000;
+  const p = createLifePlanner({
+    now,
+    dedupeWindowMs: 5000,
+    shareCooldownMs: 4000,
+  });
+  p.setEnergy({ current: 90, max: 100, updatedAt: now });
+  p.setBudget({ autonomousRemainingMicroCny: 8000, chatReserveMicroCny: 2000, updatedAt: now });
+
+  // Enqueue future task at now + 10000 and cross-domain tasks with same eventId
+  p.enqueueTask({
+    taskId: 'future-a',
+    kind: 'study',
+    topicId: 'topic-alpha',
+    priority: 90,
+    sourceDomain: 'domain-alpha',
+    eventId: 'evt-common',
+    timestamp: now + 10_000,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+  p.enqueueTask({
+    taskId: 'now-b',
+    kind: 'study',
+    topicId: 'topic-beta',
+    priority: 50,
+    sourceDomain: 'domain-beta',
+    eventId: 'evt-common',
+    timestamp: now,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+
+  // Duplicate on domain-beta within dedupe window -> rejected
+  const dup = p.enqueueTask({
+    taskId: 'now-b-dup',
+    kind: 'study',
+    topicId: 'topic-beta',
+    sourceDomain: 'domain-beta',
+    eventId: 'evt-common',
+    timestamp: now + 100,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+  assert.equal(dup.accepted, false);
+  assert.equal(dup.duplicate, true);
+
+  // Before future-a is due, now-b runs
+  const d1 = p.decide(now + 200);
+  assert.equal(d1.action, LIFE_ACTIONS.CONTINUE_STUDY);
+  assert.equal(d1.taskId, 'now-b');
+
+  // Interrupt now-b with user interaction
+  p.setInteraction({
+    active: true,
+    sourceDomain: 'chat-session',
+    eventId: 'evt-chat-1',
+    timestamp: now + 500,
+    permissionScope: PERMISSION_SCOPES.LOCAL_ONLY,
+    sessionKey: 'sess-1',
+  });
+  const d2 = p.decide(now + 600);
+  assert.equal(d2.action, LIFE_ACTIONS.RESPOND_USER);
+  assert.equal(d2.interruptedTaskId, 'now-b');
+
+  // End interaction -> resume now-b
+  p.setInteraction({
+    active: false,
+    sourceDomain: 'chat-session',
+    eventId: 'evt-chat-2',
+    timestamp: now + 1000,
+    permissionScope: PERMISSION_SCOPES.LOCAL_ONLY,
+    sessionKey: 'sess-1',
+  });
+  const d3 = p.decide(now + 1100);
+  assert.equal(d3.action, LIFE_ACTIONS.CONTINUE_STUDY);
+  assert.equal(d3.resumed, true);
+  assert.equal(d3.taskId, 'now-b');
+
+  // Complete now-b, advance past dedupeWindowMs (5000ms) and past future-a due time (10000ms)
+  p.completeTask('now-b', { now: now + 2000 });
+  const d4 = p.decide(now + 10_000);
+  assert.equal(d4.action, LIFE_ACTIONS.CONTINUE_STUDY);
+  assert.equal(d4.taskId, 'future-a');
+
+  // Dedupe window expired -> same eventId on domain-beta can be accepted again
+  const afterExpiry = p.enqueueTask({
+    taskId: 'now-b-2',
+    kind: 'study',
+    topicId: 'topic-beta',
+    sourceDomain: 'domain-beta',
+    eventId: 'evt-common',
+    timestamp: now + 10_100,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+  assert.equal(afterExpiry.accepted, true);
+});

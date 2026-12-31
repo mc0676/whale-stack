@@ -73,13 +73,21 @@ export function createLifePlanner(options = {}) {
     : createInitialState(options.now ?? 0);
 
   function setEnergy(input) {
-    state.energy = validateEnergyInput(input);
-    return { ...state.energy };
+    const next = validateEnergyInput(input);
+    if (next.updatedAt < state.energy.updatedAt) {
+      return { ...state.energy, staleIgnored: true, reason: REASON_CODES.STALE_STATE_IGNORED };
+    }
+    state.energy = next;
+    return { ...state.energy, staleIgnored: false };
   }
 
   function setBudget(input) {
-    state.budget = validateBudgetInput(input);
-    return { ...state.budget };
+    const next = validateBudgetInput(input);
+    if (next.updatedAt < state.budget.updatedAt) {
+      return { ...state.budget, staleIgnored: true, reason: REASON_CODES.STALE_STATE_IGNORED };
+    }
+    state.budget = next;
+    return { ...state.budget, staleIgnored: false };
   }
 
   function setInteraction(input) {
@@ -87,11 +95,19 @@ export function createLifePlanner(options = {}) {
       state.interaction = null;
       return null;
     }
-    state.interaction = validateInteractionInput(input);
-    return { ...state.interaction };
+    const next = validateInteractionInput(input);
+    if (state.interaction && next.timestamp < state.interaction.timestamp) {
+      return { ...state.interaction, staleIgnored: true, reason: REASON_CODES.STALE_STATE_IGNORED };
+    }
+    state.interaction = next;
+    return { ...state.interaction, staleIgnored: false };
   }
 
   function setCooldown(input) {
+    const existing = input && typeof input.key === 'string' ? state.cooldowns.get(input.key.trim()) : null;
+    if (existing && typeof input.until === 'number' && existing.until > input.until) {
+      return { ...existing, staleIgnored: true, reason: REASON_CODES.STALE_STATE_IGNORED };
+    }
     return setCooldownEntry(state, input);
   }
 
@@ -101,6 +117,15 @@ export function createLifePlanner(options = {}) {
     const eventKey = `interest:${signal.sourceDomain}:${signal.eventId}`;
     if (hasDedupeKey(state, eventKey, signal.timestamp)) {
       return { accepted: false, duplicate: true, reason: REASON_CODES.DUPLICATE_IGNORED };
+    }
+    const existing = state.interests.get(signal.topicId);
+    if (existing && existing.timestamp > signal.timestamp) {
+      return {
+        accepted: false,
+        duplicate: false,
+        stale: true,
+        reason: REASON_CODES.STALE_STATE_IGNORED,
+      };
     }
     registerDedupeKey(state, eventKey, signal.timestamp + cfg.dedupeWindowMs);
 
@@ -120,7 +145,7 @@ export function createLifePlanner(options = {}) {
     pruneExpiredState(state, task.timestamp);
 
     const eventKey = `task-event:${task.sourceDomain}:${task.eventId}`;
-    const dedupeKey = `task-dedupe:${task.dedupeKey}`;
+    const dedupeKey = `task-dedupe:${task.sourceDomain}:${task.dedupeKey}`;
     if (
       state.tasks.has(task.taskId) ||
       hasDedupeKey(state, eventKey, task.timestamp) ||
@@ -131,6 +156,7 @@ export function createLifePlanner(options = {}) {
 
     for (const existing of state.tasks.values()) {
       if (
+        existing.sourceDomain === task.sourceDomain &&
         existing.dedupeKey === task.dedupeKey &&
         existing.status !== TASK_STATUSES.COMPLETED &&
         existing.status !== TASK_STATUSES.DROPPED
@@ -183,7 +209,7 @@ export function createLifePlanner(options = {}) {
 
     if (task.topicId && state.interests.has(task.topicId)) {
       const interest = state.interests.get(task.topicId);
-      if (interest.score < cfg.minStudyInterest) {
+      if (interest.timestamp <= now && interest.score < cfg.minStudyInterest) {
         return { ok: false, reason: REASON_CODES.INTEREST_BELOW_THRESHOLD, deferrable: false };
       }
     }
@@ -224,6 +250,15 @@ export function createLifePlanner(options = {}) {
 
   function decide(now) {
     assertTimestamp(now, 'now');
+    if (state.lastDecisionAt !== null && now < state.lastDecisionAt) {
+      return makeDecision(LIFE_ACTIONS.IDLE, {
+        hasPlan: false,
+        plan: null,
+        reason: REASON_CODES.STALE_TIME_IGNORED,
+        timestamp: now,
+      });
+    }
+    state.lastDecisionAt = now;
     pruneExpiredState(state, now);
     decayInterests(state, now, cfg.interestHalfLifeMs);
 
@@ -261,7 +296,12 @@ export function createLifePlanner(options = {}) {
 
     // 3. Resume interrupted tasks first
     const interruptedTasks = Array.from(state.tasks.values())
-      .filter((t) => t.status === TASK_STATUSES.INTERRUPTED)
+      .filter(
+        (t) =>
+          t.status === TASK_STATUSES.INTERRUPTED &&
+          t.timestamp <= now &&
+          (t.deferUntil === null || t.deferUntil <= now)
+      )
       .sort((a, b) => b.priority - a.priority || (b.interruptedAt ?? 0) - (a.interruptedAt ?? 0));
 
     const deferredIds = [];
@@ -305,7 +345,11 @@ export function createLifePlanner(options = {}) {
     if (state.activeTaskId) {
       const active = state.tasks.get(state.activeTaskId);
       if (active && active.status === TASK_STATUSES.ACTIVE) {
-        const gate = evaluateTaskGate(active, now);
+        if (active.timestamp > now) {
+          active.status = TASK_STATUSES.PENDING;
+          state.activeTaskId = null;
+        } else {
+          const gate = evaluateTaskGate(active, now);
         if (gate.ok) {
           return makeDecision(
             active.kind === 'share' ? LIFE_ACTIONS.SUGGEST_PRIVATE_SHARE : LIFE_ACTIONS.CONTINUE_STUDY,
@@ -329,6 +373,7 @@ export function createLifePlanner(options = {}) {
         active.lastReason = gate.reason;
         if (!firstBlockReason) firstBlockReason = gate.reason;
         if (gate.deferrable) deferredIds.push(active.taskId);
+        }
       }
     }
 
@@ -336,8 +381,9 @@ export function createLifePlanner(options = {}) {
     const candidateTasks = Array.from(state.tasks.values())
       .filter(
         (t) =>
-          t.status === TASK_STATUSES.PENDING ||
-          (t.status === TASK_STATUSES.DEFERRED && (t.deferUntil === null || t.deferUntil <= now))
+          t.timestamp <= now &&
+          (t.deferUntil === null || t.deferUntil <= now) &&
+          (t.status === TASK_STATUSES.PENDING || t.status === TASK_STATUSES.DEFERRED)
       )
       .sort((a, b) => {
         const scoreA = a.priority + (a.topicId ? (state.interests.get(a.topicId)?.score ?? 0) * 20 : 0);
@@ -406,7 +452,9 @@ export function createLifePlanner(options = {}) {
     }
 
     // 6. Interest-driven suggestion or self-directed study
-    const sortedInterests = Array.from(state.interests.values()).sort((a, b) => b.score - a.score);
+    const sortedInterests = Array.from(state.interests.values())
+      .filter((item) => item.timestamp <= now)
+      .sort((a, b) => b.score - a.score);
 
     for (const interest of sortedInterests) {
       if (

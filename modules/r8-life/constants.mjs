@@ -45,6 +45,8 @@ export const REASON_CODES = Object.freeze({
   INTEREST_BELOW_THRESHOLD: 'interest_below_threshold',
   INTEREST_SHIFTED: 'interest_shifted',
   DUPLICATE_IGNORED: 'duplicate_ignored',
+  STALE_STATE_IGNORED: 'stale_state_ignored',
+  STALE_TIME_IGNORED: 'stale_time_ignored',
   NO_PLAN_IDLE: 'no_plan_idle',
   TASK_SELECTED: 'task_selected',
   SHARE_SUGGESTED: 'share_suggested',

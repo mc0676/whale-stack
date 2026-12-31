@@ -15,6 +15,7 @@ export function createInitialState(now = 0) {
   assertTimestamp(now, 'now');
   return {
     version: MODULE_VERSION,
+    lastDecisionAt: null,
     energy: { current: 80, max: 100, updatedAt: now },
     budget: {
       autonomousRemainingMicroCny: 0,
@@ -110,6 +111,7 @@ export function setCooldownEntry(state, input, maxCooldowns = DEFAULTS.MAX_COOLD
 export function exportStateSnapshot(state) {
   return {
     version: MODULE_VERSION,
+    lastDecisionAt: state.lastDecisionAt,
     energy: { ...state.energy },
     budget: { ...state.budget },
     interaction: state.interaction ? { ...state.interaction } : null,
@@ -132,6 +134,10 @@ export function hydrateStateSnapshot(snapshot) {
     throw new TypeError(`Unsupported snapshot version: ${snapshot.version}`);
   }
   const state = createInitialState(snapshot.energy?.updatedAt ?? 0);
+  state.lastDecisionAt =
+    snapshot.lastDecisionAt !== undefined && snapshot.lastDecisionAt !== null
+      ? assertTimestamp(snapshot.lastDecisionAt, 'lastDecisionAt')
+      : null;
   state.energy = validateEnergyInput(snapshot.energy);
   state.budget = validateBudgetInput(snapshot.budget);
   state.interaction = snapshot.interaction ? validateInteractionInput(snapshot.interaction) : null;

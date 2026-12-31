@@ -318,3 +318,152 @@ test('validates abstract contract fields strictly', () => {
     RangeError
   );
 });
+
+test('does not activate future-scheduled tasks or interests before their timestamp is due', () => {
+  const planner = createLifePlanner({ now: T0 });
+  planner.setEnergy({ current: 85, max: 100, updatedAt: T0 });
+  planner.setBudget({ autonomousRemainingMicroCny: 5000, chatReserveMicroCny: 1000, updatedAt: T0 });
+
+  planner.enqueueTask({
+    taskId: 'future-study',
+    kind: 'study',
+    topicId: 'topic-future',
+    sourceDomain: 'study-feed',
+    eventId: 'evt-future-1',
+    timestamp: T0 + 100_000,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+
+  planner.recordInterest({
+    topicId: 'topic-future-int',
+    score: 0.9,
+    sourceDomain: 'memory',
+    eventId: 'evt-future-int-1',
+    timestamp: T0 + 100_000,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+
+  const beforeDue = planner.decide(T0 + 1);
+  assert.equal(beforeDue.action, LIFE_ACTIONS.IDLE);
+  assert.equal(beforeDue.hasPlan, false);
+
+  const atDue = planner.decide(T0 + 100_000);
+  assert.equal(atDue.action, LIFE_ACTIONS.CONTINUE_STUDY);
+  assert.equal(atDue.taskId, 'future-study');
+});
+
+test('ignores stale out-of-order updates to energy, budget, interaction, and interest', () => {
+  const planner = createLifePlanner({ now: T0 });
+  planner.setEnergy({ current: 80, max: 100, updatedAt: T0 + 1000 });
+  const staleEnergy = planner.setEnergy({ current: 10, max: 100, updatedAt: T0 + 500 });
+  assert.equal(staleEnergy.staleIgnored, true);
+  assert.equal(staleEnergy.current, 80);
+
+  planner.setBudget({ autonomousRemainingMicroCny: 5000, chatReserveMicroCny: 1000, exhausted: false, updatedAt: T0 + 1000 });
+  const staleBudget = planner.setBudget({ autonomousRemainingMicroCny: 0, chatReserveMicroCny: 1000, exhausted: true, updatedAt: T0 + 500 });
+  assert.equal(staleBudget.staleIgnored, true);
+  assert.equal(staleBudget.exhausted, false);
+
+  planner.setInteraction({
+    active: true,
+    sourceDomain: 'chat-session',
+    eventId: 'evt-new-chat',
+    timestamp: T0 + 1000,
+    permissionScope: PERMISSION_SCOPES.LOCAL_ONLY,
+    sessionKey: 'sess-new',
+  });
+  const staleInteraction = planner.setInteraction({
+    active: false,
+    sourceDomain: 'chat-session',
+    eventId: 'evt-old-chat',
+    timestamp: T0 + 500,
+    permissionScope: PERMISSION_SCOPES.LOCAL_ONLY,
+    sessionKey: 'sess-old',
+  });
+  assert.equal(staleInteraction.staleIgnored, true);
+  assert.equal(staleInteraction.active, true);
+
+  planner.recordInterest({
+    topicId: 'topic-order',
+    score: 0.9,
+    sourceDomain: 'feed',
+    eventId: 'evt-int-new',
+    timestamp: T0 + 1000,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+  const staleInt = planner.recordInterest({
+    topicId: 'topic-order',
+    score: 0.1,
+    sourceDomain: 'feed',
+    eventId: 'evt-int-old',
+    timestamp: T0 + 500,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+  assert.equal(staleInt.accepted, false);
+  assert.equal(staleInt.stale, true);
+
+  const d = planner.decide(T0 + 1100);
+  assert.equal(d.action, LIFE_ACTIONS.RESPOND_USER);
+});
+
+test('isolates identical eventId and dedupeKey across different sourceDomains', () => {
+  const planner = createLifePlanner({ now: T0 });
+  planner.setEnergy({ current: 85, max: 100, updatedAt: T0 });
+  planner.setBudget({ autonomousRemainingMicroCny: 5000, chatReserveMicroCny: 1000, updatedAt: T0 });
+
+  const a = planner.enqueueTask({
+    taskId: 'task-a',
+    kind: 'study',
+    topicId: 'topic-a',
+    dedupeKey: 'shared-dedupe',
+    sourceDomain: 'domain-a',
+    eventId: 'shared-evt',
+    timestamp: T0,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+  const b = planner.enqueueTask({
+    taskId: 'task-b',
+    kind: 'study',
+    topicId: 'topic-b',
+    dedupeKey: 'shared-dedupe',
+    sourceDomain: 'domain-b',
+    eventId: 'shared-evt',
+    timestamp: T0 + 10,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+
+  assert.equal(a.accepted, true);
+  assert.equal(b.accepted, true);
+});
+
+test('enforces time regression guard and permission boundaries after snapshot restore', () => {
+  const planner = createLifePlanner({ now: T0 });
+  planner.setEnergy({ current: 85, max: 100, updatedAt: T0 });
+  planner.setBudget({ autonomousRemainingMicroCny: 5000, chatReserveMicroCny: 1000, updatedAt: T0 });
+  planner.enqueueTask({
+    taskId: 'task-snap-1',
+    kind: 'study',
+    topicId: 'topic-snap',
+    sourceDomain: 'feed',
+    eventId: 'evt-snap-1',
+    timestamp: T0 + 100,
+    permissionScope: PERMISSION_SCOPES.STUDY_ALLOWED,
+  });
+  const d1 = planner.decide(T0 + 5000);
+  assert.equal(d1.action, LIFE_ACTIONS.CONTINUE_STUDY);
+
+  const snap = planner.exportSnapshot();
+  // Downgrade permission in snapshot to verify permission boundary on restore
+  snap.tasks[0].permissionScope = PERMISSION_SCOPES.LOCAL_ONLY;
+  const restored = createLifePlanner({ snapshot: snap });
+
+  // Time regression before lastDecisionAt is rejected safely
+  const regressed = restored.decide(T0 + 4000);
+  assert.equal(regressed.action, LIFE_ACTIONS.IDLE);
+  assert.equal(regressed.reason, REASON_CODES.STALE_TIME_IGNORED);
+
+  // At valid forward time, downgraded permission task is blocked/dropped
+  const afterRestore = restored.decide(T0 + 6000);
+  assert.equal(afterRestore.action, LIFE_ACTIONS.IDLE);
+  assert.equal(afterRestore.reason, REASON_CODES.PERMISSION_DENIED);
+});
