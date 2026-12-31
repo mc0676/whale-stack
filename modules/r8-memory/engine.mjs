@@ -7,8 +7,12 @@
  *  - correction (记忆纠错: contradictions, retractions, outdated info)
  *  - person_impression (人物印象建议, strictly distinguishing fact vs speculation)
  *
- * Never mutates formal memory, never alters weights, never crosses domain/scope boundaries,
- * and never counts recall/reinjection or duplicate echoes as independent evidence.
+ * Guarantees:
+ *  - Strictly respects asOf snapshot boundary (no future evidence/retractions/memories)
+ *  - Order-invariant across permutations of input memories and evidence
+ *  - Never mutates formal memory, never alters weights
+ *  - Strict (sourceDomain, permissionScope) partition isolation
+ *  - Excludes recall/reinjection and same-origin echoes from independent evidence
  */
 
 import {
@@ -31,6 +35,12 @@ function valuesEqual(a, b) {
     return false;
   }
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function compareStrings(a, b) {
+  const sa = a ?? '';
+  const sb = b ?? '';
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
 function determineEpistemic(items, minIndependentForFact, hasConflict = false) {
@@ -76,6 +86,8 @@ export function analyzeMemoryDeepening(input = {}) {
   const diagnostics = {
     rejectedEvidence: [],
     rejectedMemories: [],
+    futureEvents: [],
+    futureMemories: [],
     duplicateEvents: [],
     ignoredNonIndependent: [],
     retractedEvents: [],
@@ -84,10 +96,8 @@ export function analyzeMemoryDeepening(input = {}) {
     protectedFromDecay: [],
   };
 
-  // 1. Validate & partition memories (never mutate inputs)
-  const memoriesByPartition = new Map();
-  const memoryById = new Map();
-
+  // 1. Validate memories, enforce asOf snapshot boundary, and sort deterministically
+  const validMemories = [];
   for (let i = 0; i < (Array.isArray(rawMemories) ? rawMemories.length : 0); i++) {
     const res = validateMemoryItem(rawMemories[i]);
     if (!res.ok) {
@@ -99,21 +109,46 @@ export function analyzeMemoryDeepening(input = {}) {
       continue;
     }
     const mem = res.value;
-    memoryById.set(mem.memoryId, mem);
-    if (!memoriesByPartition.has(mem.partitionKey)) {
-      memoriesByPartition.set(mem.partitionKey, []);
+    if (mem.createdAt > asOf || mem.lastVerifiedAt > asOf) {
+      diagnostics.futureMemories.push({
+        memoryId: mem.memoryId,
+        sourceDomain: mem.sourceDomain,
+        permissionScope: mem.permissionScope,
+        createdAt: mem.createdAt,
+        lastVerifiedAt: mem.lastVerifiedAt,
+        asOf,
+        code: DIAGNOSTIC_CODES.FUTURE_MEMORY,
+      });
+      continue;
     }
-    memoriesByPartition.get(mem.partitionKey).push(mem);
+    validMemories.push(mem);
   }
 
-  // 2. Validate evidence, deduplicate, and separate retractions / recall / independent
-  const seenEventIdsByPartition = new Map();
-  const seenOriginKeysByPartition = new Map();
-  const retractionsByPartition = new Map();
-  const recallCountByPartitionTopic = new Map();
-  const validEvidenceByPartition = new Map();
-  const eventIdPartitions = new Map();
+  validMemories.sort(
+    (a, b) =>
+      compareStrings(a.partitionKey, b.partitionKey) ||
+      a.createdAt - b.createdAt ||
+      compareStrings(a.memoryId, b.memoryId),
+  );
 
+  const memoriesByPartition = new Map();
+  const memoryByPartitionAndId = new Map();
+  const memoryPartitionsById = new Map();
+
+  for (const mem of validMemories) {
+    if (!memoriesByPartition.has(mem.partitionKey)) {
+      memoriesByPartition.set(mem.partitionKey, []);
+      memoryByPartitionAndId.set(mem.partitionKey, new Map());
+    }
+    memoriesByPartition.get(mem.partitionKey).push(mem);
+    memoryByPartitionAndId.get(mem.partitionKey).set(mem.memoryId, mem);
+    if (!memoryPartitionsById.has(mem.memoryId)) {
+      memoryPartitionsById.set(mem.memoryId, new Set());
+    }
+    memoryPartitionsById.get(mem.memoryId).add(mem.partitionKey);
+  }
+
+  // 2. Validate evidence, enforce asOf snapshot boundary, and sort deterministically
   const validRawEvents = [];
   for (let i = 0; i < (Array.isArray(rawEvidence) ? rawEvidence.length : 0); i++) {
     const res = validateEvidenceItem(rawEvidence[i]);
@@ -126,12 +161,63 @@ export function analyzeMemoryDeepening(input = {}) {
       continue;
     }
     const ev = res.value;
+    if (ev.timestamp > asOf) {
+      diagnostics.futureEvents.push({
+        eventId: ev.eventId,
+        sourceDomain: ev.sourceDomain,
+        permissionScope: ev.permissionScope,
+        timestamp: ev.timestamp,
+        asOf,
+        code: DIAGNOSTIC_CODES.FUTURE_EVIDENCE,
+      });
+      continue;
+    }
     validRawEvents.push(ev);
+  }
+
+  // Deterministic sort: primary events before echoes, older before newer, then by eventId
+  validRawEvents.sort((a, b) => {
+    const pkCmp = compareStrings(a.partitionKey, b.partitionKey);
+    if (pkCmp !== 0) return pkCmp;
+    const echoA = a.echoOfEventId || (a.originEventId && a.originEventId !== a.eventId) ? 1 : 0;
+    const echoB = b.echoOfEventId || (b.originEventId && b.originEventId !== b.eventId) ? 1 : 0;
+    if (echoA !== echoB) return echoA - echoB;
+    if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+    const kindCmp = compareStrings(a.kind, b.kind);
+    if (kindCmp !== 0) return kindCmp;
+    const idCmp = compareStrings(a.eventId, b.eventId);
+    if (idCmp !== 0) return idCmp;
+    return compareStrings(JSON.stringify(a.value), JSON.stringify(b.value));
+  });
+
+  // Sort future diagnostics deterministically as well
+  diagnostics.futureEvents.sort(
+    (a, b) =>
+      compareStrings(a.sourceDomain, b.sourceDomain) ||
+      compareStrings(a.permissionScope, b.permissionScope) ||
+      a.timestamp - b.timestamp ||
+      compareStrings(a.eventId, b.eventId),
+  );
+  diagnostics.futureMemories.sort(
+    (a, b) =>
+      compareStrings(a.sourceDomain, b.sourceDomain) ||
+      compareStrings(a.permissionScope, b.permissionScope) ||
+      compareStrings(a.memoryId, b.memoryId),
+  );
+
+  const eventIdPartitions = new Map();
+  for (const ev of validRawEvents) {
     if (!eventIdPartitions.has(ev.eventId)) {
       eventIdPartitions.set(ev.eventId, new Set());
     }
     eventIdPartitions.get(ev.eventId).add(ev.partitionKey);
   }
+
+  const seenEventIdsByPartition = new Map();
+  const seenOriginKeysByPartition = new Map();
+  const retractionsByPartition = new Map();
+  const recallCountByPartitionTopic = new Map();
+  const validEvidenceByPartition = new Map();
 
   for (const ev of validRawEvents) {
     const pk = ev.partitionKey;
@@ -158,26 +244,46 @@ export function analyzeMemoryDeepening(input = {}) {
 
     // Cross-domain targetMemoryId / supersedesMemoryId isolation check
     const refMemId = ev.targetMemoryId || ev.supersedesMemoryId;
-    if (refMemId && memoryById.has(refMemId)) {
-      const targetMem = memoryById.get(refMemId);
-      if (targetMem.partitionKey !== pk) {
+    if (refMemId) {
+      const samePartitionMem = memoryByPartitionAndId.get(pk)?.get(refMemId);
+      const allMemPartitions = memoryPartitionsById.get(refMemId);
+      if (!samePartitionMem && allMemPartitions && allMemPartitions.size > 0) {
+        const [firstOtherPk] = allMemPartitions;
+        const otherMem = memoryByPartitionAndId.get(firstOtherPk)?.get(refMemId);
         diagnostics.isolationViolations.push({
           eventId: ev.eventId,
           sourceDomain: ev.sourceDomain,
           permissionScope: ev.permissionScope,
           targetMemoryId: refMemId,
-          targetSourceDomain: targetMem.sourceDomain,
-          targetPermissionScope: targetMem.permissionScope,
+          targetSourceDomain: otherMem?.sourceDomain ?? null,
+          targetPermissionScope: otherMem?.permissionScope ?? null,
           code: DIAGNOSTIC_CODES.CROSS_DOMAIN_TARGET_BLOCKED,
+        });
+        continue;
+      }
+      if (
+        samePartitionMem &&
+        samePartitionMem.subjectId !== null &&
+        ev.subjectId !== null &&
+        samePartitionMem.subjectId !== ev.subjectId
+      ) {
+        diagnostics.rejectedEvidence.push({
+          eventId: ev.eventId,
+          sourceDomain: ev.sourceDomain,
+          permissionScope: ev.permissionScope,
+          targetMemoryId: refMemId,
+          code: DIAGNOSTIC_CODES.SUBJECT_MISMATCH,
+          reason: 'target_memory_subject_mismatch',
         });
         continue;
       }
     }
 
-    // Handle retractions (scoped strictly to same partition)
+    // Handle retractions (scoped strictly to same partition and <= asOf)
     if (ev.kind === EVIDENCE_KINDS.RETRACTION) {
       const retractedSet = retractionsByPartition.get(pk);
-      for (const targetEventId of ev.retractedEventIds) {
+      const sortedRetractIds = [...ev.retractedEventIds].sort(compareStrings);
+      for (const targetEventId of sortedRetractIds) {
         const targetPartitions = eventIdPartitions.get(targetEventId);
         if (targetPartitions && !targetPartitions.has(pk)) {
           diagnostics.isolationViolations.push({
@@ -213,16 +319,6 @@ export function analyzeMemoryDeepening(input = {}) {
     // Exclude duplicate origin/echo events within the same partition
     const originKey = ev.echoOfEventId || ev.originEventId || ev.eventId;
     const seenOrigins = seenOriginKeysByPartition.get(pk);
-    if (originKey !== ev.eventId && (seenOrigins.has(originKey) || seenEvents.has(originKey))) {
-      diagnostics.ignoredNonIndependent.push({
-        eventId: ev.eventId,
-        sourceDomain: ev.sourceDomain,
-        permissionScope: ev.permissionScope,
-        originKey,
-        code: DIAGNOSTIC_CODES.DUPLICATE_ORIGIN_ECHO,
-      });
-      continue;
-    }
     if (seenOrigins.has(originKey)) {
       diagnostics.ignoredNonIndependent.push({
         eventId: ev.eventId,
@@ -239,11 +335,11 @@ export function analyzeMemoryDeepening(input = {}) {
   }
 
   // 3. Process each partition independently (strict cross-domain isolation)
-  const allPartitions = new Set([
+  const allPartitions = [...new Set([
     ...memoriesByPartition.keys(),
     ...validEvidenceByPartition.keys(),
     ...retractionsByPartition.keys(),
-  ]);
+  ])].sort(compareStrings);
 
   const suggestions = [];
 
@@ -295,34 +391,71 @@ export function analyzeMemoryDeepening(input = {}) {
       activeEvidence.push(ev);
     }
 
-    // Track which memories were handled by retraction/correction/corroboration
     const handledMemoryIds = new Set();
     const consumedEventIds = new Set();
 
-    // 3a. Check existing memories for retracted backing evidence or expiration
+    // 3a. Check existing memories for full/partial retraction or expiration
     for (const mem of memories) {
-      if (
-        mem.evidenceEventIds.length > 0 &&
-        mem.evidenceEventIds.every((id) => retractedIds.has(id))
-      ) {
-        handledMemoryIds.add(mem.memoryId);
-        suggestions.push({
-          type: SUGGESTION_TYPES.CORRECTION,
-          action: mem.explicitRemember ? 'review_retracted_protected_memory' : 'retract_memory',
-          memoryId: mem.memoryId,
-          sourceDomain: mem.sourceDomain,
-          permissionScope: mem.permissionScope,
-          subjectId: mem.subjectId,
-          topicKey: mem.topicKey,
-          epistemicStatus: mem.epistemicStatus,
-          protected: mem.explicitRemember,
-          requiresReview: mem.explicitRemember,
-          reason: 'all_backing_evidence_retracted',
-          retractedEventIds: [...mem.evidenceEventIds],
-          advisoryOnly: true,
-          mutatesFormalMemory: false,
-        });
-        continue;
+      if (mem.evidenceEventIds.length > 0) {
+        const retractedBacking = mem.evidenceEventIds.filter((id) => retractedIds.has(id));
+        if (retractedBacking.length > 0) {
+          const remainingBacking = mem.evidenceEventIds.filter((id) => !retractedIds.has(id));
+          if (remainingBacking.length === 0) {
+            handledMemoryIds.add(mem.memoryId);
+            suggestions.push({
+              type: SUGGESTION_TYPES.CORRECTION,
+              action: mem.explicitRemember
+                ? 'review_retracted_protected_memory'
+                : 'retract_memory',
+              memoryId: mem.memoryId,
+              category: mem.category,
+              sourceDomain: mem.sourceDomain,
+              permissionScope: mem.permissionScope,
+              subjectId: mem.subjectId,
+              topicKey: mem.topicKey,
+              epistemicStatus: mem.epistemicStatus,
+              protected: mem.explicitRemember,
+              requiresReview: mem.explicitRemember,
+              reason: 'all_backing_evidence_retracted',
+              retractedEventIds: retractedBacking,
+              advisoryOnly: true,
+              mutatesFormalMemory: false,
+            });
+            continue;
+          }
+
+          const requiredMin =
+            mem.category === 'impression'
+              ? policy.impressionFactMinIndependent
+              : policy.consolidationMinIndependent;
+
+          if (
+            !mem.explicitRemember &&
+            mem.epistemicStatus === EPISTEMIC_STATUS.FACT &&
+            remainingBacking.length < requiredMin
+          ) {
+            handledMemoryIds.add(mem.memoryId);
+            suggestions.push({
+              type: SUGGESTION_TYPES.CORRECTION,
+              action: 'downgrade_after_partial_retraction',
+              memoryId: mem.memoryId,
+              category: mem.category,
+              sourceDomain: mem.sourceDomain,
+              permissionScope: mem.permissionScope,
+              subjectId: mem.subjectId,
+              topicKey: mem.topicKey,
+              epistemicStatus: EPISTEMIC_STATUS.SPECULATION,
+              protected: false,
+              requiresReview: true,
+              remainingEvidenceCount: remainingBacking.length,
+              retractedEventIds: retractedBacking,
+              reason: 'backing_evidence_partially_retracted_below_fact_threshold',
+              advisoryOnly: true,
+              mutatesFormalMemory: false,
+            });
+            continue;
+          }
+        }
       }
 
       if (mem.validUntil !== null && asOf > mem.validUntil) {
@@ -331,6 +464,7 @@ export function analyzeMemoryDeepening(input = {}) {
           type: SUGGESTION_TYPES.CORRECTION,
           action: 'mark_outdated',
           memoryId: mem.memoryId,
+          category: mem.category,
           sourceDomain: mem.sourceDomain,
           permissionScope: mem.permissionScope,
           subjectId: mem.subjectId,
@@ -353,7 +487,11 @@ export function analyzeMemoryDeepening(input = {}) {
         if (ev.targetMemoryId === mem.memoryId || ev.supersedesMemoryId === mem.memoryId) {
           return true;
         }
-        if (mem.topicKey !== null && ev.topicKey === mem.topicKey && ev.subjectId === mem.subjectId) {
+        if (
+          mem.topicKey !== null &&
+          ev.topicKey === mem.topicKey &&
+          ev.subjectId === mem.subjectId
+        ) {
           return true;
         }
         return false;
@@ -375,8 +513,9 @@ export function analyzeMemoryDeepening(input = {}) {
 
       if (contradicting.length > 0) {
         handledMemoryIds.add(mem.memoryId);
-        // Pick latest contradicting evidence
-        const latest = [...contradicting].sort((a, b) => b.timestamp - a.timestamp)[0];
+        const latest = [...contradicting].sort(
+          (a, b) => b.timestamp - a.timestamp || compareStrings(b.eventId, a.eventId),
+        )[0];
         for (const ev of contradicting) consumedEventIds.add(ev.eventId);
 
         const requiresReview =
@@ -441,6 +580,16 @@ export function analyzeMemoryDeepening(input = {}) {
     const groups = new Map();
 
     for (const ev of remaining) {
+      if (ev.topicKey === null) {
+        diagnostics.rejectedEvidence.push({
+          eventId: ev.eventId,
+          sourceDomain: ev.sourceDomain,
+          permissionScope: ev.permissionScope,
+          code: DIAGNOSTIC_CODES.MISSING_TOPIC_KEY,
+          reason: 'untargeted_evidence_missing_topicKey',
+        });
+        continue;
+      }
       const gKey = `${ev.category}\0${makeTopicGroupKey(ev.subjectId, ev.topicKey)}`;
       if (!groups.has(gKey)) {
         groups.set(gKey, []);
@@ -448,9 +597,10 @@ export function analyzeMemoryDeepening(input = {}) {
       groups.get(gKey).push(ev);
     }
 
-    for (const items of groups.values()) {
+    const sortedGroupKeys = [...groups.keys()].sort(compareStrings);
+    for (const gKey of sortedGroupKeys) {
+      const items = groups.get(gKey);
       const sample = items[0];
-      // Check if values conflict within the group
       const distinctValues = [];
       for (const item of items) {
         if (!distinctValues.some((v) => valuesEqual(v, item.value))) {
@@ -460,7 +610,9 @@ export function analyzeMemoryDeepening(input = {}) {
       const hasConflict = distinctValues.length > 1;
 
       if (sample.category === 'impression') {
-        const latest = [...items].sort((a, b) => b.timestamp - a.timestamp)[0];
+        const latest = [...items].sort(
+          (a, b) => b.timestamp - a.timestamp || compareStrings(b.eventId, a.eventId),
+        )[0];
         const matchingLatest = items.filter((it) => valuesEqual(it.value, latest.value));
         const epistemicStatus = determineEpistemic(
           matchingLatest,
@@ -485,10 +637,10 @@ export function analyzeMemoryDeepening(input = {}) {
         continue;
       }
 
-      // Standard memory consolidation
       if (hasConflict) {
-        // Older values are outdated by the latest independent observation
-        const sorted = [...items].sort((a, b) => b.timestamp - a.timestamp);
+        const sorted = [...items].sort(
+          (a, b) => b.timestamp - a.timestamp || compareStrings(b.eventId, a.eventId),
+        );
         const latest = sorted[0];
         const matchingLatest = items.filter((it) => valuesEqual(it.value, latest.value));
         const epistemicStatus = determineEpistemic(
@@ -578,6 +730,25 @@ export function analyzeMemoryDeepening(input = {}) {
     }
   }
 
+  // Per-partition summary (strictly isolated counts)
+  const byPartition = {};
+  for (const pk of allPartitions) {
+    const [sourceDomain, permissionScope] = pk.split('\0');
+    const partSuggestions = suggestions.filter(
+      (s) => s.sourceDomain === sourceDomain && s.permissionScope === permissionScope,
+    );
+    byPartition[`${sourceDomain}|${permissionScope}`] = {
+      sourceDomain,
+      permissionScope,
+      totalSuggestions: partSuggestions.length,
+      independentActiveEvidence: (validEvidenceByPartition.get(pk) || []).filter(
+        (ev) =>
+          !(retractionsByPartition.get(pk) || new Set()).has(ev.eventId) &&
+          !(ev.validUntil !== null && asOf > ev.validUntil),
+      ).length,
+    };
+  }
+
   const summary = {
     totalSuggestions: suggestions.length,
     byType: {
@@ -592,7 +763,8 @@ export function analyzeMemoryDeepening(input = {}) {
         (s) => s.type === SUGGESTION_TYPES.PERSON_IMPRESSION,
       ).length,
     },
-    partitionsAnalyzed: allPartitions.size,
+    byPartition,
+    partitionsAnalyzed: allPartitions.length,
     advisoryOnly: true,
     mutatesFormalMemory: false,
   };
