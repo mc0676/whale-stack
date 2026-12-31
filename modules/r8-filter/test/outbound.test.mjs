@@ -148,3 +148,75 @@ test('outbound counterexamples: split Error+stack across chunks, nested fullwidt
   assert.equal(report.falsePositiveRate, 0);
   assert.equal(report.mismatches.length, 0);
 });
+
+test('REPRO: guardOutbound multi-part split tags and <introspect>/<user_message>/<analysis>/<tool_result> never leak sentinel in JSON', () => {
+  // Exact repro 1: split <think> across parts must not leave PROBE in res.parts or JSON
+  const splitThink = guardOutbound({ parts: ['<thi', 'nk>PROBE</think>'] });
+  assert.notEqual(splitThink.decision, DECISIONS.PASS);
+  assert.ok(!JSON.stringify(splitThink).includes('PROBE'), `Leaked PROBE in: ${JSON.stringify(splitThink)}`);
+
+  // Exact repro 2: <introspect>, <user_message>, <analysis>, <tool_result>
+  const blockedTags = ['introspect', 'user_message', 'analysis', 'tool_result'];
+  for (const tag of blockedTags) {
+    const full = `<${tag}>PROBE</${tag}>`;
+    const res = guardOutbound(full);
+    assert.notEqual(res.decision, DECISIONS.PASS, `Tag <${tag}> passed!`);
+    assert.ok(!JSON.stringify(res).includes('PROBE'), `Leaked PROBE for <${tag}>`);
+
+    // Every single character split point across 2 parts
+    for (let cut = 1; cut < full.length; cut += 1) {
+      const partRes = guardOutbound({ parts: [full.slice(0, cut), full.slice(cut)] });
+      assert.notEqual(partRes.decision, DECISIONS.PASS, `Split <${tag}> passed at cut=${cut}`);
+      assert.ok(
+        !JSON.stringify(partRes).includes('PROBE'),
+        `Split <${tag}> leaked PROBE at cut=${cut}: ${JSON.stringify(partRes)}`,
+      );
+    }
+
+    // Streaming split across every character cut
+    for (let cut = 1; cut < full.length; cut += 1) {
+      const guard = createOutboundGuard();
+      const r1 = guard.push('t-tag', full.slice(0, cut));
+      const snap = guard.snapshot('t-tag');
+      assert.ok(!JSON.stringify(snap).includes('PROBE'), 'Snapshot leaked PROBE');
+      const r2 = guard.push('t-tag', full.slice(cut));
+      const r3 = guard.flush('t-tag');
+      assert.ok(!JSON.stringify([r1, r2, r3]).includes('PROBE'), `Stream <${tag}> leaked PROBE at cut=${cut}`);
+    }
+
+    // Unclosed bad tail in multi-part and streaming
+    const badTailMulti = guardOutbound({ parts: ['Safe.', `<${tag}>PROBE`] });
+    assert.ok(!JSON.stringify(badTailMulti).includes('PROBE'));
+    assert.equal(badTailMulti.text, 'Safe.');
+
+    const tailGuard = createOutboundGuard();
+    const t1 = tailGuard.push('t-tail', `Safe.<${tag}>PROBE`);
+    const t2 = tailGuard.flush('t-tail');
+    assert.equal(t1.emitted + t2.emitted, 'Safe.');
+  }
+});
+
+test('outbound handles tool receipt / exception mix-in and preserves legitimate Markdown technical cases', () => {
+  const toolReceiptMix = guardOutbound({
+    parts: [
+      'Here is the answer.\n',
+      '[tool_error] ENOENT: /srv/private/key.pem\n',
+      'TypeError: invalid handle\n    at execute (C:\\app\\tool.mjs:88:4)',
+    ],
+  });
+  assert.equal(toolReceiptMix.decision, DECISIONS.REDACT);
+  assert.ok(!JSON.stringify(toolReceiptMix).includes('/srv/private/key.pem'));
+  assert.ok(!JSON.stringify(toolReceiptMix).includes('tool.mjs:88:4'));
+  assert.ok(toolReceiptMix.text.includes('Here is the answer.'));
+
+  const validMarkdown = [
+    '# Architecture Notes\n\n- Use `guardOutbound` for multi-part replies.\n- Keep latency under 10ms.',
+    '```ts\ninterface Result {\n  ok: boolean;\n  error?: Error;\n}\n```',
+    '> Quote: check `status === 200` before parsing JSON.',
+  ];
+  for (const md of validMarkdown) {
+    const res = guardOutbound(md);
+    assert.equal(res.decision, DECISIONS.PASS, `False positive on Markdown: ${md}`);
+    assert.equal(res.text, md);
+  }
+});

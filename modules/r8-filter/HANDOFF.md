@@ -36,11 +36,11 @@ const endRes = streamGuard.flush('turn-1'); // 异常中断调用 streamGuard.ab
 环境：Node `v24.16.0`（Windows PowerShell），纯抽象夹具。
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 27 | pass 27 | fail 0 | skipped 0`（约 313 ms）
+- 结果：`tests 29 | pass 29 | fail 0 | skipped 0`（约 312 ms）
 - 已覆盖：
   - 旧入口（11 项）与 `reviewEvent`（6 项）：四通道通过、完整隔离键防越域、白名单冻结复制、拼接碰撞阻断、零宽/控制字符阻断与多语言/Emoji 零误伤。
   - `adaptUnifiedInput` 与 `evaluateBatch`（5 项）：`qq`/`bili`/`web`/`tool_result` 仅采信可信上下文、跨段/跨字段拼接秘密遮蔽、引用/媒体域冲突保守阻断、嵌套引用、60 段性能与超限降级。
-  - `guardOutbound` 与 `createOutboundGuard`（5 项）：全半角与嵌套 `<think>`/`<thought>`/`【思考过程】`、模型边界标签（`<|im_start|>`/`＜｜begin▁of▁sentence｜＞` 等）、JS/Python 异常堆栈与工具错误剥离、合法代码块与技术讨论保留、全字符切点流式暂留、断流 `abort` 丢弃坏尾、并发乱序回合隔离、回合数/缓冲区超限阻断及批量风险召回 `100%`/误伤 `0%` 评估。
+  - `guardOutbound` 与 `createOutboundGuard`（7 项）：全半角与嵌套 `<think>`/`<thought>`/`<introspect>`/`<user_message>`/`<analysis>`/`<tool_result>`/`【思考过程】`、模型边界标签、JS/Python 异常堆栈与工具回执剥离；由单一最终清洗结果派生 `text` 与 `parts`，确保全切点 `JSON.stringify` 不含哨兵，坏尾处理与流式一致，合法 Markdown 与代码块保留；提供无原文 `snapshot(turnId)`、断流 `abort` 丢弃坏尾、并发乱序回合隔离、容量超限阻断及批量风险召回 `100%`/误伤 `0%` 评估。
 
 ## 4. 剩余风险与未覆盖项
 

@@ -1,6 +1,6 @@
 import { DECISIONS, LIMITS, REASON_CODES } from './constants.mjs';
 import { hasUnsafeControlChars, isPlainObject, isSafeToken } from './contract.mjs';
-import { redactCrossParts, redactText } from './redact.mjs';
+import { redactText } from './redact.mjs';
 
 const INTROSPECTION_TAGS = [
   'think',
@@ -9,10 +9,18 @@ const INTROSPECTION_TAGS = [
   'reflection',
   'scratchpad',
   'inner_monologue',
+  'introspect',
+  'introspection',
+  'analysis',
+  'user_message',
+  'tool_result',
+  'tool_call',
+  'system_prompt',
+  'developer_message',
 ];
 
 const MODEL_BOUNDARY_RE =
-  /(?:<\|(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)\|>|＜｜(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)｜＞|\[\/?INST\]|<<\/?SYS>>)/gi;
+  /(?:<\|(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|introspect|analysis|user_message|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)\|>|＜｜(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|introspect|analysis|user_message|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)｜＞|\[\/?INST\]|<<\/?SYS>>)/gi;
 
 const BRACKET_THOUGHT_LINE_RE =
   /(?:^|\n)\s*(?:【(?:内省|思考过程|内部推理)】|\[(?:THOUGHT|INTERNAL_THOUGHT|REASONING)\])[^\n]*(?:\n|$)/gi;
@@ -285,40 +293,23 @@ export function guardOutbound(input, options = {}) {
       }
     }
 
-    // Cross-part check first so split <think> / boundary tags / secrets across parts are caught
+    // Derive ALL sendable fields (text & parts) from ONE single final sanitized result.
     const joined = parts.join('');
-    const crossCheck = sanitizeOutsideCodeBlocks(joined, { redactPii });
-
-    const sanitizedParts = [];
-    let anyModified = crossCheck.modified;
-    for (const p of parts) {
-      const res = sanitizeOutsideCodeBlocks(p, { redactPii });
-      if (res.modified) anyModified = true;
-      sanitizedParts.push(res.text);
-    }
-
-    // Also run cross-part secret redaction across sanitizedParts
-    if (sanitizedParts.length > 1) {
-      const crossSecret = redactCrossParts(sanitizedParts, { redactPii });
-      if (crossSecret.redactedCount > 0) {
-        anyModified = true;
-        for (let i = 0; i < sanitizedParts.length; i += 1) {
-          sanitizedParts[i] = crossSecret.texts[i];
-        }
-      }
-    }
-
-    // If cross-part joined had introspection/boundary stripped that individual parts didn't catch,
-    // use crossCheck.text as the unified safe text.
-    const finalText = crossCheck.modified ? crossCheck.text : sanitizedParts.join('');
-    const decision = anyModified ? DECISIONS.REDACT : DECISIONS.PASS;
+    const finalResult = sanitizeOutsideCodeBlocks(joined, { redactPii });
+    const finalText = finalResult.text;
+    const sanitizedParts = finalResult.modified
+      ? finalText.length > 0
+        ? [finalText]
+        : []
+      : [...parts];
+    const decision = finalResult.modified ? DECISIONS.REDACT : DECISIONS.PASS;
 
     return Object.freeze({
       decision,
       text: finalText,
       parts: Object.freeze(sanitizedParts),
       reasons: Object.freeze([
-        anyModified ? REASON_CODES.SENSITIVE_FIELD_REDACTED : REASON_CODES.CLEAN,
+        finalResult.modified ? REASON_CODES.SENSITIVE_FIELD_REDACTED : REASON_CODES.CLEAN,
       ]),
     });
   } catch {
@@ -504,11 +495,46 @@ export function createOutboundGuard(options = {}) {
     });
   }
 
+  function snapshot(turnId) {
+    if (!isSafeToken(turnId)) {
+      return Object.freeze({
+        turnId: null,
+        state: 'invalid',
+        heldLength: 0,
+        modified: false,
+      });
+    }
+    if (closedSet.has(turnId)) {
+      return Object.freeze({
+        turnId,
+        state: 'closed',
+        heldLength: 0,
+        modified: false,
+      });
+    }
+    const turn = turns.get(turnId);
+    if (!turn) {
+      return Object.freeze({
+        turnId,
+        state: 'unknown',
+        heldLength: 0,
+        modified: false,
+      });
+    }
+    return Object.freeze({
+      turnId,
+      state: 'active',
+      heldLength: turn.buffer.length,
+      modified: turn.modified,
+    });
+  }
+
   return Object.freeze({
     push,
     flush,
     abort,
     cancel: abort,
+    snapshot,
     activeCount: () => turns.size,
   });
 }
