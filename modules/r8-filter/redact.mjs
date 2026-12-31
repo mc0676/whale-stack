@@ -165,6 +165,100 @@ export function sanitizeStructured(
   };
 }
 
+export function findSensitiveSpans(text, { redactPii = false } = {}) {
+  if (typeof text !== 'string' || text.length === 0) {
+    return [];
+  }
+  const spans = [];
+  const patterns = redactPii
+    ? [...SECRET_TEXT_PATTERNS, ...PII_TEXT_PATTERNS]
+    : SECRET_TEXT_PATTERNS;
+
+  for (const pattern of patterns) {
+    const re = new RegExp(pattern.re.source, pattern.re.flags);
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex += 1;
+        continue;
+      }
+      spans.push({
+        kind: pattern.kind,
+        start: match.index,
+        end: match.index + match[0].length,
+      });
+    }
+  }
+  return spans;
+}
+
+export function redactCrossParts(parts, { redactPii = false } = {}) {
+  if (!Array.isArray(parts) || parts.length <= 1) {
+    return { texts: parts ?? [], redactedCount: 0 };
+  }
+
+  const out = [...parts];
+  let totalRedacted = 0;
+
+  for (const separator of ['', ' ']) {
+    const offsets = [];
+    let cursor = 0;
+    for (let i = 0; i < out.length; i += 1) {
+      const p = out[i];
+      offsets.push({ start: cursor, end: cursor + p.length });
+      cursor += p.length + separator.length;
+    }
+    const joined = out.join(separator);
+    const spans = findSensitiveSpans(joined, { redactPii });
+    if (spans.length === 0) {
+      continue;
+    }
+
+    // Apply replacements per part from back to front so offsets stay valid within each part.
+    const partEdits = out.map(() => []);
+    for (const span of spans) {
+      for (let i = 0; i < offsets.length; i += 1) {
+        const { start, end } = offsets[i];
+        const overlapStart = Math.max(span.start, start);
+        const overlapEnd = Math.min(span.end, end);
+        if (overlapStart < overlapEnd) {
+          partEdits[i].push({
+            localStart: overlapStart - start,
+            localEnd: overlapEnd - start,
+            kind: span.kind,
+          });
+        }
+      }
+    }
+
+    for (let i = 0; i < out.length; i += 1) {
+      const edits = partEdits[i];
+      if (edits.length === 0) continue;
+      // Merge overlapping local edits
+      edits.sort((a, b) => a.localStart - b.localStart);
+      const merged = [];
+      for (const e of edits) {
+        const prev = merged[merged.length - 1];
+        if (prev && e.localStart <= prev.localEnd) {
+          prev.localEnd = Math.max(prev.localEnd, e.localEnd);
+        } else {
+          merged.push({ ...e });
+        }
+      }
+      let str = out[i];
+      for (let j = merged.length - 1; j >= 0; j -= 1) {
+        const e = merged[j];
+        const tag = e.kind === 'secret_kv' ? '[REDACTED:secret]' : `[REDACTED:${e.kind}]`;
+        str = str.slice(0, e.localStart) + tag + str.slice(e.localEnd);
+        totalRedacted += 1;
+      }
+      out[i] = str;
+    }
+  }
+
+  return { texts: out, redactedCount: totalRedacted };
+}
+
 export function buildAbstractHint(envelope, customHint = null) {
   const base = `[abstract:${envelope.sourceDomain.kind}:${envelope.channel}]`;
   if (typeof customHint === 'string' && customHint.trim().length > 0) {
