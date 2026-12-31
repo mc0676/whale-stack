@@ -1,0 +1,407 @@
+/**
+ * Pure offline memory suggestion selector (`selectMemorySuggestions`).
+ *
+ * Selects structured advisory memory items within a trusted session scope
+ * under a strict UTF-8 byte budget, preserving quote integrity, suppressing
+ * high-frequency chatter, deduplicating, and tracing all omissions.
+ *
+ * Never mutates actual injection or weights.
+ */
+
+import { parseTimestamp } from './validate.mjs';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export const SELECTOR_CATEGORIES = Object.freeze({
+  FACT: 'fact',
+  SPECULATION: 'speculation',
+  EXPLICIT_REMEMBER: 'explicit_remember',
+  OPEN_TODO: 'open_todo',
+  CORRECTED: 'corrected',
+});
+
+export const OMISSION_REASONS = Object.freeze({
+  INVALID_CANDIDATE: 'invalid_candidate',
+  CROSS_DOMAIN_ISOLATED: 'cross_domain_isolated',
+  RETRACTED: 'retracted',
+  UNVERIFIED_OR_RECALL: 'unverified_or_recall',
+  FUTURE_BEYOND_AS_OF: 'future_beyond_as_of',
+  OUTDATED: 'outdated',
+  DUPLICATE: 'duplicate',
+  CHATTER_SUPPRESSED: 'chatter_suppressed',
+  BYTE_BUDGET_EXCEEDED: 'byte_budget_exceeded',
+});
+
+const VALID_CATEGORIES = new Set(Object.values(SELECTOR_CATEGORIES));
+
+const CATEGORY_PRIORITY = Object.freeze({
+  [SELECTOR_CATEGORIES.EXPLICIT_REMEMBER]: 1000,
+  [SELECTOR_CATEGORIES.CORRECTED]: 900,
+  [SELECTOR_CATEGORIES.OPEN_TODO]: 850,
+  [SELECTOR_CATEGORIES.FACT]: 700,
+  [SELECTOR_CATEGORIES.SPECULATION]: 300,
+});
+
+function isNonEmptyString(val) {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function compareStrings(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function utf8Bytes(str) {
+  return Buffer.byteLength(str, 'utf8');
+}
+
+function cloneQuote(rawQuote) {
+  if (!rawQuote || typeof rawQuote !== 'object') return undefined;
+  const out = {};
+  if (isNonEmptyString(rawQuote.eventId)) out.eventId = rawQuote.eventId.trim();
+  if (typeof rawQuote.text === 'string') out.text = rawQuote.text;
+  if (isNonEmptyString(rawQuote.sourceRef)) out.sourceRef = rawQuote.sourceRef.trim();
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function scoreCandidate(item, asOf, query) {
+  let score = CATEGORY_PRIORITY[item.category] ?? 0;
+
+  const topicSet = new Set(Array.isArray(query.topicKeys) ? query.topicKeys : []);
+  const subjectSet = new Set(Array.isArray(query.subjectIds) ? query.subjectIds : []);
+  const keywords = Array.isArray(query.keywords)
+    ? query.keywords.filter(isNonEmptyString).map((k) => k.toLowerCase())
+    : [];
+
+  const topicMatched = topicSet.has(item.topicKey);
+  if (topicMatched) score += 500;
+  if (item.subjectId && subjectSet.has(item.subjectId)) score += 250;
+
+  if (keywords.length > 0) {
+    const haystack = `${item.topicKey} ${typeof item.value === 'string' ? item.value : ''}`.toLowerCase();
+    for (const kw of keywords) {
+      if (haystack.includes(kw)) score += 150;
+    }
+  }
+
+  const ageMs = Math.max(0, asOf - item.timestamp);
+  score += 200 * Math.exp(-ageMs / (7 * DAY_MS));
+
+  const isChatter = Boolean(item.isChatter) || (Number(item.frequency) >= 10 && !topicMatched);
+  if (isChatter) {
+    score -= 600;
+  }
+
+  return { score, isChatter };
+}
+
+/**
+ * Select structured memory suggestions within `trustedScope` and `byteBudget` (UTF-8 bytes).
+ */
+export function selectMemorySuggestions(input = {}) {
+  const {
+    asOf: rawAsOf,
+    trustedScope,
+    query = {},
+    byteBudget = 4096,
+    maxChatterItems = 2,
+    retractedEventIds = [],
+    candidates = [],
+  } = input || {};
+
+  const asOf = rawAsOf !== undefined ? parseTimestamp(rawAsOf) : Date.now();
+  if (asOf === null) {
+    throw new Error('Invalid asOf timestamp');
+  }
+  if (
+    !trustedScope ||
+    typeof trustedScope !== 'object' ||
+    !isNonEmptyString(trustedScope.sourceDomain) ||
+    !isNonEmptyString(trustedScope.permissionScope)
+  ) {
+    throw new Error('Invalid trustedScope: sourceDomain and permissionScope are required');
+  }
+  if (!Number.isInteger(byteBudget) || byteBudget < 0) {
+    throw new Error('Invalid byteBudget: must be a non-negative integer');
+  }
+  if (!Array.isArray(candidates)) {
+    throw new TypeError('candidates must be an array');
+  }
+
+  const trustedDomain = trustedScope.sourceDomain.trim();
+  const trustedPerm = trustedScope.permissionScope.trim();
+  const retractedSet = new Set(
+    Array.isArray(retractedEventIds)
+      ? retractedEventIds.filter(isNonEmptyString).map((s) => s.trim())
+      : [],
+  );
+
+  const omitted = [];
+  const omissionReasons = {};
+  const recordOmission = (entry) => {
+    omitted.push(entry);
+    omissionReasons[entry.reason] = (omissionReasons[entry.reason] || 0) + 1;
+  };
+
+  let crossDomainBlocked = 0;
+  let retractedBlocked = 0;
+  let duplicatesRemoved = 0;
+  let chatterSuppressed = 0;
+
+  const inScopeCandidates = [];
+
+  // 1. Validate boundaries (retraction, scope isolation, verification, time)
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = candidates[i];
+    if (!raw || typeof raw !== 'object' || !isNonEmptyString(raw.id)) {
+      recordOmission({
+        id: `invalid_${i}`,
+        reason: OMISSION_REASONS.INVALID_CANDIDATE,
+      });
+      continue;
+    }
+
+    const id = raw.id.trim();
+    const quoteEventId =
+      raw.quote && typeof raw.quote === 'object' && isNonEmptyString(raw.quote.eventId)
+        ? raw.quote.eventId.trim()
+        : null;
+
+    if (
+      raw.retracted === true ||
+      retractedSet.has(id) ||
+      (isNonEmptyString(raw.eventId) && retractedSet.has(raw.eventId.trim())) ||
+      (quoteEventId && retractedSet.has(quoteEventId))
+    ) {
+      retractedBlocked++;
+      recordOmission({
+        id,
+        reason: OMISSION_REASONS.RETRACTED,
+      });
+      continue;
+    }
+
+    if (
+      !isNonEmptyString(raw.sourceDomain) ||
+      !isNonEmptyString(raw.permissionScope) ||
+      raw.sourceDomain.trim() !== trustedDomain ||
+      raw.permissionScope.trim() !== trustedPerm
+    ) {
+      crossDomainBlocked++;
+      recordOmission({
+        id,
+        reason: OMISSION_REASONS.CROSS_DOMAIN_ISOLATED,
+      });
+      continue;
+    }
+
+    if (raw.verified === false || raw.isRecall === true || raw.isReinjection === true) {
+      recordOmission({
+        id,
+        topicKey: isNonEmptyString(raw.topicKey) ? raw.topicKey.trim() : null,
+        reason: OMISSION_REASONS.UNVERIFIED_OR_RECALL,
+      });
+      continue;
+    }
+
+    const ts = parseTimestamp(raw.timestamp);
+    if (
+      ts === null ||
+      !isNonEmptyString(raw.topicKey) ||
+      !VALID_CATEGORIES.has(raw.category) ||
+      raw.value === undefined
+    ) {
+      recordOmission({
+        id,
+        reason: OMISSION_REASONS.INVALID_CANDIDATE,
+      });
+      continue;
+    }
+
+    if (ts > asOf) {
+      recordOmission({
+        id,
+        topicKey: raw.topicKey.trim(),
+        reason: OMISSION_REASONS.FUTURE_BEYOND_AS_OF,
+      });
+      continue;
+    }
+
+    const validUntil =
+      raw.validUntil !== undefined && raw.validUntil !== null
+        ? parseTimestamp(raw.validUntil)
+        : null;
+    if (validUntil !== null && asOf > validUntil) {
+      recordOmission({
+        id,
+        topicKey: raw.topicKey.trim(),
+        reason: OMISSION_REASONS.OUTDATED,
+      });
+      continue;
+    }
+
+    inScopeCandidates.push({
+      id,
+      sourceDomain: trustedDomain,
+      permissionScope: trustedPerm,
+      subjectId: isNonEmptyString(raw.subjectId) ? raw.subjectId.trim() : null,
+      topicKey: raw.topicKey.trim(),
+      category: raw.category,
+      value: raw.value,
+      timestamp: ts,
+      isChatter: Boolean(raw.isChatter),
+      frequency: typeof raw.frequency === 'number' ? raw.frequency : 1,
+      quote: cloneQuote(raw.quote),
+    });
+  }
+
+  // 2. Deterministic sort before deduplication (keep newest representative)
+  inScopeCandidates.sort((a, b) => b.timestamp - a.timestamp || compareStrings(a.id, b.id));
+
+  // Track latest correction timestamp per (subjectId, topicKey) to supersede older wrong facts/speculations
+  const latestCorrectionTsByTopic = new Map();
+  for (const item of inScopeCandidates) {
+    if (item.category === SELECTOR_CATEGORIES.CORRECTED) {
+      const tKey = JSON.stringify([item.subjectId, item.topicKey]);
+      const prev = latestCorrectionTsByTopic.get(tKey) ?? -1;
+      if (item.timestamp > prev) {
+        latestCorrectionTsByTopic.set(tKey, item.timestamp);
+      }
+    }
+  }
+
+  const seenDedupeKeys = new Set();
+  const deduped = [];
+
+  for (const item of inScopeCandidates) {
+    if (
+      item.category === SELECTOR_CATEGORIES.FACT ||
+      item.category === SELECTOR_CATEGORIES.SPECULATION
+    ) {
+      const tKey = JSON.stringify([item.subjectId, item.topicKey]);
+      const corrTs = latestCorrectionTsByTopic.get(tKey);
+      if (corrTs !== undefined && item.timestamp <= corrTs) {
+        recordOmission({
+          id: item.id,
+          category: item.category,
+          subjectId: item.subjectId,
+          topicKey: item.topicKey,
+          reason: OMISSION_REASONS.OUTDATED,
+        });
+        continue;
+      }
+    }
+
+    const dedupeKey = JSON.stringify([
+      item.category,
+      item.subjectId,
+      item.topicKey,
+      item.value,
+    ]);
+    if (seenDedupeKeys.has(dedupeKey)) {
+      duplicatesRemoved++;
+      recordOmission({
+        id: item.id,
+        category: item.category,
+        subjectId: item.subjectId,
+        topicKey: item.topicKey,
+        reason: OMISSION_REASONS.DUPLICATE,
+      });
+      continue;
+    }
+    seenDedupeKeys.add(dedupeKey);
+    const { score, isChatter } = scoreCandidate(item, asOf, query);
+    deduped.push({ ...item, score, isChatter });
+  }
+
+  // 3. Rank by score desc, timestamp desc, id asc
+  deduped.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.timestamp - a.timestamp ||
+      compareStrings(a.id, b.id),
+  );
+
+  // 4. Select under strict UTF-8 byte budget & anti-chatter cap, preserving quote integrity
+  const selected = [];
+  let chatterSelected = 0;
+
+  for (const item of deduped) {
+    if (item.isChatter && chatterSelected >= maxChatterItems) {
+      chatterSuppressed++;
+      recordOmission({
+        id: item.id,
+        category: item.category,
+        subjectId: item.subjectId,
+        topicKey: item.topicKey,
+        reason: OMISSION_REASONS.CHATTER_SUPPRESSED,
+      });
+      continue;
+    }
+
+    const outputItem = {
+      id: item.id,
+      category: item.category,
+      sourceDomain: item.sourceDomain,
+      permissionScope: item.permissionScope,
+      subjectId: item.subjectId,
+      topicKey: item.topicKey,
+      value: item.value,
+      timestamp: item.timestamp,
+      ...(item.quote ? { quote: item.quote } : {}),
+      advisoryOnly: true,
+    };
+
+    const candidateArrayBytes = utf8Bytes(JSON.stringify([...selected, outputItem]));
+    if (candidateArrayBytes > byteBudget) {
+      recordOmission({
+        id: item.id,
+        category: item.category,
+        subjectId: item.subjectId,
+        topicKey: item.topicKey,
+        byteSize: utf8Bytes(JSON.stringify(outputItem)),
+        reason: OMISSION_REASONS.BYTE_BUDGET_EXCEEDED,
+      });
+      continue;
+    }
+
+    selected.push(outputItem);
+    if (item.isChatter) {
+      chatterSelected++;
+    }
+  }
+
+  const usedBytes = selected.length === 0 ? 0 : utf8Bytes(JSON.stringify(selected));
+  const eligibleInScope = deduped.length;
+  const totalInputCandidates = candidates.length;
+
+  return {
+    asOf,
+    byteBudget,
+    usedBytes,
+    trustedScope: {
+      sourceDomain: trustedDomain,
+      permissionScope: trustedPerm,
+    },
+    selected,
+    omitted,
+    stats: {
+      totalInputCandidates,
+      eligibleInScope,
+      selectedCount: selected.length,
+      omittedCount: omitted.length,
+      coverageRate: eligibleInScope === 0 ? 1 : Number((selected.length / eligibleInScope).toFixed(4)),
+      omissionReasons,
+      duplicateRate:
+        totalInputCandidates === 0
+          ? 0
+          : Number((duplicatesRemoved / totalInputCandidates).toFixed(4)),
+      crossDomainBlocked,
+      crossDomainLeaked: 0,
+      retractedBlocked,
+      chatterSuppressed,
+    },
+    advisoryOnly: true,
+    mutatesInjection: false,
+    mutatesWeights: false,
+  };
+}
