@@ -29,7 +29,8 @@ modules/r8-life/
 │   ├── adapter.test.mjs        # 工程可用性适配层测试（默认关闭、DND 时区边界、nextWakeAt、暂停撤权、并发、dry-run）
 │   ├── perf-regression.test.mjs # 1k/5k 多域尾项不截断、seq 溢出、超载策略与无活动零定时器回归
 │   ├── oracle.test.mjs         # 独立真值表、故意错误变异对照、O(1) 预留不变量与多域公平性测试
-│   └── reverify-gates.test.mjs # 确认前窗口门控矩阵（互动中、低精力、夜间静默、已解决、DND、私聊分享）
+│   ├── reverify-gates.test.mjs # 确认前窗口门控矩阵（互动中、低精力、夜间静默、已解决、DND、私聊分享）
+│   └── observability.test.mjs  # 离线可观测性、故障注入归因、<4KB 脱敏摘要与数据不足拦截验收
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -83,7 +84,10 @@ modules/r8-life/
 ## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **58/58 通过**（0 失败，0 跳过）
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **61/61 通过**（0 失败，0 跳过）
+- 轻量离线可观测性验收：`node --test modules/r8-life/test/observability.test.mjs` -> **3/3 通过**（输出脱敏摘要 `< 4KB`，零新生产导出）
+  - **主线可用指标**：发起/延期/放弃/打断/无需动作/提前确认拒绝/实际确认/重复计数、$O(1)$ 预留与零泄漏校验、失败原因归因（缺授权/用户打断/预算耗尽/证据撤回/撤权）及数据不足拦截（`insufficient_data`）。
+  - **待补指标**：真实线上模型耗时分位、真实外部工具执行成功率及真实账本结算对账延迟（需合入主线观测面板后采集）。
   - 独立真值表（8 项规范用例）+ 故意错误变异对照证明断言有效 + 多会话并发/同时间戳不同序号/完成回执重放/撤权与冷却并发/损坏快照原子拒绝 + 每步校验 $O(1)$ 预留计数严格等于暴力求和 + 随机重启/取消/时间跳变零空转与多域公平性。
   - 修复真值表检出的缺陷：`createShadowLifecycle` 对过期兴趣统一交由 `session.propose` 报告 `interest_expired`，避免误报 `no_plan_idle`。
 - 性能基线与优化对照（环境：Node `v24.16.0`、`x64`、`win32`、12 CPUs，预热 3 轮、正式 20 轮）：
