@@ -9,42 +9,71 @@ import {
 } from './policy.mjs';
 import { redactText } from './redact.mjs';
 
-const INTROSPECTION_TAGS = [
-  'think',
-  'thought',
-  'reasoning',
-  'reflection',
-  'scratchpad',
-  'inner_monologue',
-  'introspect',
-  'introspection',
-  'analysis',
-  'user_message',
-  'tool_result',
-  'tool_call',
-  'system_prompt',
-  'developer_message',
-];
-
-// Pre-compile tag RegExps once at module load to avoid per-chunk allocation in streaming.
-const INTROSPECTION_MATCHERS = Object.freeze(
-  INTROSPECTION_TAGS.map((tag) =>
-    Object.freeze({
-      openHalf: new RegExp(`<${tag}\\b[^>]*>`, 'gi'),
-      closeHalf: new RegExp(`<\\/${tag}>`, 'gi'),
-      openFull: new RegExp(`＜${tag}[^＞]*＞`, 'gi'),
-      closeFull: new RegExp(`＜\\/${tag}＞`, 'gi'),
-      holdHalf: new RegExp(`<${tag}(?:\\b|>|[^a-zA-Z]|$)`, 'i'),
-      holdFull: new RegExp(`＜${tag}(?:＞|[^a-zA-Z]|$)`, 'i'),
-    }),
-  ),
+const INTROSPECTION_TAG_SET = Object.freeze(
+  new Set([
+    'think',
+    'thought',
+    'reasoning',
+    'reflection',
+    'scratchpad',
+    'inner_monologue',
+    'introspect',
+    'introspection',
+    'analysis',
+    'user_message',
+    'tool_result',
+    'tool_call',
+    'system_prompt',
+    'developer_message',
+    '内省',
+    '思考',
+    '思考过程',
+    '内部思考',
+    '推理',
+    '推理过程',
+    '内部推理',
+    '独白',
+    '内心独白',
+    '反思',
+    '分析',
+    '工具结果',
+    '工具输出',
+    '工具调用',
+    '工具回执',
+    '用户消息',
+    '系统提示',
+    '模型思考',
+  ]),
 );
+
+const MODEL_BOUNDARY_INNER_SET = Object.freeze(
+  new Set([
+    'im_start',
+    'im_end',
+    'endoftext',
+    'system',
+    'user',
+    'assistant',
+    'tool_call',
+    'tool_result',
+    'introspect',
+    'analysis',
+    'user_message',
+    'begin_of_sentence',
+    'end_of_sentence',
+    'begin▁of▁sentence',
+    'end▁of▁sentence',
+  ]),
+);
+
+const TAG_SCAN_RE = /<([^<>\n]{1,96})>|＜([^＜＞\n]{1,96})＞/g;
+const FORMAT_CHARS_RE = /\p{Cf}+/gu;
 
 const MODEL_BOUNDARY_RE =
   /(?:<\|(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|introspect|analysis|user_message|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)\|>|＜｜(?:im_start|im_end|endoftext|system|user|assistant|tool_call|tool_result|introspect|analysis|user_message|begin[_\u2581]of[_\u2581]sentence|end[_\u2581]of[_\u2581]sentence)｜＞|\[\/?INST\]|<<\/?SYS>>)/gi;
 
 const BRACKET_THOUGHT_LINE_RE =
-  /(?:^|\n)\s*(?:【(?:内省|思考过程|内部推理)】|\[(?:THOUGHT|INTERNAL_THOUGHT|REASONING)\])[^\n]*(?:\n|$)/gi;
+  /(?:^|\n)\s*(?:【(?:内省|思考|思考过程|内部思考|推理|推理过程|内部推理|独白|内心独白|反思|工具结果|工具输出|工具调用|工具回执|模型思考)】|\[(?:THOUGHT|INTERNAL_THOUGHT|REASONING)\])[^\n]*(?:\n|$)/gi;
 
 const STACK_FRAME_LINE_RE =
   /(?:^|\n)\s*at\s+(?:[^\n(]+\s+\([^)\n]+:\d+:\d+\)|(?:file:\/\/\/|[a-zA-Z]:\\|\/)[^\s\n]+:\d+:\d+)/g;
@@ -60,61 +89,28 @@ const RUNTIME_ERROR_WITH_STACK_RE =
 const TOOL_ERROR_LINE_RE =
   /(?:^|\n)\s*(?:Tool execution failed:|\[tool_error\]|ENOENT:|ECONNREFUSED\b|ETIMEDOUT\b|EACCES:|EPERM:)[^\n]*/gi;
 
-function stripBalancedTag(text, openRe, closeRe, { stripUnclosed = true } = {}) {
-  const tokens = [];
-  for (const m of text.matchAll(openRe)) {
-    tokens.push({ type: 'open', start: m.index, end: m.index + m[0].length });
-  }
-  for (const m of text.matchAll(closeRe)) {
-    tokens.push({ type: 'close', start: m.index, end: m.index + m[0].length });
-  }
-  if (tokens.length === 0) {
-    return { text, stripped: false };
-  }
-  tokens.sort((a, b) => a.start - b.start || (a.type === 'open' ? -1 : 1));
+function classifyTagInner(innerRaw) {
+  const cleaned = innerRaw.replace(FORMAT_CHARS_RE, '').trim();
+  if (cleaned.length === 0) return null;
 
-  const removeRanges = [];
-  let depth = 0;
-  let blockStart = -1;
-
-  for (const tok of tokens) {
-    if (tok.type === 'open') {
-      if (depth === 0) {
-        blockStart = tok.start;
-      }
-      depth += 1;
-    } else if (depth > 0) {
-      depth -= 1;
-      if (depth === 0 && blockStart !== -1) {
-        removeRanges.push([blockStart, tok.end]);
-        blockStart = -1;
-      }
-    } else {
-      // Orphan closing tag
-      removeRanges.push([tok.start, tok.end]);
+  // Model boundary inside <|...|> or ＜｜...｜＞ (including zero-width obfuscation)
+  if (
+    (cleaned.startsWith('|') && cleaned.endsWith('|')) ||
+    (cleaned.startsWith('｜') && cleaned.endsWith('｜'))
+  ) {
+    const innerBoundary = cleaned.slice(1, -1).trim().toLowerCase();
+    if (MODEL_BOUNDARY_INNER_SET.has(innerBoundary)) {
+      return { type: 'boundary' };
     }
   }
 
-  if (stripUnclosed && depth > 0 && blockStart !== -1) {
-    removeRanges.push([blockStart, text.length]);
+  const isClose = cleaned.startsWith('/');
+  const body = isClose ? cleaned.slice(1).trim() : cleaned;
+  const tagName = body.split(/\s+/)[0].toLowerCase();
+  if (INTROSPECTION_TAG_SET.has(tagName)) {
+    return { type: isClose ? 'close' : 'open', tag: tagName };
   }
-
-  if (removeRanges.length === 0) {
-    return { text, stripped: false };
-  }
-
-  let out = '';
-  let cursor = 0;
-  for (const [s, e] of removeRanges) {
-    if (s > cursor) {
-      out += text.slice(cursor, s);
-    }
-    cursor = Math.max(cursor, e);
-  }
-  if (cursor < text.length) {
-    out += text.slice(cursor);
-  }
-  return { text: out, stripped: true };
+  return null;
 }
 
 function stripIntrospectionBlocks(text, { stripUnclosed = true } = {}) {
@@ -122,21 +118,64 @@ function stripIntrospectionBlocks(text, { stripUnclosed = true } = {}) {
   let stripped = false;
 
   if (out.includes('<') || out.includes('＜')) {
-    for (const m of INTROSPECTION_MATCHERS) {
-      if (out.includes('<')) {
-        m.openHalf.lastIndex = 0;
-        m.closeHalf.lastIndex = 0;
-        const resHalf = stripBalancedTag(out, m.openHalf, m.closeHalf, { stripUnclosed });
-        out = resHalf.text;
-        if (resHalf.stripped) stripped = true;
+    const removeRanges = [];
+    const stacks = new Map();
+
+    TAG_SCAN_RE.lastIndex = 0;
+    let m;
+    while ((m = TAG_SCAN_RE.exec(out)) !== null) {
+      const inner = m[1] ?? m[2];
+      const info = classifyTagInner(inner);
+      if (!info) continue;
+
+      const start = m.index;
+      const end = m.index + m[0].length;
+      if (info.type === 'boundary') {
+        removeRanges.push([start, end]);
+        continue;
       }
-      if (out.includes('＜')) {
-        m.openFull.lastIndex = 0;
-        m.closeFull.lastIndex = 0;
-        const resFull = stripBalancedTag(out, m.openFull, m.closeFull, { stripUnclosed });
-        out = resFull.text;
-        if (resFull.stripped) stripped = true;
+
+      let stack = stacks.get(info.tag);
+      if (!stack) {
+        stack = [];
+        stacks.set(info.tag, stack);
       }
+
+      if (info.type === 'open') {
+        stack.push(start);
+      } else if (stack.length > 0) {
+        const blockStart = stack.pop();
+        if (stack.length === 0) {
+          removeRanges.push([blockStart, end]);
+        }
+      } else {
+        removeRanges.push([start, end]);
+      }
+    }
+
+    if (stripUnclosed) {
+      for (const stack of stacks.values()) {
+        if (stack.length > 0) {
+          removeRanges.push([stack[0], out.length]);
+        }
+      }
+    }
+
+    if (removeRanges.length > 0) {
+      removeRanges.sort((a, b) => a[0] - b[0]);
+      let rebuilt = '';
+      let cursor = 0;
+      for (const [s, e] of removeRanges) {
+        if (s > cursor) {
+          rebuilt += out.slice(cursor, s);
+        }
+        cursor = Math.max(cursor, e);
+      }
+      if (cursor < out.length) {
+        rebuilt += out.slice(cursor);
+      }
+      out = rebuilt;
+      stripped = true;
     }
   }
 
@@ -208,20 +247,29 @@ export function sanitizeOutboundText(text, { redactPii = true } = {}) {
 function findHoldIndex(buffer) {
   let holdAt = buffer.length;
 
-  // 1. Unclosed introspection opening tags
+  // 1. Unclosed introspection opening tags (including Chinese & zero-width obfuscated tags)
   if (buffer.includes('<') || buffer.includes('＜')) {
-    for (const m of INTROSPECTION_MATCHERS) {
-      if (buffer.includes('<')) {
-        const mHalf = m.holdHalf.exec(buffer);
-        if (mHalf && mHalf.index < holdAt) {
-          holdAt = mHalf.index;
-        }
+    const stacks = new Map();
+    TAG_SCAN_RE.lastIndex = 0;
+    let m;
+    while ((m = TAG_SCAN_RE.exec(buffer)) !== null) {
+      const inner = m[1] ?? m[2];
+      const info = classifyTagInner(inner);
+      if (!info || info.type === 'boundary') continue;
+      let stack = stacks.get(info.tag);
+      if (!stack) {
+        stack = [];
+        stacks.set(info.tag, stack);
       }
-      if (buffer.includes('＜')) {
-        const mFull = m.holdFull.exec(buffer);
-        if (mFull && mFull.index < holdAt) {
-          holdAt = mFull.index;
-        }
+      if (info.type === 'open') {
+        stack.push(m.index);
+      } else if (stack.length > 0) {
+        stack.pop();
+      }
+    }
+    for (const stack of stacks.values()) {
+      if (stack.length > 0 && stack[0] < holdAt) {
+        holdAt = stack[0];
       }
     }
   }

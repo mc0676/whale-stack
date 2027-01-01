@@ -220,3 +220,58 @@ test('outbound handles tool receipt / exception mix-in and preserves legitimate 
     assert.equal(res.text, md);
   }
 });
+
+test('REPRO: Chinese introspection/tool tags and U+200B inside tag names are stripped across all split points and entrypoints', () => {
+  const cases = [
+    'prefix<内省>PROBE</内省>suffix',
+    'prefix＜内省＞PROBE＜/内省＞suffix',
+    'prefix<思考>PROBE</思考>suffix',
+    'prefix<推理过程>PROBE</推理过程>suffix',
+    'prefix<工具结果>PROBE</工具结果>suffix',
+    'prefix<th\u200Bink>PROBE</think>suffix',
+    'prefix<in\u200Btrospect>PROBE</introspect>suffix',
+    'prefix<user\u200B_message>PROBE</user_message>suffix',
+    'prefix<tool\u200B_result>PROBE</tool_result>suffix',
+    'prefix<an\u200Balysis>PROBE</analysis>suffix',
+    'prefix<th\u200Bought>PROBE</thought>suffix',
+    'prefix<rea\u200Bsoning>PROBE</reasoning>suffix',
+    'prefix<内\u200B省>PROBE</内省>suffix',
+    'prefix＜内\u200B省＞PROBE＜/内\u200B省＞suffix',
+  ];
+
+  for (const sample of cases) {
+    // 1. Whole guardOutbound
+    const whole = guardOutbound(sample);
+    assert.equal(whole.decision, DECISIONS.REDACT, `Whole passed: ${sample}`);
+    assert.ok(!JSON.stringify(whole).includes('PROBE'), `Whole leaked PROBE: ${sample}`);
+    assert.equal(whole.text, 'prefixsuffix');
+
+    // 2. Every split point in guardOutbound({ parts })
+    for (let cut = 1; cut < sample.length; cut += 1) {
+      const splitRes = guardOutbound({ parts: [sample.slice(0, cut), sample.slice(cut)] });
+      assert.equal(splitRes.decision, DECISIONS.REDACT, `Split passed at ${cut}: ${sample}`);
+      assert.ok(!JSON.stringify(splitRes).includes('PROBE'), `Split leaked PROBE at ${cut}: ${sample}`);
+      assert.equal(splitRes.text, 'prefixsuffix');
+    }
+
+    // 3. Streaming createOutboundGuard
+    const mid = Math.floor(sample.length / 2);
+    const g = createOutboundGuard();
+    const p1 = g.push('t-zw', sample.slice(0, mid));
+    const p2 = g.push('t-zw', sample.slice(mid));
+    const pf = g.flush('t-zw');
+    assert.ok(!JSON.stringify([p1, p2, pf]).includes('PROBE'), `Stream leaked PROBE: ${sample}`);
+    assert.equal(p1.emitted + p2.emitted + pf.emitted, 'prefixsuffix');
+  }
+
+  // Normal Chinese prose with words like 思考/内省/分析/推理 and emoji must PASS unchanged
+  const safeChinese = [
+    '我在认真思考这个问题，内省与分析后给出结论。',
+    '推理性能测试通过，工具结果整理完成 👨‍👩‍👧‍👦。',
+  ];
+  for (const safe of safeChinese) {
+    const res = guardOutbound(safe);
+    assert.equal(res.decision, DECISIONS.PASS, `False positive on safe Chinese: ${safe}`);
+    assert.equal(res.text, safe);
+  }
+});
