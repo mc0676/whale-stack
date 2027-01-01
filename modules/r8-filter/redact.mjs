@@ -73,7 +73,7 @@ export function redactText(text, { redactPii = false } = {}) {
 
 export function sanitizeStructured(
   value,
-  { stripAuthorityClaims = true, redactPii = false } = {},
+  { stripAuthorityClaims = true, redactPii = false, leafSanitizer = null } = {},
   depth = 0,
   seen = new WeakSet(),
 ) {
@@ -82,6 +82,15 @@ export function sanitizeStructured(
   }
 
   if (typeof value === 'string') {
+    if (typeof leafSanitizer === 'function') {
+      const sanitized = leafSanitizer(value);
+      return {
+        value: sanitized.text,
+        redactedCount: sanitized.modified ? 1 : 0,
+        strippedAuthorityCount: 0,
+        degraded: false,
+      };
+    }
     const res = redactText(value, { redactPii });
     return {
       value: res.text,
@@ -112,7 +121,7 @@ export function sanitizeStructured(
     for (const item of value.slice(0, LIMITS.MAX_OBJECT_KEYS)) {
       const child = sanitizeStructured(
         item,
-        { stripAuthorityClaims, redactPii },
+        { stripAuthorityClaims, redactPii, leafSanitizer },
         depth + 1,
         seen,
       );
@@ -147,7 +156,7 @@ export function sanitizeStructured(
     }
     const child = sanitizeStructured(
       value[key],
-      { stripAuthorityClaims, redactPii },
+      { stripAuthorityClaims, redactPii, leafSanitizer },
       depth + 1,
       seen,
     );

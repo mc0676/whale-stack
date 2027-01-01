@@ -7,7 +7,7 @@ import {
   TRUST_LEVELS,
 } from './constants.mjs';
 import { validateEnvelope } from './contract.mjs';
-import { guardOutbound } from './outbound.mjs';
+import { guardOutbound, sanitizeOutboundText } from './outbound.mjs';
 import {
   buildExplanation,
   extractUpstreamState,
@@ -329,6 +329,7 @@ export function createCognitiveFilter(options = {}) {
         const structResult = sanitizeStructured(envelope.structured, {
           stripAuthorityClaims: isUntrusted || envelope.sourceDomain.trustLevel !== TRUST_LEVELS.TRUSTED_INTERNAL,
           redactPii: shouldRedactPii,
+          leafSanitizer: (s) => sanitizeOutboundText(s, { redactPii: shouldRedactPii }),
         });
         finalStructured = structResult.value;
         redactedCount += structResult.redactedCount;

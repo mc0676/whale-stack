@@ -16,7 +16,7 @@ import {
   normalizeMediaDescriptions,
   normalizePermissionScope,
 } from './contract.mjs';
-import { guardOutbound } from './outbound.mjs';
+import { guardOutbound, sanitizeOutboundText } from './outbound.mjs';
 import {
   buildExplanation,
   extractUpstreamState,
@@ -768,6 +768,7 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
       const structResult = sanitizeStructured(rawPayload.structured, {
         stripAuthorityClaims: true,
         redactPii,
+        leafSanitizer: (s) => sanitizeOutboundText(s, { redactPii }),
       });
       finalStructured = structResult.value;
       redactedCount += structResult.redactedCount;

@@ -201,6 +201,10 @@ function sanitizeOutsideCodeBlocks(text, { redactPii = true } = {}) {
   return { text: out, modified };
 }
 
+export function sanitizeOutboundText(text, { redactPii = true } = {}) {
+  return sanitizeOutsideCodeBlocks(text, { redactPii });
+}
+
 function findHoldIndex(buffer) {
   let holdAt = buffer.length;
 
