@@ -353,8 +353,9 @@ export function createShadowLifecycle(options = {}) {
     const eligible = [];
     for (const item of items) {
       if (item.timestamp > now) continue;
-      if (now - item.timestamp > interestMaxAgeMs) continue;
-      if (computeDecayedScore(item, now) < minInterestScore) continue;
+      if (now - item.timestamp <= interestMaxAgeMs && computeDecayedScore(item, now) < minInterestScore) {
+        continue;
+      }
 
       const pKey = makePartitionKey(item.domain, item.scopeId, item.subjectId);
       const tKey = makeTopicLockKey(pKey, item.topicKey);
@@ -420,7 +421,13 @@ export function createShadowLifecycle(options = {}) {
     }
     pruneShareCooldowns(now);
     for (const item of eligibleInterests) {
-      if (!item.shareWorthy || item.conflict || item.retracted || item.eventIds.length < 2) {
+      if (
+        !item.shareWorthy ||
+        item.conflict ||
+        item.retracted ||
+        item.eventIds.length < 2 ||
+        now - item.timestamp > interestMaxAgeMs
+      ) {
         continue;
       }
       const pKey = makePartitionKey(item.domain, item.scopeId, item.subjectId);

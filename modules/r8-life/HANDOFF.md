@@ -27,7 +27,8 @@ modules/r8-life/
 │   ├── longterm.test.mjs       # 长期兴趣衰减、用户反馈/新证据重开、私聊分享门控与精力/分区隔离测试
 │   ├── property.test.mjs       # 30 天断电回放与独立基准模型/性质测试（时钟跳变、缓存有界、不变量）
 │   ├── adapter.test.mjs        # 工程可用性适配层测试（默认关闭、DND 时区边界、nextWakeAt、暂停撤权、并发、dry-run）
-│   └── perf-regression.test.mjs # 1k/5k 多域尾项不截断、seq 溢出、超载策略与无活动零定时器回归
+│   ├── perf-regression.test.mjs # 1k/5k 多域尾项不截断、seq 溢出、超载策略与无活动零定时器回归
+│   └── oracle.test.mjs         # 独立真值表、故意错误变异对照、O(1) 预留不变量与多域公平性测试
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -81,7 +82,9 @@ modules/r8-life/
 ## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **51/51 通过**（0 失败，0 跳过）
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **55/55 通过**（0 失败，0 跳过）
+  - 独立真值表（8 项规范用例）+ 故意错误变异对照证明断言有效 + 多会话并发/同时间戳不同序号/完成回执重放/撤权与冷却并发/损坏快照原子拒绝 + 每步校验 $O(1)$ 预留计数严格等于暴力求和 + 随机重启/取消/时间跳变零空转与多域公平性。
+  - 修复真值表检出的缺陷：`createShadowLifecycle` 对过期兴趣统一交由 `session.propose` 报告 `interest_expired`，避免误报 `no_plan_idle`。
 - 性能基线与优化对照（环境：Node `v24.16.0`、`x64`、`win32`、12 CPUs，预热 3 轮、正式 20 轮）：
 
 | 场景 | 基线 p50 / p95 (ms) | 优化后 p50 / p95 (ms) | 说明 |
