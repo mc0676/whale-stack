@@ -5,6 +5,7 @@ import { normalizePrivateWindowConfig } from './private-window.mjs';
 import { normalizeBiliRuntimeConfig } from './bili-runtime.mjs';
 import { normalizeProviderAlertsConfig } from './provider-alerts-wiring.mjs';
 import { normalizeReceiptAttributionConfig } from './receipt-attribution-wiring.mjs';
+import { normalizeR8Config } from './r8-wiring.mjs';
 
 const DSH_HOME = process.env.DSH_HOME
   || path.join(process.env.HOME || process.env.USERPROFILE || homedir(), '.dsh');
@@ -24,6 +25,14 @@ export const DEFAULT_CONFIG = {
     thresholds: { quota: 1, rate_limit: 3, network: 3 },
     recoverySuccessThreshold: 1,
     maxRecentEvents: 32,
+  },
+  r8: {
+    enabled: true,
+    filterOutbound: true,
+    introspectToLongTermMemory: true,
+    life: true,
+    requireFreshInterests: true,
+    snapshotPath: '',
   },
   // 人格卡文件路径（注入检视器直读展示）
   personaPath: dshPath('persona-card.md'),
@@ -325,6 +334,7 @@ export function normalizeConfig(raw = {}, rootDir = process.cwd(), opts = {}) {
   cfg.bili.v1DbPath = biliRt.v1DbPath;
   cfg.bili.v1 = { ...biliRt.v1 };
   cfg.providerAlerts = normalizeProviderAlertsConfig(cfg);
+  cfg.r8 = normalizeR8Config(cfg);
   cfg.storage.receiptAttribution = normalizeReceiptAttributionConfig(cfg);
   if (Array.isArray(b.commands?.verbs) && b.commands.verbs.includes('reset')) {
     b.commands.verbs = [...new Set([...b.commands.verbs, 'full', 'sandbox'])];

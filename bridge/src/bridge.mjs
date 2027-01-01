@@ -6,6 +6,7 @@ import { BiliDeliveryManager, BILI_DELIVERY_CODES } from './bili-delivery.mjs';
 import { createBiliRuntimeFacade } from './bili-runtime.mjs';
 import { createBridgeProviderAlerts } from './provider-alerts-wiring.mjs';
 import { createBridgeReceiptAttribution } from './receipt-attribution-wiring.mjs';
+import { createBridgeR8 } from './r8-wiring.mjs';
 import { sampleQQVideo } from './qq-video.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -112,6 +113,11 @@ export class WhaleBridge {
     });
     this.receiptAttribution = deps.receiptAttribution ?? createBridgeReceiptAttribution({
       db: this.storage.db,
+      cfg,
+      logger: this.logger,
+      now: this.now,
+    });
+    this.r8 = deps.r8 ?? createBridgeR8({
       cfg,
       logger: this.logger,
       now: this.now,
@@ -1150,6 +1156,9 @@ export class WhaleBridge {
         }
         if (chIntrospect) {
           this.storage.recordIntrospect({ ts: now, chatId, sessionId: finalSid, text: chIntrospect });
+          try {
+            this.r8?.recordIntrospectMemory?.({ ts: now, chatId, sessionId: finalSid, text: chIntrospect });
+          } catch {}
           if (!rejected && trace) this.control.setIntrospect(trace, chIntrospect);
         }
         {
@@ -1159,6 +1168,14 @@ export class WhaleBridge {
             return send(200, { ok: true, skipped: true, dropped: true, dropReason: leak.reason });
           }
           if (leak.changed && typeof leak.message === 'string') curText = leak.message;
+        }
+        {
+          const r8Out = this.r8?.guardOutboundMessage?.(curText, { chatType });
+          if (r8Out?.drop) {
+            this.logger.audit({ chatId, action: 'outbound_drop', dropReason: r8Out.reason, textLen: curText.length });
+            return send(200, { ok: true, skipped: true, dropped: true, dropReason: r8Out.reason });
+          }
+          if (r8Out?.changed && typeof r8Out.message === 'string') curText = r8Out.message;
         }
         const text = curText.trim();
         if (!text) {
@@ -1803,7 +1820,11 @@ export class WhaleBridge {
         if (leak.drop) {
           inc('outboundLeakDropped');
           if (chatId && introspect) {
-            this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: '', text: introspect });
+            const introTs = this.now();
+            this.storage.recordIntrospect({ ts: introTs, chatId, sessionId: '', text: introspect });
+            try {
+              this.r8?.recordIntrospectMemory?.({ ts: introTs, chatId, sessionId: '', text: introspect });
+            } catch {}
             const dropTrace = this.control?.outgoing?.(chatId, extractReplyId({ message: params.message }));
             if (dropTrace) this.control?.setIntrospect?.(dropTrace, introspect);
           }
@@ -1821,6 +1842,34 @@ export class WhaleBridge {
         }
       }
 
+      // R8 认知滤网出站防漏（剥离 <thinking>、<内省>、零宽混淆标签及敏感信息）
+      if (this.r8?.guardOutboundMessage) {
+        const r8Out = this.r8.guardOutboundMessage(params.message, { chatType });
+        if (r8Out.drop) {
+          inc('outboundLeakDropped');
+          if (chatId && introspect) {
+            const introTs = this.now();
+            this.storage.recordIntrospect({ ts: introTs, chatId, sessionId: '', text: introspect });
+            try {
+              this.r8?.recordIntrospectMemory?.({ ts: introTs, chatId, sessionId: '', text: introspect });
+            } catch {}
+            const dropTrace = this.control?.outgoing?.(chatId, extractReplyId({ message: params.message }));
+            if (dropTrace) this.control?.setIntrospect?.(dropTrace, introspect);
+          }
+          this.logger.warn(`dropped outbound ${r8Out.reason} (${chatId || action})`);
+          this.logger.audit({ chatId, action: 'outbound_drop', dropReason: r8Out.reason, textLen: outboundText(params.message).length });
+          if (req.echo !== undefined && req.echo !== null && this.primary && this.primary.readyState === WebSocket.OPEN) {
+            this.primary.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: 0 }, echo: req.echo }));
+          }
+          return;
+        }
+        if (r8Out.changed) {
+          params.message = r8Out.message;
+          thinkFiltered = true;
+          inc('outboundThinkFiltered');
+        }
+      }
+
       // 纯沉默/空出站拦截（如仅输出 <内省>...</内省> 剥离后为空），避免触发 OneBot retcode 1400
       {
         const hasNonText = Array.isArray(params.message) && params.message.some((seg) => seg && !['text','reply'].includes(seg.type));
@@ -1829,7 +1878,11 @@ export class WhaleBridge {
           params.message.every(seg=>['text','reply'].includes(seg?.type)));
         if ((!hasNonText && !plainAfter) || dots) {
           if (chatId && introspect) {
-            this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: '', text: introspect });
+            const introTs = this.now();
+            this.storage.recordIntrospect({ ts: introTs, chatId, sessionId: '', text: introspect });
+            try {
+              this.r8?.recordIntrospectMemory?.({ ts: introTs, chatId, sessionId: '', text: introspect });
+            } catch {}
             const dropTrace = this.control?.outgoing?.(chatId, extractReplyId({ message: params.message }));
             if (dropTrace) this.control?.setIntrospect?.(dropTrace, introspect);
           }
@@ -1921,7 +1974,11 @@ export class WhaleBridge {
           this.recordBotReply({ chatType, chatId, full, summary, messageId: '', trace: outTrace });
         }
         if (introspect) {
-          this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: '', text: introspect });
+          const introTs = this.now();
+          this.storage.recordIntrospect({ ts: introTs, chatId, sessionId: '', text: introspect });
+          try {
+            this.r8?.recordIntrospectMemory?.({ ts: introTs, chatId, sessionId: '', text: introspect });
+          } catch {}
           if (outTrace) this.control.setIntrospect(outTrace, introspect);
         }
         if (this.cfg.behavior.mood?.enabled !== false && full) {
@@ -2465,7 +2522,11 @@ export class WhaleBridge {
       },
       recordIntrospect: ({ chatId, sessionId, traceId, text }) => {
         if (chatId && text) {
-          this.storage.recordIntrospect({ ts: this.now(), chatId, sessionId: sessionId || '', text });
+          const introTs = this.now();
+          this.storage.recordIntrospect({ ts: introTs, chatId, sessionId: sessionId || '', text });
+          try {
+            this.r8?.recordIntrospectMemory?.({ ts: introTs, chatId, sessionId: sessionId || '', text });
+          } catch {}
         }
         if (traceId && text) {
           this.control.setIntrospect(traceId, text);
