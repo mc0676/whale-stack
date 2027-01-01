@@ -208,3 +208,40 @@ test('reviewEvent handles large batch of normal samples without false positives'
     }
   }
 });
+
+test('reviewEvent supports trusted 3rd-param ttlClass (short_term/long_term), preserves legacy shape when omitted, and blocks self-reported or invalid ttlClass', () => {
+  const target = { kind: 'group_chat', domainId: 'dom-alpha', sessionId: 'sess-alpha' };
+
+  // 1. Omitted 3rd arg preserves exact 8-key legacy shape (no ttlClass property)
+  const legacy = reviewEvent(makeReviewInput(), target);
+  assert.equal(legacy.decision, DECISIONS.PASS);
+  assert.equal('ttlClass' in legacy.event, false);
+
+  // 2. Trusted 3rd arg short_term / long_term sets event.ttlClass
+  for (const ttlClass of ['short_term', 'long_term']) {
+    const res = reviewEvent(makeReviewInput(), target, { ttlClass });
+    assert.equal(res.decision, DECISIONS.PASS);
+    assert.equal(res.event.ttlClass, ttlClass);
+    assert.ok(Object.isFrozen(res.event));
+  }
+
+  // 3. Self-reported e.ttlClass is blocked
+  const selfReported = reviewEvent({ ...makeReviewInput(), ttlClass: 'long_term' }, target);
+  assert.equal(selfReported.decision, DECISIONS.BLOCK);
+  assert.equal(selfReported.event, null);
+
+  // 4. Invalid / unknown ttlClass or invalid options object is blocked
+  const badOptions = [
+    { ttlClass: 'permanent' },
+    { ttlClass: '' },
+    { ttlClass: null },
+    { ttlClass: 123 },
+    { ttlClass: 'short_term', extra: true },
+    'short_term',
+  ];
+  for (const opts of badOptions) {
+    const res = reviewEvent(makeReviewInput(), target, opts);
+    assert.equal(res.decision, DECISIONS.BLOCK, `Expected block for options: ${JSON.stringify(opts)}`);
+    assert.equal(res.event, null);
+  }
+});

@@ -126,11 +126,34 @@ function hasUnsafeOrSensitiveText(text) {
   return null;
 }
 
-export function reviewEvent(rawEvent, rawTargetDomain) {
+export const REVIEW_TTL_CLASSES = Object.freeze(new Set(['short_term', 'long_term']));
+
+function validateReviewOptions(rawOptions) {
+  if (rawOptions === undefined || rawOptions === null) {
+    return { ok: true, ttlClass: undefined };
+  }
+  if (!isPlainObject(rawOptions) || hasUnsafePropertyDescriptor(rawOptions)) {
+    return { ok: false, ttlClass: undefined };
+  }
+  const keys = Object.keys(rawOptions);
+  if (keys.some((k) => k !== 'ttlClass')) {
+    return { ok: false, ttlClass: undefined };
+  }
+  if (rawOptions.ttlClass === undefined) {
+    return { ok: true, ttlClass: undefined };
+  }
+  if (typeof rawOptions.ttlClass !== 'string' || !REVIEW_TTL_CLASSES.has(rawOptions.ttlClass)) {
+    return { ok: false, ttlClass: undefined };
+  }
+  return { ok: true, ttlClass: rawOptions.ttlClass };
+}
+
+export function reviewEvent(rawEvent, rawTargetDomain, rawOptions = undefined) {
   try {
+    const cleanOptions = validateReviewOptions(rawOptions);
     const cleanEvent = validateReviewInput(rawEvent);
     const cleanTarget = validateReviewDomain(rawTargetDomain);
-    if (!cleanEvent || !cleanTarget) {
+    if (!cleanOptions.ok || !cleanEvent || !cleanTarget) {
       return Object.freeze({ decision: DECISIONS.BLOCK, event: null });
     }
 
@@ -160,7 +183,7 @@ export function reviewEvent(rawEvent, rawTargetDomain) {
     }
 
     // Whitelist copy only: never return caller's mutable reference.
-    const whitelistedEvent = Object.freeze({
+    const eventCopy = {
       version: cleanEvent.version,
       eventId: cleanEvent.eventId,
       timestamp: cleanEvent.timestamp,
@@ -173,7 +196,11 @@ export function reviewEvent(rawEvent, rawTargetDomain) {
       subjectId: cleanEvent.subjectId,
       topicKey: cleanEvent.topicKey,
       value: cleanEvent.value,
-    });
+    };
+    if (cleanOptions.ttlClass !== undefined) {
+      eventCopy.ttlClass = cleanOptions.ttlClass;
+    }
+    const whitelistedEvent = Object.freeze(eventCopy);
 
     return registerVerifiedResult(
       Object.freeze({
