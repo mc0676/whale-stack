@@ -1,5 +1,5 @@
 import { DECISIONS, LIMITS, REASON_CODES } from './constants.mjs';
-import { hasUnsafeControlChars, isPlainObject, isSafeToken } from './contract.mjs';
+import { hasUnsafeControlChars, isPlainObject, isSafeToken, utf8ByteLength } from './contract.mjs';
 import {
   buildExplanation,
   extractUpstreamState,
@@ -393,8 +393,8 @@ export function guardOutbound(input, options = {}) {
       );
     }
 
-    const totalLen = parts.reduce((acc, p) => acc + p.length, 0);
-    if (totalLen > LIMITS.MAX_TEXT_LENGTH * 2) {
+    const totalBytes = parts.reduce((acc, p) => acc + utf8ByteLength(p), 0);
+    if (totalBytes > LIMITS.MAX_TEXT_LENGTH * 2) {
       return Object.freeze({
         decision: DECISIONS.BLOCK,
         text: '[BLOCKED_BY_R8_FILTER]',
@@ -544,7 +544,7 @@ export function createOutboundGuard(options = {}) {
     }
 
     turn.buffer += chunk;
-    if (turn.buffer.length > maxBufferChars) {
+    if (utf8ByteLength(turn.buffer) > maxBufferChars) {
       markClosed(turnId);
       return Object.freeze({
         emitted: '',

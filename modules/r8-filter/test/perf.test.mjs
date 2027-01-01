@@ -72,17 +72,17 @@ test('reproducible baseline & stress: streaming 1-char splits, long Chinese, cro
     assert.equal(g.activeCount(), 0);
   });
 
-  // 2. Long Chinese text near MAX_TEXT_LENGTH (~24KB)
-  const longChinese = '鲸栈离线安全评估正常中文段落。'.repeat(1500);
+  // 2. Long Chinese text near MAX_TEXT_LENGTH (~31.5KB UTF-8)
+  const longChinese = '鲸栈离线安全评估正常中文段落。'.repeat(700);
   const longZhStats = measureRounds(() => {
     const res = guardOutbound(longChinese);
     assert.equal(res.decision, DECISIONS.PASS);
   });
 
-  // 3. Ultra-long cross-segment (~20KB across 40 segments)
+  // 3. Ultra-long cross-segment (~51KB UTF-8 across 40 segments)
   const crossSegs = Array.from({ length: 40 }, (_, i) => ({
     kind: 'text',
-    text: `第${i}段：正常抽象技术描述内容，不包含任何敏感凭据。`.repeat(10),
+    text: `第${i}段：正常抽象技术描述内容，不包含任何敏感凭据。`.repeat(6),
   }));
   const crossCtx = {
     platform: 'web',

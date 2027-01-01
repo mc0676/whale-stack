@@ -6,6 +6,7 @@ import {
   isPlainObject,
   isSafeToken,
   isValidTimestamp,
+  utf8ByteLength,
 } from './contract.mjs';
 import { registerVerifiedResult } from './policy.mjs';
 import { redactText } from './redact.mjs';
@@ -85,7 +86,7 @@ function validateReviewInput(rawEvent) {
   if (
     typeof rawEvent.value !== 'string' ||
     !hasVisibleText(rawEvent.value) ||
-    rawEvent.value.length > LIMITS.MAX_TEXT_LENGTH
+    utf8ByteLength(rawEvent.value) > LIMITS.MAX_TEXT_LENGTH
   ) {
     return null;
   }

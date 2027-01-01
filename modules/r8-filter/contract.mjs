@@ -38,6 +38,10 @@ export function isSafeToken(value) {
   return typeof value === 'string' && value.length <= LIMITS.MAX_ID_LENGTH && SAFE_TOKEN_RE.test(value);
 }
 
+export function utf8ByteLength(text) {
+  return typeof text === 'string' ? Buffer.byteLength(text, 'utf8') : 0;
+}
+
 export function isValidTimestamp(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
@@ -224,7 +228,7 @@ export function validateEnvelope(input) {
   if (typeof text !== 'string') {
     return { ok: false, reason: 'invalid_text' };
   }
-  if (text.length > LIMITS.MAX_TEXT_LENGTH) {
+  if (utf8ByteLength(text) > LIMITS.MAX_TEXT_LENGTH) {
     return { ok: false, reason: 'oversized_text' };
   }
 

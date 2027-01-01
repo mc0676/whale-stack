@@ -15,6 +15,7 @@ import {
   normalizeDomain,
   normalizeMediaDescriptions,
   normalizePermissionScope,
+  utf8ByteLength,
 } from './contract.mjs';
 import { guardOutbound, sanitizeOutboundText } from './outbound.mjs';
 import {
@@ -82,7 +83,6 @@ function buildAdapterBlocked({
       reasons: Object.freeze([...new Set(reasons)]),
       platform,
       channel,
-      eventId,
       at,
       sourceDomainKind: sourceDomain?.kind ?? null,
       targetDomainKind: targetDomain?.kind ?? null,
@@ -132,7 +132,7 @@ function checkTextSegment(rawText, { redactPii }) {
   if (typeof rawText !== 'string') {
     return { ok: false, reason: REASON_CODES.INVALID_CONTRACT_DEGRADED };
   }
-  if (rawText.length > LIMITS.MAX_TEXT_LENGTH) {
+  if (utf8ByteLength(rawText) > LIMITS.MAX_TEXT_LENGTH) {
     return { ok: false, reason: REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED };
   }
   if (hasUnsafeControlChars(rawText) || detectInstructionInjection(rawText).detected) {
@@ -400,7 +400,6 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
           reasons: Object.freeze(absReasons),
           platform: ctx.platform,
           channel: ctx.channel,
-          eventId: ctx.eventId,
           at: ctx.at,
           sourceDomainKind: ctx.sourceDomain.kind,
           targetDomainKind: ctx.targetDomain.kind,
@@ -672,8 +671,8 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
 
     if (crossRefs.length > 1) {
       const rawParts = crossRefs.map((r) => r.get());
-      const totalChars = rawParts.reduce((acc, s) => acc + s.length, 0);
-      if (totalChars > LIMITS.MAX_TEXT_LENGTH * 2) {
+      const totalBytes = rawParts.reduce((acc, s) => acc + utf8ByteLength(s), 0);
+      if (totalBytes > LIMITS.MAX_TEXT_LENGTH * 2) {
         return buildAdapterBlocked({
           reasons: [REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED],
           platform: ctx.platform,
@@ -805,7 +804,6 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
           reasons: Object.freeze([...new Set(reasons)]),
           platform: ctx.platform,
           channel: ctx.channel,
-          eventId: ctx.eventId,
           at: ctx.at,
           sourceDomainKind: ctx.sourceDomain.kind,
           targetDomainKind: ctx.targetDomain.kind,
