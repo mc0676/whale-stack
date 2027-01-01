@@ -2,27 +2,31 @@
 
 独立离线 Node 24 ESM 建议引擎（零外部依赖、无网络/付费调用、无落库、不改实际注入与权重）。
 
-## 1. 公开接口与模块职责
+## 1. 公开接口与本轮修复
 
-- **批处理建议引擎**（[engine.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/engine.mjs)）：`analyzeMemoryDeepening({ memories, evidence, asOf, policy })` — 输出 `consolidation`、`decay`（`recommendedEffect: 'lower_priority'`）、`correction`、`person_impression` 建议。
-- **联合验收无状态入口**（[reviewed.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/reviewed.mjs)）：`analyzeReviewed(rows, asOf, options)`、`validateReviewedEvent`、`isReviewedEventExpired`、`REVIEWED_DOMAIN_KINDS`。
-- **增量可撤回账本**（[ledger.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/ledger.mjs)）：`createReviewedLedger({ snapshot, policy, limits })` — 仅存 SHA-256 `valueHash` 与元数据，支持撤回墓碑、单调淘汰水位线防复活、保守冲突暂扣、原子快照恢复及过期清理。
-- **UTF-8 预算建议选择器**（[selector.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/selector.mjs)）：`selectMemorySuggestions(input)`、`toTrustedScope(scope)`、`SELECTOR_CATEGORIES`、`OMISSION_REASONS`。
-- **公开契约只读适配与闭环演练**（[adapter.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/adapter.mjs)、[lifecycle.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/lifecycle.mjs)）：`adaptLegacyMemoryRecords()`、`compareBridgePolicies()`、`runImpressionForgettingCycle()`。
+- **现有导出零新增**：`analyzeMemoryDeepening`、`analyzeReviewed`、`createReviewedLedger`、`selectMemorySuggestions`、`toTrustedScope`、`adaptLegacyMemoryRecords`、`compareBridgePolicies`、`runImpressionForgettingCycle` 等 25 项导出保持不变。
+- **本轮缺陷修复**（[selector.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/selector.mjs)）：补齐 `ttlClass === 'short_term'` / `ephemeral: true` 的 `shortTermTtlMs`（默认 30 天）过期校验，确保显式 `short_term` 的一年前证据在 `analyzeReviewed`、`createReviewedLedger` 与 `selectMemorySuggestions` 三处均不会为当下行动背书。
 
-## 2. 长期事实 vs 短期行动证据有效期统一（同策略同输入一致）
+## 2. 离线可观测性验收 ([observability_check.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/bench/observability_check.mjs))
 
-- **根因与修复**：此前 `DEFAULT_LEDGER_POLICY.factStaleAfterMs` 默认 30 天导致 `createReviewedLedger` 误淘汰长期事实的早期支撑证据，与 `analyzeReviewed` 在 30/31/60/365 天结果不一致。现统一为 `isReviewedEventExpired(ev, asOf, policy)`：
-  1. **长期事实（默认 `ttlClass: 'long_term'`）**：默认 `factStaleAfterMs: null`（不因时间自动过期），`createReviewedLedger` 与 `analyzeReviewed` 在 30/31/60/365 天完全一致；若调用方显式配置有限 `factStaleAfterMs`，两入口按同一策略同步生效。
-  2. **短期/可行动证据（`ttlClass: 'short_term'` / `ephemeral: true` 或 `validUntil`）**：统一按 `shortTermTtlMs`（默认 30 天）或 `asOf > validUntil` 过期淘汰，过期后补充新证据可正常再巩固。
-  3. **受保护事实（`explicitRemember` / `importantExperience`）**：无论默认或收紧 `factStaleAfterMs`，均不受时间自动遗忘（除非显式撤回或超过 `validUntil`）。
+- **运行方式**：`node modules/r8-memory/bench/observability_check.mjs`（纯离线抽象夹具，`simulatedOnly: true, realUsage: false`，输出严格 `<= 4KB` 脱敏 JSON 摘要，样本不足返回 `status: 'insufficient_data'` 与 `'unknown'`，不误报正常或 `0`）。
+- **主线可用指标**：
+  - `overConsolidation`（`short_term` 过期误巩固检查）
+  - `evidenceMissing`（`diagnostics.rejectedEvidence` 来源缺失统计）
+  - `criticalDetailOmissionRate`（`1 - selector.stats.coverageRate` 新窗关键细节遗漏率）
+  - `crossDomainLeaks`（`selector.stats.crossDomainLeaked` 跨域泄露计数，恒为 `0`）
+  - `retractionIntegrityFailures`（撤回墓碑过期+重启+重放复活检测）
+  - `conflictCount` 与 `selectorUsedBytes`（冲突与字节预算开销）
+- **待补指标（需主线联调后接入）**：
+  - 真实线上召回命中率与注入前后回答质量对照（需 `bridge/src/control.mjs` 与监控面板上报）。
+  - 真实 SQLite 持久化层读取延迟与 `VACUUM`/备份周期下的实际堆内存峰值。
 
-## 3. 离线验收与性能基线
+## 3. 离线验收结果
 
-- `node --test modules/r8-memory/test/*.test.mjs`：**62/62 通过**（0 失败，0 跳过；含 [expiry_parity.test.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/test/expiry_parity.test.mjs) 30/31/60/365 天复现、短期过期+新证据、重启、策略变更与受保护事实校验）。
-- `node modules/r8-memory/bench/benchmark.mjs`：`engine_20k_mem_5k_ev` p50 `98.08 ms`，`engine_5k_mem_5k_ev` p50 `42.92 ms`，`selector_5k_cjk_quotes_8k_budget` p50 `10.37 ms`，`ledger_restart_vs_full_consistency_2k` p50 `24.89 ms`。
+- `node --test modules/r8-memory/test/*.test.mjs`：**65/65 通过**（0 失败，0 跳过；含 [observability.test.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/test/observability.test.mjs) 1 年前 `short_term` 拦截、`unknown` vs `0` 区分及 5 类故障注入验证）。
+- `node modules/r8-memory/bench/observability_check.mjs`：通过（输出 296 字节 <= 4KB，`status: "pass"`，`simulatedOnly: true`）。
 
 ## 4. 局限与回退方案
 
-- **局限**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；`createReviewedLedger` 与 `analyzeReviewed` 若传入不同 `policy`（如显式配置有限 `factStaleAfterMs`）会产生声明内的策略差异。
+- **局限**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；`observability_check.mjs` 仅基于抽象夹具与故障注入验证。
 - **回退方案**：本模块完全隔离于 `modules/r8-memory/`，未改动 `bridge/`、`memory/` 与 `contracts/`；主线接入异常时关闭开关或移除引用即可零副作用回退。

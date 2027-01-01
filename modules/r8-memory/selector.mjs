@@ -16,6 +16,7 @@ import {
   validateDomainTriplet,
   valuesEqual,
 } from './validate.mjs';
+import { DEFAULT_REVIEWED_SHORT_TERM_TTL_MS } from './reviewed.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -170,6 +171,7 @@ export function selectMemorySuggestions(input = {}) {
     query = {},
     byteBudget = 4096,
     maxChatterItems = 2,
+    shortTermTtlMs = DEFAULT_REVIEWED_SHORT_TERM_TTL_MS,
     retractedEventIds = [],
     candidates = [],
   } = input || {};
@@ -295,6 +297,22 @@ export function selectMemorySuggestions(input = {}) {
         ? parseTimestamp(raw.validUntil)
         : null;
     if (validUntil !== null && asOf > validUntil) {
+      recordOmission({
+        id,
+        topicKey: raw.topicKey.trim(),
+        reason: OMISSION_REASONS.OUTDATED,
+      });
+      continue;
+    }
+
+    const isShortTerm = raw.ttlClass === 'short_term' || raw.ephemeral === true;
+    if (
+      isShortTerm &&
+      typeof shortTermTtlMs === 'number' &&
+      Number.isFinite(shortTermTtlMs) &&
+      shortTermTtlMs > 0 &&
+      asOf - ts >= shortTermTtlMs
+    ) {
       recordOmission({
         id,
         topicKey: raw.topicKey.trim(),
