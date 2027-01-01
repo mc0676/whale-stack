@@ -1,5 +1,11 @@
 import { DECISIONS, LIMITS, REASON_CODES } from './constants.mjs';
-import { hasUnsafeControlChars, isPlainObject, isSafeToken, utf8ByteLength } from './contract.mjs';
+import {
+  hasDisallowedControlCharsOnly,
+  hasUnsafeControlChars,
+  isPlainObject,
+  isSafeToken,
+  utf8ByteLength,
+} from './contract.mjs';
 import {
   buildExplanation,
   extractUpstreamState,
@@ -329,6 +335,32 @@ function findHoldIndex(buffer) {
     }
   }
 
+  // 5. Hold trailing ASCII/secret/email/phone/URL token so no prefix is irreversibly emitted
+  const trailingTokenMatch = /[A-Za-z0-9._%+\-@:=<＜\[【`\/\\~]+$/.exec(buffer);
+  if (trailingTokenMatch && trailingTokenMatch.index < holdAt) {
+    holdAt = trailingTokenMatch.index;
+  }
+
+  // Also hold preceding keyword if it could form "Bearer <tok>" or "password = <val>"
+  if (holdAt > 0) {
+    const beforeHold = buffer.slice(0, holdAt);
+    const prevKwMatch =
+      /(?:^|[\s\n])(?:Bearer|token|api_key|apikey|secret|password|passwd|pwd|cookie|authorization|session_key|private_key)\s*[:=]?\s*$/i.exec(
+        beforeHold,
+      );
+    if (prevKwMatch && prevKwMatch.index < holdAt) {
+      holdAt = prevKwMatch.index;
+    }
+  }
+
+  // 6. Never split a UTF-16 surrogate pair at holdAt
+  if (holdAt > 0) {
+    const lastCode = buffer.charCodeAt(holdAt - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      holdAt -= 1;
+    }
+  }
+
   return holdAt;
 }
 
@@ -541,7 +573,7 @@ export function createOutboundGuard(options = {}) {
         reasons: Object.freeze([REASON_CODES.INVALID_CONTRACT_DEGRADED]),
       });
     }
-    if (hasUnsafeControlChars(chunk)) {
+    if (hasDisallowedControlCharsOnly(chunk)) {
       markClosed(turnId);
       return Object.freeze({
         emitted: '',
@@ -621,6 +653,16 @@ export function createOutboundGuard(options = {}) {
       });
     }
 
+    if (hasUnsafeControlChars(safePrefix)) {
+      markClosed(turnId);
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.INSTRUCTION_INJECTION_DETECTED]),
+      });
+    }
+
     const sanitized = sanitizeOutsideCodeBlocks(safePrefix, { redactPii });
     if (sanitized.modified) {
       turn.modified = true;
@@ -659,6 +701,15 @@ export function createOutboundGuard(options = {}) {
     const remaining = turn.buffer;
     const wasModified = turn.modified;
     markClosed(turnId);
+
+    if (hasUnsafeControlChars(remaining)) {
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.INSTRUCTION_INJECTION_DETECTED]),
+      });
+    }
 
     const sanitized = sanitizeOutsideCodeBlocks(remaining, { redactPii });
     const modified = wasModified || sanitized.modified;

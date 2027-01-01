@@ -46,6 +46,11 @@ export function isValidTimestamp(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
+export function hasDisallowedControlCharsOnly(text) {
+  if (typeof text !== 'string') return true;
+  return UNSAFE_BIDI_OR_NUL_RE.test(text) || DISALLOWED_CONTROL_RE.test(text);
+}
+
 export function hasUnsafeControlChars(text) {
   if (typeof text !== 'string') return true;
   if (typeof text.isWellFormed === 'function' && !text.isWellFormed()) {
