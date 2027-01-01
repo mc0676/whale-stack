@@ -268,3 +268,73 @@ test('counterexamples: UTC-5 timezone DND, globalLurk blocks reverify, and futur
   assert.equal(blockedConfirm.reason, 'global_lurk');
   assert.equal(adapter.getReservedMicroCny(), 0);
 });
+
+test('empty interests cancels pending proposal immediately, reconcilePending cancels dropped topics, and requireFreshInterests defaults on adapter', () => {
+  const dom = makeDomain('d-rec', 's-rec');
+  const ctx = {
+    domain: dom,
+    scopeId: 'sc-1',
+    subjectId: 'sub-1',
+    allowStudy: true,
+    studyCostMicroCny: 250,
+  };
+  const sessionOptions = { cooldownMs: 50, dedupeWindowMs: 50 };
+
+  // 1. Empty interests [] immediately cancels pending proposal and releases reservation
+  const aEmpty = createLifeAdapter({
+    enabled: true,
+    context: ctx,
+    budgetContract: makeBudgetContract(2000),
+    sessionOptions,
+  });
+  const pEmpty = aEmpty.evaluate({
+    now: T_BASE,
+    interests: [makeInterest('t-empty', T_BASE - 10, ['e1', 'e2'], dom)],
+  });
+  assert.equal(pEmpty.status, 'proposed');
+  assert.equal(aEmpty.getReservedMicroCny(), 250);
+  const afterEmpty = aEmpty.evaluate({ now: T_BASE + 100, interests: [] });
+  assert.equal(afterEmpty.action, LIFE_ACTIONS.IDLE);
+  assert.equal(aEmpty.getReservedMicroCny(), 0);
+
+  // 2. reconcilePending: true cancels topicA when updated full snapshot only contains topicB
+  const aRec = createLifeAdapter({
+    enabled: true,
+    reconcilePending: true,
+    context: ctx,
+    budgetContract: makeBudgetContract(2000),
+    sessionOptions,
+  });
+  const pA = aRec.evaluate({
+    now: T_BASE,
+    interests: [makeInterest('topic-a', T_BASE - 10, ['a1', 'a2'], dom)],
+  });
+  assert.equal(pA.status, 'proposed');
+  assert.equal(aRec.getReservedMicroCny(), 250);
+  const pB = aRec.evaluate({
+    now: T_BASE + 100,
+    interests: [makeInterest('topic-b', T_BASE + 90, ['b1', 'b2'], dom)],
+  });
+  assert.equal(pB.status, 'proposed');
+  assert.equal(aRec.getReservedMicroCny(), 250); // topic-a cancelled, only topic-b reserved
+
+  // 3. requireFreshInterests: true rejects confirmation without interests and releases reservation
+  const aFresh = createLifeAdapter({
+    enabled: true,
+    requireFreshInterests: true,
+    context: ctx,
+    budgetContract: makeBudgetContract(2000),
+    sessionOptions,
+  });
+  const pFresh = aFresh.evaluate({
+    now: T_BASE,
+    interests: [makeInterest('topic-f', T_BASE - 10, ['f1', 'f2'], dom)],
+  });
+  assert.equal(pFresh.status, 'proposed');
+  assert.equal(aFresh.getReservedMicroCny(), 250);
+  const rejected = aFresh.reverifyAndConfirm(pFresh.proposalId, { now: T_BASE + 100, authorized: true });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.cancelledReservation, true);
+  assert.equal(rejected.reason, 'fresh_upstream_evidence_required');
+  assert.equal(aFresh.getReservedMicroCny(), 0);
+});

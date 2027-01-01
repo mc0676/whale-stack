@@ -119,6 +119,7 @@ export function createShadowLifecycle(options = {}) {
   const maxLatestInterests = options.maxLatestInterests ?? 10_000;
   const maxFeedbackTopics = options.maxFeedbackTopics ?? 200;
   const maxShareCooldowns = options.maxShareCooldowns ?? 500;
+  const reconcilePending = Boolean(options.reconcilePending);
 
   const session = createReviewedSession({
     ...options.sessionOptions,
@@ -444,6 +445,38 @@ export function createShadowLifecycle(options = {}) {
 
     if (interests !== undefined) {
       setReviewedInterests(interests);
+      const currentPartitionKey = makePartitionKey(
+        currentContext.domain,
+        currentContext.scopeId,
+        currentContext.subjectId
+      );
+      const snap = session.exportSnapshot();
+      for (const p of snap.proposals) {
+        if (
+          p.status !== SESSION_PROPOSAL_STATUSES.PENDING ||
+          p.partitionKey !== currentPartitionKey
+        ) {
+          continue;
+        }
+        if (latestInterests.length === 0) {
+          session.cancel(p.proposalId, { now });
+        } else if (reconcilePending) {
+          if (!verifyEvidenceForProposal(p, now, latestInterests).ok) {
+            session.cancel(p.proposalId, { now });
+          }
+        } else {
+          const hasMatchingTopic = latestInterests.some(
+            (item) =>
+              sameReviewedDomain(item.domain, p.domain) &&
+              item.scopeId === p.scopeId &&
+              item.subjectId === p.subjectId &&
+              item.topicKey === p.topicKey
+          );
+          if (hasMatchingTopic && !verifyEvidenceForProposal(p, now, latestInterests).ok) {
+            session.cancel(p.proposalId, { now });
+          }
+        }
+      }
     }
 
     if (currentContext.interacting) {

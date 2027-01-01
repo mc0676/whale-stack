@@ -87,6 +87,8 @@ function evaluateDndWindow(now, timezoneOffsetMinutes, dnd) {
 
 export function createLifeAdapter(options = {}) {
   let enabled = options.enabled === true; // Default-disabled gray rollout
+  const defaultRequireFreshInterests = Boolean(options.requireFreshInterests);
+  const reconcilePending = Boolean(options.reconcilePending);
   let globalLurk = Boolean(options.globalLurk);
   let manualPaused = Boolean(options.manualPaused);
   let timezoneOffsetMinutes = options.timezoneOffsetMinutes ?? 480; // Default UTC+8
@@ -109,6 +111,7 @@ export function createLifeAdapter(options = {}) {
     interestMaxAgeMs: options.interestMaxAgeMs,
     interestHalfLifeMs: options.interestHalfLifeMs,
     minInterestScore: options.minInterestScore,
+    reconcilePending,
   });
 
   function invalidateAllPending(now) {
@@ -348,7 +351,10 @@ export function createLifeAdapter(options = {}) {
         });
       }
     }
-    return lifecycle.reverifyAndConfirm(proposalId, args);
+    return lifecycle.reverifyAndConfirm(proposalId, {
+      ...args,
+      requireFreshInterests: args.requireFreshInterests ?? defaultRequireFreshInterests,
+    });
   }
 
   return {
