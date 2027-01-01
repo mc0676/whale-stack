@@ -7,6 +7,7 @@ import {
   validateReviewedDomain,
 } from './reviewed.mjs';
 import {
+  assertAbstractId,
   assertFiniteNumber,
   assertNonEmptyString,
   assertPositiveTimestamp as assertPositiveMs,
@@ -130,9 +131,9 @@ export function createReviewedSession(options = {}) {
         throw new TypeError(`Invalid proposal status: ${p.status}`);
       }
       const domain = validateReviewedDomain(p.domain, `proposals[${i}].domain`);
-      const scopeId = assertNonEmptyString(p.scopeId, `proposals[${i}].scopeId`);
-      const subjectId = assertNonEmptyString(p.subjectId, `proposals[${i}].subjectId`);
-      const topicKey = assertNonEmptyString(p.topicKey, `proposals[${i}].topicKey`);
+      const scopeId = assertAbstractId(p.scopeId, `proposals[${i}].scopeId`);
+      const subjectId = assertAbstractId(p.subjectId, `proposals[${i}].subjectId`);
+      const topicKey = assertAbstractId(p.topicKey, `proposals[${i}].topicKey`);
 
       if (!Array.isArray(p.eventIds)) {
         throw new TypeError(`proposals[${i}].eventIds must be an array`);
@@ -140,7 +141,7 @@ export function createReviewedSession(options = {}) {
       const cleanEventIds = [];
       const seenEvents = new Set();
       for (let j = 0; j < p.eventIds.length; j += 1) {
-        const eid = assertNonEmptyString(p.eventIds[j], `proposals[${i}].eventIds[${j}]`);
+        const eid = assertAbstractId(p.eventIds[j], `proposals[${i}].eventIds[${j}]`);
         if (!seenEvents.has(eid)) {
           seenEvents.add(eid);
           cleanEventIds.push(eid);

@@ -33,7 +33,8 @@ modules/r8-life/
 │   ├── observability.test.mjs  # 离线可观测性、故障注入归因、<4KB 脱敏摘要与数据不足拦截验收
 │   ├── upstream-contract.test.mjs # 上游 30 日边界、空数组清旧缓存、新鲜凭证要求与异常降级测试
 │   ├── packaging.test.mjs      # 最小打包、中文空格路径、跨进程重启、TZ/DST 对照与旧快照拒绝测试
-│   └── reliability-90d.test.mjs # 90 天虚拟时钟多会话、超时/撤权/终止清理、极端时间戳与 seq 边界测试
+│   ├── reliability-90d.test.mjs # 90 天虚拟时钟多会话、超时/撤权/终止清理、极端时间戳与 seq 边界测试
+│   └── privacy-sentinel.test.mjs # 隐私哨兵回归（拦截邮箱/密钥/控制符/空白/超长 ID，兼容中文/UUID/复合标识）
 └── HANDOFF.md                  # 本文档
 
 最小运行打包必需文件（10 个纯 ESM 文件，零外部依赖、零 `node_modules`）：
@@ -102,7 +103,7 @@ const adapter = createLifeAdapter({
 ## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **70/70 通过**（0 失败，0 跳过），含 90 天虚拟时钟多会话（2160 ticks、每 15 天重启、快照体积 `< 64KB`）、超时/撤权/终止清理、`timestamp=1`、`seq` 逼近 `Number.MAX_SAFE_INTEGER`、跨日单次结算与时钟回退校验。
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **72/72 通过**（0 失败，0 跳过），含隐私哨兵全路径零回显/零残留回归（`assertAbstractId` 拦截邮箱/URI/密钥前缀/控制符/空白/`>128` 长度，兼容正常中文、标准 UUID 与合法复合标识）。
 - 轻量离线可观测性验收：`node --test modules/r8-life/test/observability.test.mjs` -> **3/3 通过**（输出脱敏摘要 `< 4KB`，零新生产导出）
   - **主线可用指标**：发起/延期/放弃/打断/无需动作/提前确认拒绝/实际确认/重复计数、$O(1)$ 预留与零泄漏校验、失败原因归因（缺授权/用户打断/预算耗尽/证据撤回/撤权）及数据不足拦截（`insufficient_data`）。
   - **待补指标**：真实线上模型耗时分位、真实外部工具执行成功率及真实账本结算对账延迟（需合入主线观测面板后采集）。

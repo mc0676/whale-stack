@@ -9,6 +9,7 @@ import {
 } from './reviewed.mjs';
 import { SESSION_PROPOSAL_STATUSES, createReviewedSession } from './session.mjs';
 import {
+  assertAbstractId,
   assertFiniteNumber,
   assertNonEmptyString,
   assertPositiveTimestamp as assertPositiveMs,
@@ -63,8 +64,8 @@ function validateLifecycleContext(ctx) {
     throw new TypeError('context must be a plain object');
   }
   const domain = validateReviewedDomain(ctx.domain, 'context.domain');
-  const scopeId = assertNonEmptyString(ctx.scopeId, 'context.scopeId');
-  const subjectId = assertNonEmptyString(ctx.subjectId, 'context.subjectId');
+  const scopeId = assertAbstractId(ctx.scopeId, 'context.scopeId');
+  const subjectId = assertAbstractId(ctx.subjectId, 'context.subjectId');
   const allowStudy = Boolean(ctx.allowStudy);
   const allowPrivateShare = Boolean(ctx.allowPrivateShare);
   const trustedSubject = Boolean(ctx.trustedSubject);
@@ -181,12 +182,12 @@ export function createShadowLifecycle(options = {}) {
     }
     return interests.map((item) => {
       const domain = validateReviewedDomain(item.domain, 'interest.domain');
-      const scopeId = assertNonEmptyString(item.scopeId, 'interest.scopeId');
-      const subjectId = assertNonEmptyString(item.subjectId, 'interest.subjectId');
-      const topicKey = assertNonEmptyString(item.topicKey, 'interest.topicKey');
+      const scopeId = assertAbstractId(item.scopeId, 'interest.scopeId');
+      const subjectId = assertAbstractId(item.subjectId, 'interest.subjectId');
+      const topicKey = assertAbstractId(item.topicKey, 'interest.topicKey');
       const timestamp = assertPositiveMs(item.timestamp, 'interest.timestamp');
       const eventIds = Array.isArray(item.eventIds)
-        ? Array.from(new Set(item.eventIds.map((id) => assertNonEmptyString(id, 'interest.eventId'))))
+        ? Array.from(new Set(item.eventIds.map((id) => assertAbstractId(id, 'interest.eventId'))))
         : [];
       const score =
         item.score !== undefined
@@ -300,7 +301,7 @@ export function createShadowLifecycle(options = {}) {
   function retractEvent({ domain, scopeId, subjectId, topicKey, eventId, now }) {
     latestInterests = null;
     assertPositiveMs(now, 'now');
-    const eid = assertNonEmptyString(eventId, 'eventId');
+    const eid = assertAbstractId(eventId, 'eventId');
     const partitionKey = makePartitionKey(domain, scopeId, subjectId);
     const topicLockKey = makeTopicLockKey(partitionKey, topicKey);
     const entry = evidence.get(topicLockKey);
@@ -766,9 +767,9 @@ export function createShadowLifecycle(options = {}) {
         }
         const [k, v] = entryPair;
         const domain = validateReviewedDomain(v.domain, 'evidence.domain');
-        const scopeId = assertNonEmptyString(v.scopeId, 'evidence.scopeId');
-        const subjectId = assertNonEmptyString(v.subjectId, 'evidence.subjectId');
-        const topicKey = assertNonEmptyString(v.topicKey, 'evidence.topicKey');
+        const scopeId = assertAbstractId(v.scopeId, 'evidence.scopeId');
+        const subjectId = assertAbstractId(v.subjectId, 'evidence.subjectId');
+        const topicKey = assertAbstractId(v.topicKey, 'evidence.topicKey');
         const expectedKey = makeTopicLockKey(makePartitionKey(domain, scopeId, subjectId), topicKey);
         if (k !== expectedKey) {
           throw new TypeError('snapshot.evidence key mismatch with domain/scope/subject/topicKey');
@@ -776,7 +777,7 @@ export function createShadowLifecycle(options = {}) {
         const retracted = new Set();
         if (Array.isArray(v.retractedEvents)) {
           for (const eid of v.retractedEvents) {
-            retracted.add(assertNonEmptyString(eid, 'evidence.retractedEvent'));
+            retracted.add(assertAbstractId(eid, 'evidence.retractedEvent'));
           }
         }
         const active = new Map();
@@ -785,7 +786,7 @@ export function createShadowLifecycle(options = {}) {
             if (!Array.isArray(pair) || pair.length !== 2) {
               throw new TypeError('Invalid evidence.activeEvents entry');
             }
-            const eid = assertNonEmptyString(pair[0], 'evidence.activeEventId');
+            const eid = assertAbstractId(pair[0], 'evidence.activeEventId');
             const meta = pair[1];
             if (!meta || typeof meta !== 'object') {
               throw new TypeError('Invalid evidence.activeEvent metadata');

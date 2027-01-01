@@ -12,6 +12,38 @@ export function assertNonEmptyString(value, fieldName) {
   return value.trim();
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const EMAIL_PII_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const URI_PII_RE = /\b(?:https?:\/\/|mailto:|tel:)/i;
+const SECRET_TOKEN_RE =
+  /(?:^|[:=])(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----)/i;
+
+export function assertAbstractId(value, fieldName, { maxLength = 128 } = {}) {
+  if (typeof value !== 'string') {
+    throw new TypeError(`${fieldName} must be a non-empty abstract string`);
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new TypeError(`${fieldName} contains disallowed control characters`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new TypeError(`${fieldName} must be a non-empty abstract string`);
+  }
+  if (trimmed.length > maxLength) {
+    throw new RangeError(`${fieldName} exceeds max length (${maxLength})`);
+  }
+  if (/\s/.test(trimmed)) {
+    throw new TypeError(`${fieldName} must not contain whitespace`);
+  }
+  if (EMAIL_PII_RE.test(trimmed) || URI_PII_RE.test(trimmed)) {
+    throw new TypeError(`${fieldName} contains disallowed PII or URI pattern`);
+  }
+  if (SECRET_TOKEN_RE.test(trimmed)) {
+    throw new TypeError(`${fieldName} contains disallowed secret pattern`);
+  }
+  return trimmed;
+}
+
 export function assertTimestamp(value, fieldName = 'timestamp') {
   if (!Number.isInteger(value) || value < 0) {
     throw new TypeError(`${fieldName} must be a non-negative integer Unix ms`);

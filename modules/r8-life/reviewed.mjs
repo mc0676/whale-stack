@@ -1,6 +1,7 @@
 import { LIFE_ACTIONS, PERMISSION_SCOPES, REASON_CODES } from './constants.mjs';
 import { createLifePlanner } from './planner.mjs';
 import {
+  assertAbstractId,
   assertFiniteNumber,
   assertNonEmptyString,
   assertPositiveTimestamp,
@@ -23,8 +24,8 @@ export function validateReviewedDomain(domain, fieldName = 'domain') {
   if (!REVIEWED_DOMAIN_KINDS.includes(kind)) {
     throw new TypeError(`${fieldName}.kind must be one of: ${REVIEWED_DOMAIN_KINDS.join(', ')}`);
   }
-  const domainId = assertNonEmptyString(domain.domainId, `${fieldName}.domainId`);
-  const sessionId = assertNonEmptyString(domain.sessionId, `${fieldName}.sessionId`);
+  const domainId = assertAbstractId(domain.domainId, `${fieldName}.domainId`);
+  const sessionId = assertAbstractId(domain.sessionId, `${fieldName}.sessionId`);
   return { kind, domainId, sessionId };
 }
 
@@ -38,13 +39,13 @@ export function makePartitionKey(domain, scopeId, subjectId) {
     d.kind,
     d.domainId,
     d.sessionId,
-    assertNonEmptyString(scopeId, 'scopeId'),
-    assertNonEmptyString(subjectId, 'subjectId'),
+    assertAbstractId(scopeId, 'scopeId'),
+    assertAbstractId(subjectId, 'subjectId'),
   ]);
 }
 
 export function makeTopicLockKey(partitionKey, topicKey) {
-  return makeCollisionFreeKey([partitionKey, assertNonEmptyString(topicKey, 'topicKey')]);
+  return makeCollisionFreeKey([partitionKey, assertAbstractId(topicKey, 'topicKey')]);
 }
 
 export function sameReviewedDomain(a, b) {
@@ -62,12 +63,12 @@ export function validateReviewedEvent(e) {
   if (e.version !== 1) {
     throw new TypeError('event.version must be 1');
   }
-  const eventId = assertNonEmptyString(e.eventId, 'event.eventId');
+  const eventId = assertAbstractId(e.eventId, 'event.eventId');
   const timestamp = assertPositiveTimestamp(e.timestamp, 'event.timestamp');
   const domain = validateReviewedDomain(e.domain, 'event.domain');
-  const scopeId = assertNonEmptyString(e.scopeId, 'event.scopeId');
-  const subjectId = assertNonEmptyString(e.subjectId, 'event.subjectId');
-  const topicKey = assertNonEmptyString(e.topicKey, 'event.topicKey');
+  const scopeId = assertAbstractId(e.scopeId, 'event.scopeId');
+  const subjectId = assertAbstractId(e.subjectId, 'event.subjectId');
+  const topicKey = assertAbstractId(e.topicKey, 'event.topicKey');
   const value = assertNonEmptyString(e.value, 'event.value');
 
   return {
@@ -87,9 +88,9 @@ function validateReviewedInterest(item, index) {
     throw new TypeError(`interests[${index}] must be a plain object`);
   }
   const domain = validateReviewedDomain(item.domain, `interests[${index}].domain`);
-  const scopeId = assertNonEmptyString(item.scopeId, `interests[${index}].scopeId`);
-  const subjectId = assertNonEmptyString(item.subjectId, `interests[${index}].subjectId`);
-  const topicKey = assertNonEmptyString(item.topicKey, `interests[${index}].topicKey`);
+  const scopeId = assertAbstractId(item.scopeId, `interests[${index}].scopeId`);
+  const subjectId = assertAbstractId(item.subjectId, `interests[${index}].subjectId`);
+  const topicKey = assertAbstractId(item.topicKey, `interests[${index}].topicKey`);
   const timestamp = assertPositiveTimestamp(item.timestamp, `interests[${index}].timestamp`);
   if (!Array.isArray(item.eventIds)) {
     throw new TypeError(`interests[${index}].eventIds must be an array`);
@@ -97,7 +98,7 @@ function validateReviewedInterest(item, index) {
   const uniqueEventIds = [];
   const seen = new Set();
   for (let i = 0; i < item.eventIds.length; i += 1) {
-    const eid = assertNonEmptyString(item.eventIds[i], `interests[${index}].eventIds[${i}]`);
+    const eid = assertAbstractId(item.eventIds[i], `interests[${index}].eventIds[${i}]`);
     if (!seen.has(eid)) {
       seen.add(eid);
       uniqueEventIds.push(eid);
@@ -124,8 +125,8 @@ function validateReviewedContext(context) {
     throw new TypeError('context must be a plain object');
   }
   const domain = validateReviewedDomain(context.domain, 'context.domain');
-  const scopeId = assertNonEmptyString(context.scopeId, 'context.scopeId');
-  const subjectId = assertNonEmptyString(context.subjectId, 'context.subjectId');
+  const scopeId = assertAbstractId(context.scopeId, 'context.scopeId');
+  const subjectId = assertAbstractId(context.subjectId, 'context.subjectId');
   const now = assertPositiveTimestamp(context.now, 'context.now');
   const allowStudy = assertBoolean(context.allowStudy, 'context.allowStudy');
   const remainingMicroCny = assertFiniteNumber(context.remainingMicroCny, 'context.remainingMicroCny', { min: 0 });
