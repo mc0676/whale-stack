@@ -1,15 +1,12 @@
 import { LIFE_ACTIONS, PERMISSION_SCOPES, REASON_CODES } from './constants.mjs';
 import { createLifePlanner } from './planner.mjs';
-import { assertFiniteNumber, assertNonEmptyString } from './validate.mjs';
+import {
+  assertFiniteNumber,
+  assertNonEmptyString,
+  assertPositiveTimestamp,
+} from './validate.mjs';
 
 export const REVIEWED_DOMAIN_KINDS = Object.freeze(['group_chat', 'private_chat']);
-
-function assertPositiveTimestamp(value, fieldName = 'timestamp') {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new TypeError(`${fieldName} must be a positive integer Unix ms`);
-  }
-  return value;
-}
 
 function assertBoolean(value, fieldName) {
   if (typeof value !== 'boolean') {
@@ -33,6 +30,21 @@ export function validateReviewedDomain(domain, fieldName = 'domain') {
 
 export function makeCollisionFreeKey(parts) {
   return JSON.stringify(parts);
+}
+
+export function makePartitionKey(domain, scopeId, subjectId) {
+  const d = validateReviewedDomain(domain, 'domain');
+  return makeCollisionFreeKey([
+    d.kind,
+    d.domainId,
+    d.sessionId,
+    assertNonEmptyString(scopeId, 'scopeId'),
+    assertNonEmptyString(subjectId, 'subjectId'),
+  ]);
+}
+
+export function makeTopicLockKey(partitionKey, topicKey) {
+  return makeCollisionFreeKey([partitionKey, assertNonEmptyString(topicKey, 'topicKey')]);
 }
 
 export function sameReviewedDomain(a, b) {

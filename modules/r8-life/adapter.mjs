@@ -1,14 +1,7 @@
 import { LIFE_ACTIONS, MODULE_VERSION } from './constants.mjs';
 import { createShadowLifecycle } from './lifecycle.mjs';
 import { sameReviewedDomain } from './reviewed.mjs';
-import { assertFiniteNumber } from './validate.mjs';
-
-function assertPositiveMs(value, fieldName) {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new TypeError(`${fieldName} must be a positive integer ms`);
-  }
-  return value;
-}
+import { assertFiniteNumber, assertPositiveTimestamp as assertPositiveMs } from './validate.mjs';
 
 export function adaptBudgetContract(budgetContract) {
   if (!budgetContract || typeof budgetContract !== 'object' || Array.isArray(budgetContract)) {

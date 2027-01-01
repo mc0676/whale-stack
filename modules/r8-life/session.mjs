@@ -1,10 +1,17 @@
 import { LIFE_ACTIONS, MODULE_VERSION, REASON_CODES } from './constants.mjs';
 import {
   makeCollisionFreeKey,
+  makePartitionKey,
+  makeTopicLockKey,
   planReviewed,
   validateReviewedDomain,
 } from './reviewed.mjs';
-import { assertFiniteNumber, assertNonEmptyString, assertTimestamp } from './validate.mjs';
+import {
+  assertFiniteNumber,
+  assertNonEmptyString,
+  assertPositiveTimestamp as assertPositiveMs,
+  assertTimestamp,
+} from './validate.mjs';
 
 export const SESSION_PROPOSAL_STATUSES = Object.freeze({
   PENDING: 'pending',
@@ -28,29 +35,11 @@ const TERMINAL_STATUSES = new Set([
   SESSION_PROPOSAL_STATUSES.SETTLED,
 ]);
 
-function assertPositiveMs(value, fieldName) {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new TypeError(`${fieldName} must be a positive integer ms`);
-  }
-  return value;
-}
-
 function assertBoundedInt(value, fieldName, min = 1) {
   if (!Number.isInteger(value) || value < min) {
     throw new TypeError(`${fieldName} must be an integer >= ${min}`);
   }
   return value;
-}
-
-function makePartitionKey(domain, scopeId, subjectId) {
-  const d = validateReviewedDomain(domain, 'domain');
-  const sc = assertNonEmptyString(scopeId, 'scopeId');
-  const sb = assertNonEmptyString(subjectId, 'subjectId');
-  return makeCollisionFreeKey([d.kind, d.domainId, d.sessionId, sc, sb]);
-}
-
-function makeTopicLockKey(partitionKey, topicKey) {
-  return makeCollisionFreeKey([partitionKey, assertNonEmptyString(topicKey, 'topicKey')]);
 }
 
 function parseProposalSeq(proposalId) {

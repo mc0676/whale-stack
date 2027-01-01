@@ -104,6 +104,11 @@ modules/r8-life/
   `node -e "import('./modules/r8-life/index.mjs').then(m => console.log(JSON.stringify(m.runLongTermSimulation({ days: 30 }), null, 2)))"`
   - 实测输出（720 ticks，9 次断电重启）：`repeatRate: 0`、`userInterrupts: 60`、`idleOverhead: 0.5153`、`budgetImpact: { initialCumulativeMicroCny: 50000, spentMicroCny: 18000, remainingCumulativeMicroCny: 32000, finalReservedMicroCny: 0 }`、`actionCounts: { respond_user: 60, rest: 210, continue_study: 75, suggest_private_share: 0, defer: 4, idle: 371 }`。
 
+- **分层权威边界（已审计）**：
+  - `createLifePlanner()`（[planner.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/planner.mjs)）：底层许可/能量/冷却/预算门控，高层无法绕过。
+  - `createReviewedSession()`（[session.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/session.mjs)）：**唯一预留账本真相源**（$O(1)$ `totalReservedMicroCny` 与 `reservedByPartition` 经暴力求和不变量校验），上层不另设第二套预留计数。
+  - `createShadowLifecycle()`（[lifecycle.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/lifecycle.mjs)）与 `createLifeAdapter()`（[adapter.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/adapter.mjs)）：仅叠加执行前复核、三层预算与默认关闭灰度/时区勿扰，复用 `validate.mjs` 与 `reviewed.mjs` 统一校验与分区键生成。
+
 ## 5. 未覆盖项与剩余风险
 
 - **未覆盖项**：尚未接入真实主线调度器、真实预算账本（`contracts/budget.example.json` 运行时实例）或真实发送确认流；未在真实服务器环境联调（由 Codex 负责联合验收）。

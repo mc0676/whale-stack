@@ -19,6 +19,13 @@ export function assertTimestamp(value, fieldName = 'timestamp') {
   return value;
 }
 
+export function assertPositiveTimestamp(value, fieldName = 'timestamp') {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new TypeError(`${fieldName} must be a positive integer ms`);
+  }
+  return value;
+}
+
 export function assertFiniteNumber(value, fieldName, { min = -Infinity, max = Infinity } = {}) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
     throw new RangeError(`${fieldName} must be a finite number in [${min}, ${max}]`);

@@ -1,20 +1,18 @@
 import { createHash } from 'node:crypto';
 import { LIFE_ACTIONS, MODULE_VERSION, REASON_CODES } from './constants.mjs';
 import {
-  makeCollisionFreeKey,
+  makePartitionKey,
+  makeTopicLockKey,
   sameReviewedDomain,
   validateReviewedDomain,
   validateReviewedEvent,
 } from './reviewed.mjs';
 import { SESSION_PROPOSAL_STATUSES, createReviewedSession } from './session.mjs';
-import { assertFiniteNumber, assertNonEmptyString } from './validate.mjs';
-
-function assertPositiveMs(value, fieldName) {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new TypeError(`${fieldName} must be a positive integer ms`);
-  }
-  return value;
-}
+import {
+  assertFiniteNumber,
+  assertNonEmptyString,
+  assertPositiveTimestamp as assertPositiveMs,
+} from './validate.mjs';
 
 function digestValue(value) {
   return createHash('sha256').update(value.trim()).digest('hex').slice(0, 16);
@@ -30,21 +28,6 @@ function hasDistinctValueDigests(activeEvents) {
     }
   }
   return false;
-}
-
-function makePartitionKey(domain, scopeId, subjectId) {
-  const d = validateReviewedDomain(domain, 'domain');
-  return makeCollisionFreeKey([
-    d.kind,
-    d.domainId,
-    d.sessionId,
-    assertNonEmptyString(scopeId, 'scopeId'),
-    assertNonEmptyString(subjectId, 'subjectId'),
-  ]);
-}
-
-function makeTopicLockKey(partitionKey, topicKey) {
-  return makeCollisionFreeKey([partitionKey, assertNonEmptyString(topicKey, 'topicKey')]);
 }
 
 function validateThreeTierBudget(budget) {
