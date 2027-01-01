@@ -19,17 +19,32 @@ modules/r8-memory/
 └── lifecycle.mjs   # runImpressionForgettingCycle() 30 天闭环演练
 ```
 
-## 2. 隐私脱敏与诊断收敛 ([privacy_sentinel.test.mjs](test/privacy_sentinel.test.mjs))
+## 2. 主线剩余预算衔接示例
 
-- **不可见域、撤回、未验证与非法候选**：`selectMemorySuggestions()` 的 `omitted` 仅输出安全临时编号（`ref: 'cand_' + i`）与 `reason`，绝不回显原始 `id`（如邮箱）、`subjectId`、`topicKey`、`value` 或 `quote`；同类 `engine.mjs`、`ledger.mjs`、`adapter.mjs` 诊断与追溯输出均通过 `safeAbstractId()`（仅放行 `/^[A-Za-z0-9_.:-]{1,64}$/` 安全抽象 ID）脱敏。
-- **保留可信合法抽象 ID 兼容性**：常规抽象 ID（如 `c_core_2`、`e1`、`legacy_no_prov`）在域内正常保留，不破坏既有集成与测试契约。
+调用方须先扣除切窗增量与便签预留，再将**剩余字节**传给 `selectMemorySuggestions({ byteBudget })`（绝不分配总预算）：
+
+```js
+import { selectMemorySuggestions, toTrustedScope } from './index.mjs';
+
+const remainingMemoryBudget = 12288 - Math.min(windowDeltaBytes, 8192) - 1200; // 例如 2896
+const selection = selectMemorySuggestions({
+  asOf: Date.now(),
+  trustedScope: toTrustedScope({
+    domain: { kind: 'group_chat', domainId: 'd1', sessionId: 's1' },
+    scopeId: 'scope_1',
+  }),
+  query: { topicKeys: ['topic:release', 'topic:checklist'] },
+  byteBudget: Math.max(0, remainingMemoryBudget),
+  candidates,
+});
+```
 
 ## 3. 离线验收结果
 
-- `node --test modules/r8-memory/test/*.test.mjs`：**74/74 通过**（0 失败，0 跳过；含 [privacy_sentinel.test.mjs](test/privacy_sentinel.test.mjs) 异常邮箱/跨域同名/多语种全 JSON 哨兵验证、[timestamp_strict.test.mjs](test/timestamp_strict.test.mjs) 严格时间解析与 [packaging_compat.test.mjs](test/packaging_compat.test.mjs) 三时区/中文空格路径/跨进程重启验证）。
+- `node --test modules/r8-memory/test/*.test.mjs`：**75/75 通过**（0 失败，0 跳过；含 [budget_alignment.test.mjs](test/budget_alignment.test.mjs) 验证 `2896` 剩余字节、3 天同会话引用去重与完整引用保留、中文/换行/JSON 转义精确字节统计、切窗换回与私域零泄露）。
 - `node modules/r8-memory/bench/observability_check.mjs`：通过（296 字节 <= 4KB，`status: "pass"`，`simulatedOnly: true`）。
 
 ## 4. 未覆盖项与回退方案
 
-- **未覆盖项**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；主线接入时若上游传入含特殊字符的域内合法 ID，需在诊断消费侧适配安全 `ref` 编号。
+- **未覆盖项**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；`byteBudget` 依赖主线调用方准确扣除切窗增量与便签预留。
 - **回退方案**：本模块完全隔离于 `modules/r8-memory/`，未改动 `bridge/`、`memory/` 与 `contracts/`；主线接入异常时关闭开关或移除引用即可零副作用回退。
