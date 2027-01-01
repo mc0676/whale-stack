@@ -310,8 +310,8 @@ export function createLifeAdapter(options = {}) {
   }
 
   function reverifyAndConfirm(proposalId, args = {}) {
+    const now = args.now;
     if (!enabled || manualPaused || globalLurk) {
-      const now = args.now;
       if (now !== undefined) {
         assertPositiveMs(now, 'now');
         const c = lifecycle.cancel(proposalId, { now });
@@ -321,6 +321,30 @@ export function createLifeAdapter(options = {}) {
           cancelledReservation: c.ok,
           releasedMicroCny: c.releasedMicroCny ?? 0,
           reason: !enabled ? 'feature_disabled' : manualPaused ? 'manual_paused' : 'global_lurk',
+        });
+      }
+    }
+    if (now !== undefined) {
+      assertPositiveMs(now, 'now');
+      if (args.activeChannels?.groupActive || args.activeChannels?.privateActive) {
+        const c = lifecycle.cancel(proposalId, { now });
+        return makeSafeOutput({
+          ok: false,
+          verified: false,
+          cancelledReservation: c.ok,
+          releasedMicroCny: c.releasedMicroCny ?? 0,
+          reason: 'user_interaction_active',
+        });
+      }
+      const dndState = evaluateDndWindow(now, timezoneOffsetMinutes, dnd);
+      if (dndState.inDnd) {
+        const c = lifecycle.cancel(proposalId, { now });
+        return makeSafeOutput({
+          ok: false,
+          verified: false,
+          cancelledReservation: c.ok,
+          releasedMicroCny: c.releasedMicroCny ?? 0,
+          reason: 'dnd_quiet_window',
         });
       }
     }

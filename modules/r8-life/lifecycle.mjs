@@ -640,6 +640,22 @@ export function createShadowLifecycle(options = {}) {
       return cancelWithReason(proposalId, now, REASON_CODES.PERMISSION_DENIED);
     }
 
+    if (currentContext.interacting) {
+      return cancelWithReason(proposalId, now, REASON_CODES.USER_INTERACTION_ACTIVE);
+    }
+
+    if (currentContext.energy <= currentContext.lowEnergyThreshold) {
+      return cancelWithReason(proposalId, now, REASON_CODES.ENERGY_LOW);
+    }
+
+    if (isNightQuietHour(now)) {
+      return cancelWithReason(proposalId, now, 'night_quiet_hours');
+    }
+
+    if (topicFeedback.has(proposal.topicLockKey)) {
+      return cancelWithReason(proposalId, now, 'topic_dismissed');
+    }
+
     const evCheck = verifyEvidenceForProposal(proposal, now, interests);
     if (!evCheck.ok) {
       return cancelWithReason(proposalId, now, evCheck.reason);

@@ -28,7 +28,8 @@ modules/r8-life/
 │   ├── property.test.mjs       # 30 天断电回放与独立基准模型/性质测试（时钟跳变、缓存有界、不变量）
 │   ├── adapter.test.mjs        # 工程可用性适配层测试（默认关闭、DND 时区边界、nextWakeAt、暂停撤权、并发、dry-run）
 │   ├── perf-regression.test.mjs # 1k/5k 多域尾项不截断、seq 溢出、超载策略与无活动零定时器回归
-│   └── oracle.test.mjs         # 独立真值表、故意错误变异对照、O(1) 预留不变量与多域公平性测试
+│   ├── oracle.test.mjs         # 独立真值表、故意错误变异对照、O(1) 预留不变量与多域公平性测试
+│   └── reverify-gates.test.mjs # 确认前窗口门控矩阵（互动中、低精力、夜间静默、已解决、DND、私聊分享）
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -58,7 +59,7 @@ modules/r8-life/
 - `createShadowLifecycle({ context, budget, sessionOptions })` & `runShadowSimulation({ startMs, days })` & `runLongTermSimulation({ startMs, days })`：
   - **`setReviewedInterests(interests)` 与 `step(now)` 语义一致性**：调用 `setReviewedInterests(interests)` 会将最新脱敏兴趣快照持久保存在 `latestInterests`，随后调用 `step(now)`（不传 `{ interests }`）或 `step(now, { interests })` 均基于该快照执行决策；若改用 `ingestEvent`/`retractEvent` 则自动切回事件流模式。
   - **长期兴趣与动作边界**：支持 `interestHalfLifeMs` 指数衰减与 `minInterestScore` 阈值；`markTopicFeedback({ ..., kind: 'resolved' | 'not_interested', now })` 停止旧主题，仅在反馈之后收到 $\ge 2$ 条独立新 `eventIds` 时才重新考虑；`energy <= lowEnergyThreshold` 或夜间静默触发 `rest`；互动信号严格按 `(domain, scopeId, subjectId)` 分区隔离，绝不跨私聊泄漏；`suggest_private_share` 仅在 `domain.kind === 'private_chat'` 且 `allowPrivateShare === true && trustedSubject === true` 时建议且受冷却防重（绝不在 `group_chat` 或未授权/不可信私聊触发）。
-  - **执行前复核**：`reverifyAndConfirm()` 使用最新整组证据、当前权限、当前会话、成本一致性及三层预算复核，任一失效即取消预留并释放预算。
+  - **执行前复核**：`reverifyAndConfirm()` 在确认前窗口内重新校验互动状态（`interacting`）、低精力休息（`energy <= lowEnergyThreshold`）、夜间静默/DND（`night_quiet_hours` / `dnd_quiet_window`）、用户反馈（`topic_dismissed`）、撤权/冷却、最新整组证据、当前权限、当前会话、成本一致性及三层预算，任一失效即取消预留并释放预算；交互结束后仅恢复仍有效计划。
 
 输出（`decide(now)`）：
 - 动作枚举 `LIFE_ACTIONS`：`respond_user` | `rest` | `defer` | `continue_study` | `suggest_private_share` | `idle`
@@ -82,7 +83,7 @@ modules/r8-life/
 ## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **55/55 通过**（0 失败，0 跳过）
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **58/58 通过**（0 失败，0 跳过）
   - 独立真值表（8 项规范用例）+ 故意错误变异对照证明断言有效 + 多会话并发/同时间戳不同序号/完成回执重放/撤权与冷却并发/损坏快照原子拒绝 + 每步校验 $O(1)$ 预留计数严格等于暴力求和 + 随机重启/取消/时间跳变零空转与多域公平性。
   - 修复真值表检出的缺陷：`createShadowLifecycle` 对过期兴趣统一交由 `session.propose` 报告 `interest_expired`，避免误报 `no_plan_idle`。
 - 性能基线与优化对照（环境：Node `v24.16.0`、`x64`、`win32`、12 CPUs，预热 3 轮、正式 20 轮）：
