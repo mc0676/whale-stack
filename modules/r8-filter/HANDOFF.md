@@ -11,7 +11,7 @@
 - **旧入口**：`createCognitiveFilter(options)` / `filterContent(rawInput, options)`（支持 `mode: 'shadow'` 仅观测模式）。
 - **联合验收入口**：`reviewEvent(e, targetDomain, options?)`（`options.ttlClass` 仅接受 `'short_term' | 'long_term'`，未传保持 8 字段旧结构，拒绝自报）。
 - **统一输入适配**：`adaptUnifiedInput(rawPayload, trustedContext)`（仅采信 `trustedContext`）。
-- **外发防护**：`guardOutbound(input, options)` / `createOutboundGuard(options)`（UTF-8 字节限额、并发隔离、坏尾/断流/超限阻断）。
+- **外发防护**：`guardOutbound(input, options)` / `createOutboundGuard(options)`（UTF-8 字节限额、并发隔离、`sourceKey` 同号异源阻断、可选 `now`/`turnTimeoutMs` 离线 `sweep()` 清理、坏尾/断流/超限阻断及容量恢复不漏检）。
 - **离线评估**：`evaluateBatch(cases, { shadow })`。
 
 ```js
@@ -32,9 +32,9 @@ const reviewed = reviewEvent(
 ## 3. 离线验收结果
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 49 | pass 49 | fail 0 | skipped 0`
+- 结果：`tests 52 | pass 52 | fail 0 | skipped 0`
 - 已覆盖：
-  - 独立打包与跨进程重启（[test/packaging.test.mjs](test/packaging.test.mjs)）：仅拷贝 11 个运行文件至含中文与空格的临时目录、任意工作目录与干净环境变量下裸导入 `index.mjs` 正常运行并零污染退出；跨进程序列化 `upstream` 后保守阻断；UTF-8 字节限额（多字节中文超 32 KiB 降级阻断）；全阶段 `diagnostic` 不含用户给定 ID 或正文。
+  - 独立打包与跨进程重启（[test/packaging.test.mjs](test/packaging.test.mjs)）及会话清理与中断安全（[test/session.test.mjs](test/session.test.mjs)）：仅拷贝 11 个运行文件至含中文与空格的临时目录、任意工作目录与干净环境变量下裸导入 `index.mjs` 正常运行并零污染退出；跨进程序列化 `upstream` 后保守阻断；UTF-8 字节限额与全阶段 `diagnostic` 无用户 ID/正文；取消后迟到片段、重复结束、同 `turnId` 异 `sourceKey` 串流、虚拟时钟超时 `sweep()` 及容量打满后恢复均无泄漏。
   - 离线可观测性（[test/observability.test.mjs](test/observability.test.mjs)）：四阶段串联、重启丢失来源、拼接重放、回退单阶段、故障注入与 < 4 KB 脱敏摘要；样本不足返回 `insufficient_data`。
   - 主线可用指标：`decisions`、`degradedCount`、`streamCancelled`、`streamOverflow`、`riskRecallRate`、`falsePositiveRate`、`latencyP50Ms`/`latencyP95Ms`。
   - 待补指标：真实桥/宿主的端到端会话丢弃率、真实 QQ 历史样本误伤/漏出分布、跨进程持久化审计计数。

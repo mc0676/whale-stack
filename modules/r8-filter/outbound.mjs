@@ -463,9 +463,31 @@ export function createOutboundGuard(options = {}) {
     ? options.maxBufferChars
     : LIMITS.MAX_TEXT_LENGTH;
   const redactPii = options.redactPii !== false;
+  const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const turnTimeoutMs =
+    Number.isFinite(options.turnTimeoutMs) && options.turnTimeoutMs > 0
+      ? options.turnTimeoutMs
+      : 0;
 
   const turns = new Map();
   const closedSet = new Set();
+
+  function sweep() {
+    if (turnTimeoutMs <= 0) {
+      return 0;
+    }
+    const current = now();
+    const expired = [];
+    for (const [id, turn] of turns.entries()) {
+      if (current - turn.lastActiveAt >= turnTimeoutMs) {
+        expired.push(id);
+      }
+    }
+    for (const id of expired) {
+      markClosed(id);
+    }
+    return expired.length;
+  }
 
   function markClosed(turnId) {
     const existing = turns.get(turnId);
@@ -529,8 +551,16 @@ export function createOutboundGuard(options = {}) {
       });
     }
 
+    const sourceKey =
+      typeof pushOptions.sourceKey === 'string' && pushOptions.sourceKey.length > 0
+        ? pushOptions.sourceKey
+        : null;
+
     let turn = turns.get(turnId);
     if (!turn) {
+      if (turns.size >= maxActiveTurns && turnTimeoutMs > 0) {
+        sweep();
+      }
       if (turns.size >= maxActiveTurns) {
         return Object.freeze({
           emitted: '',
@@ -539,8 +569,19 @@ export function createOutboundGuard(options = {}) {
           reasons: Object.freeze([REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED]),
         });
       }
-      turn = { buffer: '', modified: false };
+      turn = { buffer: '', modified: false, sourceKey, lastActiveAt: now() };
       turns.set(turnId, turn);
+    } else if (turn.sourceKey !== sourceKey) {
+      // Same turnId reused by a different source/session -> block to prevent cross-stream mixing.
+      markClosed(turnId);
+      return Object.freeze({
+        emitted: '',
+        decision: DECISIONS.BLOCK,
+        heldLength: 0,
+        reasons: Object.freeze([REASON_CODES.PRIVACY_CROSS_DOMAIN_BLOCKED]),
+      });
+    } else {
+      turn.lastActiveAt = now();
     }
 
     turn.buffer += chunk;
@@ -689,6 +730,7 @@ export function createOutboundGuard(options = {}) {
     flush,
     abort,
     cancel: abort,
+    sweep,
     snapshot,
     activeCount: () => turns.size,
   });
