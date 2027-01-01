@@ -32,14 +32,17 @@ const reviewed = reviewEvent(
 ## 3. 离线验收结果
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 54 | pass 54 | fail 0 | skipped 0`
+- 结果：`tests 55 | pass 55 | fail 0 | skipped 0`
 - 已覆盖：
-  - 独立打包与跨进程重启（[test/packaging.test.mjs](test/packaging.test.mjs)）、会话清理与中断安全（[test/session.test.mjs](test/session.test.mjs)）及真流式 P0 回归（[test/streaming_p0.test.mjs](test/streaming_p0.test.mjs)）：仅拷贝 11 个运行文件至含中文与空格的临时目录、任意工作目录与干净环境变量下裸导入 `index.mjs` 正常运行并零污染退出；跨进程序列化 `upstream` 后保守阻断；UTF-8 字节限额与全阶段 `diagnostic` 无用户 ID/正文；取消后迟到片段、重复结束、同 `turnId` 异 `sourceKey` 串流、虚拟时钟超时 `sweep()`、单字符/任意两段/随机切分防 `password=` 与邮箱泄漏、非 BMP 代理对拆分及容量打满后恢复均无泄漏。
+  - 独立打包与跨进程重启（[test/packaging.test.mjs](test/packaging.test.mjs)）、会话清理与中断安全（[test/session.test.mjs](test/session.test.mjs)）、真流式 P0 回归（[test/streaming_p0.test.mjs](test/streaming_p0.test.mjs)）及发送前最后检查（[test/presend.test.mjs](test/presend.test.mjs)）：覆盖 11 个运行文件裸导入、跨进程序列化 `upstream` 阻断、UTF-8 字节限额、取消/重放/同号异源/虚拟时钟清理、单字与随机切分零泄漏、非 BMP 代理对拆分、以及输入→多段/流式→撤回→异常降级端到端与整段一致性。
   - 离线可观测性（[test/observability.test.mjs](test/observability.test.mjs)）：四阶段串联、重启丢失来源、拼接重放、回退单阶段、故障注入与 < 4 KB 脱敏摘要；样本不足返回 `insufficient_data`。
   - 主线可用指标：`decisions`、`degradedCount`、`streamCancelled`、`streamOverflow`、`riskRecallRate`、`falsePositiveRate`、`latencyP50Ms`/`latencyP95Ms`。
   - 待补指标：真实桥/宿主的端到端会话丢弃率、真实 QQ 历史样本误伤/漏出分布、跨进程持久化审计计数。
 
 ## 4. 未覆盖项与回退安全注意
 
-- **未覆盖项**：尚未接入真实 `bridge/`、`memory` 分支与 DSH 宿主联合验收；未在服务器隔离副本回放真实 QQ 历史样本；确定性规则对未列入清单的自定义标签名或语义隐晦间接泄漏仍存在漏检风险。
+- **超限、误伤与不支持的语义**：
+  - **超限**：单段文本限 `32 KiB` UTF-8 字节、跨段总长限 `64 KiB`、结构化嵌套限 6 层 / 64 键、流式默认 `128` 并发回合与 `32 KiB` 缓冲，超限一律保守降级阻断。
+  - **误伤边界**：独立真值表与 40+ 样本回归已验证中文技术标记、HTML 示例、围栏代码块、型号、时间戳、Emoji ZWJ 及 `tokenCount`/`passwordPolicy` 等零误伤；但流式遇超长无空白 ASCII 串超 `maxBufferChars` 会触发超限阻断。
+  - **不支持的语义**：不直接拉取/解析多媒体二进制或外链（只接已有文本描述）；不执行模型语义级间接注入推理；不信任内容自报来源或权限；未接入真实 `bridge/`、`memory` 分支与 DSH 宿主及真实 QQ 历史样本。
 - **回退与关闭保护注意**：本模块无全局副作用与持久化变更，回退只需移除调用方引用或回滚本分支。**关闭保护或回退时严禁直接跳过滤网将未核准外部内容或跨区记忆原样放行**，应切换为保守阻断占位或保留单阶段出口过滤（`guardOutbound`）兜底。

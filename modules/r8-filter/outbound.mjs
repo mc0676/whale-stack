@@ -317,11 +317,12 @@ function findHoldIndex(buffer) {
     }
   }
 
-  // If buffer ends with a newline right after an Error:/Traceback header, hold that header line
-  // until the next chunk reveals whether a stack frame follows.
-  if (lastNewline === buffer.length - 1 && lastNewline > 0) {
-    const prevNewline = buffer.lastIndexOf('\n', lastNewline - 1);
-    const completedLine = buffer.slice(prevNewline + 1, lastNewline);
+  // If buffer ends with a newline right after an Error:/Traceback header, OR if the held
+  // trailing line follows an Error:/Traceback header, hold that header line until stack frames settle.
+  const checkHeaderBeforeNewline = (nlIdx) => {
+    if (nlIdx <= 0) return;
+    const prevNewline = buffer.lastIndexOf('\n', nlIdx - 1);
+    const completedLine = buffer.slice(prevNewline + 1, nlIdx);
     if (
       /^\s*(?:TypeError|ReferenceError|SyntaxError|RangeError|Error):\s*[^\n]*$/.test(
         completedLine,
@@ -333,6 +334,9 @@ function findHoldIndex(buffer) {
         holdAt = headerStart;
       }
     }
+  };
+  if (lastNewline >= 0 && holdAt <= lastNewline + 1) {
+    checkHeaderBeforeNewline(lastNewline);
   }
 
   // 5. Hold trailing ASCII/secret/email/phone/URL token so no prefix is irreversibly emitted
