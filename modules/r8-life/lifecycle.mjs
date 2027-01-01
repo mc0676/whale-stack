@@ -210,6 +210,7 @@ export function createShadowLifecycle(options = {}) {
   function setReviewedInterests(interests) {
     const sanitized = sanitizeInterestsSnapshot(interests);
     latestInterests = sanitized;
+    evidence.clear();
     for (const item of sanitized) {
       const pKey = makePartitionKey(item.domain, item.scopeId, item.subjectId);
       const tKey = makeTopicLockKey(pKey, item.topicKey);
@@ -588,7 +589,10 @@ export function createShadowLifecycle(options = {}) {
     return { ok: true, reason: null };
   }
 
-  function reverifyAndConfirm(proposalId, { now, authorized = true, interests } = {}) {
+  function reverifyAndConfirm(
+    proposalId,
+    { now, authorized = true, interests, requireFreshInterests = false } = {}
+  ) {
     assertPositiveMs(now, 'now');
     if (interests !== undefined) {
       setReviewedInterests(interests);
@@ -625,6 +629,10 @@ export function createShadowLifecycle(options = {}) {
         executeSend: false,
         sideEffects: false,
       });
+    }
+
+    if (requireFreshInterests && interests === undefined) {
+      return cancelWithReason(proposalId, now, 'fresh_upstream_evidence_required');
     }
 
     const currentPartitionKey = makePartitionKey(

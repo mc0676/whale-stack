@@ -30,7 +30,8 @@ modules/r8-life/
 │   ├── perf-regression.test.mjs # 1k/5k 多域尾项不截断、seq 溢出、超载策略与无活动零定时器回归
 │   ├── oracle.test.mjs         # 独立真值表、故意错误变异对照、O(1) 预留不变量与多域公平性测试
 │   ├── reverify-gates.test.mjs # 确认前窗口门控矩阵（互动中、低精力、夜间静默、已解决、DND、私聊分享）
-│   └── observability.test.mjs  # 离线可观测性、故障注入归因、<4KB 脱敏摘要与数据不足拦截验收
+│   ├── observability.test.mjs  # 离线可观测性、故障注入归因、<4KB 脱敏摘要与数据不足拦截验收
+│   └── upstream-contract.test.mjs # 上游 30 日边界、空数组清旧缓存、新鲜凭证要求与异常降级测试
 └── HANDOFF.md                  # 本文档
 ```
 
@@ -58,9 +59,9 @@ modules/r8-life/
   - **确认前后预算责任**：
     - **确认前（`propose` 阶段）**：由 `createReviewedSession` 负责本地预算预留（`reservedMicroCny` 从 `remainingMicroCny` 扣减，防止并发提议超卖）；超时、取消、失败、用户打断或撤权时由 `createReviewedSession` 自动释放预留。
 - `createShadowLifecycle({ context, budget, sessionOptions })` & `runShadowSimulation({ startMs, days })` & `runLongTermSimulation({ startMs, days })`：
-  - **`setReviewedInterests(interests)` 与 `step(now)` 语义一致性**：调用 `setReviewedInterests(interests)` 会将最新脱敏兴趣快照持久保存在 `latestInterests`，随后调用 `step(now)`（不传 `{ interests }`）或 `step(now, { interests })` 均基于该快照执行决策；若改用 `ingestEvent`/`retractEvent` 则自动切回事件流模式。
+  - **`setReviewedInterests(interests)` 与 `step(now)` 语义一致性**：调用 `setReviewedInterests(interests)` 或 `step(now, { interests })` 会清空旧 `evidence` 缓存并保存最新脱敏快照（明确区分 `interests: []` 空数组与 `undefined` 未提供更新，消费 `[]` 后旧缓存绝不复活）；随后无参 `step(now)` 基于该快照决策；若改用 `ingestEvent`/`retractEvent` 则切回事件流模式。
   - **长期兴趣与动作边界**：支持 `interestHalfLifeMs` 指数衰减与 `minInterestScore` 阈值；`markTopicFeedback({ ..., kind: 'resolved' | 'not_interested', now })` 停止旧主题，仅在反馈之后收到 $\ge 2$ 条独立新 `eventIds` 时才重新考虑；`energy <= lowEnergyThreshold` 或夜间静默触发 `rest`；互动信号严格按 `(domain, scopeId, subjectId)` 分区隔离，绝不跨私聊泄漏；`suggest_private_share` 仅在 `domain.kind === 'private_chat'` 且 `allowPrivateShare === true && trustedSubject === true` 时建议且受冷却防重（绝不在 `group_chat` 或未授权/不可信私聊触发）。
-  - **执行前复核**：`reverifyAndConfirm()` 在确认前窗口内重新校验互动状态（`interacting`）、低精力休息（`energy <= lowEnergyThreshold`）、夜间静默/DND（`night_quiet_hours` / `dnd_quiet_window`）、用户反馈（`topic_dismissed`）、撤权/冷却、最新整组证据、当前权限、当前会话、成本一致性及三层预算，任一失效即取消预留并释放预算；交互结束后仅恢复仍有效计划。
+  - **执行前复核**：`reverifyAndConfirm(id, { now, authorized, interests, requireFreshInterests })` 支持通过 `requireFreshInterests: true` 强制要求新鲜上游凭证（缺 `interests` 即取消预留并返回 `fresh_upstream_evidence_required`，兼容旧调用）；同步复核互动、低精力、夜间静默/DND、已解决反馈、撤权/冷却、最新整组证据、当前权限、会话、成本一致性及三层预算。
 
 输出（`decide(now)`）：
 - 动作枚举 `LIFE_ACTIONS`：`respond_user` | `rest` | `defer` | `continue_study` | `suggest_private_share` | `idle`
@@ -84,7 +85,7 @@ modules/r8-life/
 ## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **61/61 通过**（0 失败，0 跳过）
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **64/64 通过**（0 失败，0 跳过）
 - 轻量离线可观测性验收：`node --test modules/r8-life/test/observability.test.mjs` -> **3/3 通过**（输出脱敏摘要 `< 4KB`，零新生产导出）
   - **主线可用指标**：发起/延期/放弃/打断/无需动作/提前确认拒绝/实际确认/重复计数、$O(1)$ 预留与零泄漏校验、失败原因归因（缺授权/用户打断/预算耗尽/证据撤回/撤权）及数据不足拦截（`insufficient_data`）。
   - **待补指标**：真实线上模型耗时分位、真实外部工具执行成功率及真实账本结算对账延迟（需合入主线观测面板后采集）。
@@ -110,9 +111,9 @@ modules/r8-life/
   - 实测输出（720 ticks，9 次断电重启）：`repeatRate: 0`、`userInterrupts: 60`、`idleOverhead: 0.5153`、`budgetImpact: { initialCumulativeMicroCny: 50000, spentMicroCny: 18000, remainingCumulativeMicroCny: 32000, finalReservedMicroCny: 0 }`、`actionCounts: { respond_user: 60, rest: 210, continue_study: 75, suggest_private_share: 0, defer: 4, idle: 371 }`。
 
 - **分层权威边界（已审计）**：
-  - `createLifePlanner()`（[planner.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/planner.mjs)）：底层许可/能量/冷却/预算门控，高层无法绕过。
-  - `createReviewedSession()`（[session.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/session.mjs)）：**唯一预留账本真相源**（$O(1)$ `totalReservedMicroCny` 与 `reservedByPartition` 经暴力求和不变量校验），上层不另设第二套预留计数。
-  - `createShadowLifecycle()`（[lifecycle.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/lifecycle.mjs)）与 `createLifeAdapter()`（[adapter.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-life/modules/r8-life/adapter.mjs)）：仅叠加执行前复核、三层预算与默认关闭灰度/时区勿扰，复用 `validate.mjs` 与 `reviewed.mjs` 统一校验与分区键生成。
+  - `createLifePlanner()`（[planner.mjs](planner.mjs)）：底层许可/能量/冷却/预算门控，高层无法绕过。
+  - `createReviewedSession()`（[session.mjs](session.mjs)）：**唯一预留账本真相源**（$O(1)$ `totalReservedMicroCny` 与 `reservedByPartition` 经暴力求和不变量校验），上层不另设第二套预留计数。
+  - `createShadowLifecycle()`（[lifecycle.mjs](lifecycle.mjs)）与 `createLifeAdapter()`（[adapter.mjs](adapter.mjs)）：仅叠加执行前复核、三层预算与默认关闭灰度/时区勿扰，复用 `validate.mjs` 与 `reviewed.mjs` 统一校验与分区键生成。
 
 ## 5. 未覆盖项与剩余风险
 
