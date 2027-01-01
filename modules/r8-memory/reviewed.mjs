@@ -13,6 +13,34 @@ export const REVIEWED_DOMAIN_KINDS = Object.freeze({
   PRIVATE_CHAT: 'private_chat',
 });
 
+export const DEFAULT_REVIEWED_SHORT_TERM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function isReviewedEventExpired(ev, asOf, policy = {}) {
+  if (ev.validUntil !== null && ev.validUntil !== undefined && asOf > ev.validUntil) {
+    return true;
+  }
+  if (ev.explicitRemember || ev.importantExperience || ev.protected) {
+    return false;
+  }
+  if (ev.ttlClass === 'short_term') {
+    const shortTtl =
+      typeof policy.shortTermTtlMs === 'number' &&
+      Number.isFinite(policy.shortTermTtlMs) &&
+      policy.shortTermTtlMs > 0
+        ? policy.shortTermTtlMs
+        : DEFAULT_REVIEWED_SHORT_TERM_TTL_MS;
+    return asOf - ev.timestamp >= shortTtl;
+  }
+  if (
+    typeof policy.factStaleAfterMs === 'number' &&
+    Number.isFinite(policy.factStaleAfterMs) &&
+    policy.factStaleAfterMs > 0
+  ) {
+    return asOf - ev.timestamp >= policy.factStaleAfterMs;
+  }
+  return false;
+}
+
 /**
  * Strictly validate the public event contract:
  * { version: 1, eventId, timestamp, domain: { kind, domainId, sessionId }, scopeId, subjectId, topicKey, value }
@@ -62,6 +90,17 @@ export function validateReviewedEvent(raw) {
   if (!isNonEmptyString(raw.value)) {
     return { ok: false, reason: 'invalid_value' };
   }
+  let validUntil = null;
+  if (raw.validUntil !== undefined && raw.validUntil !== null) {
+    if (
+      typeof raw.validUntil !== 'number' ||
+      !Number.isSafeInteger(raw.validUntil) ||
+      raw.validUntil <= 0
+    ) {
+      return { ok: false, reason: 'invalid_validUntil' };
+    }
+    validUntil = raw.validUntil;
+  }
 
   return {
     ok: true,
@@ -74,6 +113,10 @@ export function validateReviewedEvent(raw) {
       subjectId: raw.subjectId.trim(),
       topicKey: raw.topicKey.trim(),
       value: raw.value.trim(),
+      ttlClass: raw.ttlClass === 'short_term' || raw.ephemeral === true ? 'short_term' : 'long_term',
+      explicitRemember: Boolean(raw.explicitRemember || raw.pinned),
+      importantExperience: Boolean(raw.importantExperience || raw.importance === 'high'),
+      validUntil,
     }),
   };
 }
@@ -83,13 +126,16 @@ export function validateReviewedEvent(raw) {
  * Only `decision === 'pass'` with a valid event enters memory analysis;
  * all other decisions leave zero trace.
  */
-export function analyzeReviewed(rows, asOf) {
+export function analyzeReviewed(rows, asOf, options = {}) {
   if (!Array.isArray(rows)) {
     throw new TypeError('rows must be an array');
   }
+  const policy = options && typeof options === 'object' ? options.policy || {} : {};
+  const effectiveAsOf = asOf !== undefined ? asOf : Date.now();
 
   const evidence = [];
   const rejectedReviewed = [];
+  const expiredReviewed = [];
   const partitionMeta = new Map();
   const eventTimestampByKey = new Map();
 
@@ -111,6 +157,14 @@ export function analyzeReviewed(rows, asOf) {
     }
 
     const ev = res.value;
+    if (ev.timestamp <= effectiveAsOf && isReviewedEventExpired(ev, effectiveAsOf, policy)) {
+      expiredReviewed.push({
+        eventId: ev.eventId,
+        code: 'expired_reviewed_event',
+      });
+      continue;
+    }
+
     // Collision-free structured keys encoding full domain, scopeId, and subjectId
     const sourceDomain = JSON.stringify([
       ev.domain.kind,
@@ -147,16 +201,19 @@ export function analyzeReviewed(rows, asOf) {
       subjectId: ev.subjectId,
       topicKey: ev.topicKey,
       value: ev.value,
+      explicitRemember: ev.explicitRemember,
+      validUntil: ev.validUntil,
     });
   }
 
   const analysis = analyzeMemoryDeepening({
     memories: [],
     evidence,
-    asOf,
+    asOf: effectiveAsOf,
   });
 
   analysis.diagnostics.rejectedReviewed = rejectedReviewed;
+  analysis.diagnostics.expiredReviewed = expiredReviewed;
 
   const interests = [];
   for (const s of analysis.suggestions) {

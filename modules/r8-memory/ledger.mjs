@@ -19,7 +19,11 @@ import {
   parseTimestamp,
   validateDomainTriplet,
 } from './validate.mjs';
-import { validateReviewedEvent } from './reviewed.mjs';
+import {
+  DEFAULT_REVIEWED_SHORT_TERM_TTL_MS,
+  isReviewedEventExpired,
+  validateReviewedEvent,
+} from './reviewed.mjs';
 
 export const DEFAULT_LEDGER_LIMITS = Object.freeze({
   maxPartitions: 1000,
@@ -30,7 +34,8 @@ export const DEFAULT_LEDGER_LIMITS = Object.freeze({
 
 export const DEFAULT_LEDGER_POLICY = Object.freeze({
   consolidationMinIndependent: DEFAULT_POLICY.consolidationMinIndependent,
-  factStaleAfterMs: DEFAULT_POLICY.decayStaleAfterMs, // 30 days
+  factStaleAfterMs: null, // long-term facts do not auto-expire by default
+  shortTermTtlMs: DEFAULT_REVIEWED_SHORT_TERM_TTL_MS, // 30 days for short-term actionable evidence
   tombstoneTtlMs: 90 * 24 * 60 * 60 * 1000, // 90 days
 });
 
@@ -72,6 +77,12 @@ function normalizeLedgerPolicy(raw = {}) {
     src.factStaleAfterMs > 0
       ? src.factStaleAfterMs
       : DEFAULT_LEDGER_POLICY.factStaleAfterMs;
+  const shortTermTtlMs =
+    typeof src.shortTermTtlMs === 'number' &&
+    Number.isFinite(src.shortTermTtlMs) &&
+    src.shortTermTtlMs > 0
+      ? src.shortTermTtlMs
+      : DEFAULT_LEDGER_POLICY.shortTermTtlMs;
   const tombstoneTtlMs =
     typeof src.tombstoneTtlMs === 'number' &&
     Number.isFinite(src.tombstoneTtlMs) &&
@@ -82,6 +93,7 @@ function normalizeLedgerPolicy(raw = {}) {
   return Object.freeze({
     consolidationMinIndependent,
     factStaleAfterMs,
+    shortTermTtlMs,
     tombstoneTtlMs,
   });
 }
@@ -216,7 +228,7 @@ export function createReviewedLedger(options = {}) {
     for (const [pk, partition] of partitions.entries()) {
       for (const [topicKey, eventsMap] of partition.topics.entries()) {
         for (const [eventId, ev] of eventsMap.entries()) {
-          if (effectiveAsOf - ev.timestamp >= policy.factStaleAfterMs) {
+          if (isReviewedEventExpired(ev, effectiveAsOf, policy)) {
             eventsMap.delete(eventId);
             expiredEvents++;
           }
@@ -254,7 +266,7 @@ export function createReviewedLedger(options = {}) {
   function computeTopicStatus(eventsMap, asOf) {
     const active = [];
     for (const ev of eventsMap.values()) {
-      if (ev.timestamp <= asOf && asOf - ev.timestamp < policy.factStaleAfterMs) {
+      if (ev.timestamp <= asOf && !isReviewedEventExpired(ev, asOf, policy)) {
         active.push(ev);
       }
     }
@@ -264,7 +276,9 @@ export function createReviewedLedger(options = {}) {
 
     const distinctHashes = new Set(active.map((e) => e.valueHash));
     const conflicted = distinctHashes.size > 1;
-    const consolidated = !conflicted && active.length >= policy.consolidationMinIndependent;
+    const hasProtected = active.some((e) => e.protected);
+    const consolidated =
+      !conflicted && (hasProtected || active.length >= policy.consolidationMinIndependent);
 
     let latestTs = 0;
     const eventIds = [];
@@ -425,6 +439,9 @@ export function createReviewedLedger(options = {}) {
         eventId: ev.eventId,
         timestamp: ev.timestamp,
         valueHash: hashValue(ev.value),
+        ttlClass: ev.ttlClass,
+        protected: Boolean(ev.explicitRemember || ev.importantExperience),
+        validUntil: ev.validUntil,
       });
 
       if (ev.timestamp > partition.lastActivityTs) {
@@ -553,6 +570,9 @@ export function createReviewedLedger(options = {}) {
                 eventId: e.eventId,
                 timestamp: e.timestamp,
                 valueHash: e.valueHash,
+                ttlClass: e.ttlClass || 'long_term',
+                protected: Boolean(e.protected),
+                validUntil: e.validUntil ?? null,
               })),
           }));
 
@@ -650,6 +670,14 @@ export function createReviewedLedger(options = {}) {
               eventId: ev.eventId.trim(),
               timestamp: ev.timestamp,
               valueHash: ev.valueHash,
+              ttlClass: ev.ttlClass === 'short_term' ? 'short_term' : 'long_term',
+              protected: Boolean(ev.protected),
+              validUntil:
+                typeof ev.validUntil === 'number' &&
+                Number.isSafeInteger(ev.validUntil) &&
+                ev.validUntil > 0
+                  ? ev.validUntil
+                  : null,
             });
           }
           if (eventsMap.size > 0) {
