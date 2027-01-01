@@ -1,6 +1,39 @@
 # R8 自主生活模块 · 交接说明 (`modules/r8-life/`)
 
-独立离线 Node 24 ESM 模块（零外部依赖、无后台定时器、不执行发送、不联网、不读真实数据），用于接收兴趣、精力、未完事项、当前交互、冷却和预算，输出下一步行动建议。
+独立离线 Node 24 ESM 模块（零外部依赖、无后台定时器、不执行发送、不联网、不读真实数据），只产出只读/建议型决策，不直接执行外部工具或发送消息。
+
+## 0. 主线接入与禁用速览（上线决策审计）
+
+### 接线输入与断链默认结果
+下游接入 `createLifeAdapter` 时，需分别从**记忆**取 `interests`、从**当前平台**取行为许可（`allowStudy`/`allowPrivateShare`/`trustedSubject` 与 `domain`/`scopeId`/`subjectId`）、从**用户侧**取中断信号（`activeChannels`/`manualPaused`/`globalLurk`/`dnd`）和最新预算（`budgetContract`）。任一断链的默认结果如下：
+
+| 断链情形 | 实际默认结果 | 预留与副作用 |
+| --- | --- | --- |
+| 默认灰度开关 `enabled: false` | `action: 'idle'`, `reason: 'feature_disabled'`, `nextWakeAt: null` | `reserved: 0`, `willExecute: false` |
+| 记忆断链 / 空数组 `interests: []` | 清空旧 `evidence` 缓存，`action: 'idle'`（不复活旧缓存） | `reserved: 0`, `willExecute: false` |
+| 记忆过期（`> interestMaxAgeMs`）或冲突/撤回 | `idle`（`interest_expired`/`evidence_conflict`）或取消在途提议 | 立即释放预留至 `0` |
+| 平台未授权（`allowStudy: false, allowPrivateShare: false`） | `idle`（`permission_denied`），绝不升权或分享 | `reserved: 0`, `willExecute: false` |
+| 预算耗尽（`autonomous.micro_cny: 0`） | `defer`（`budget_exhausted`）, `nextWakeAt: null` | `reserved: 0`, 不触碰 `chatReserve` |
+| 开启 `requireFreshInterests: true` 但确认未传 `interests` | 取消提议（`fresh_upstream_evidence_required`） | 立即释放预留至 `0` |
+| 用户互动中 / 手动暂停 / 全局潜水 / DND | `respond_user` / `idle`（`manual_paused`/`global_lurk`）/ `rest`（`dnd_quiet_window`） | 取消/打断待确认提议，释放预留 |
+
+### 责任边界与安全隔离（调用方承诺 vs 模块内复核）
+- **边界区分**：`allowedEffects: ['read']` + `willExecute: false` + `executeSend: false` 仅表示**抽象只读建议**，绝非执行权限；物理平台（`domain.kind` + `domainId`）、会话窗口（`sessionId`）与隐私域（`scopeId` + `subjectId`）以完整五元组碰撞隔离键绑定，互不串扰。
+- **仅由调用方承诺**：`allowStudy`/`allowPrivateShare`/`trustedSubject` 布尔值、`activeChannels` 互动状态、`budgetContract` 余额与 `energy` 数值真实性。
+- **模块内再次硬校验**：`assertAbstractId`（拒绝邮箱/URI/密钥前缀/控制符/空白/`>128` 字符且不回显原值）、`>= 2` 独立 `eventIds`、`conflict`/`retracted` 拒绝、`session_switched`（完整五元组）、`cost_changed`、三层预算与 $O(1)$ 预留上限、`authorized: true`、互动/低精力/DND/已解决反馈与时区化勿扰。
+- **模块保证 / 主线须提供 / 自然流量待验**：
+  - 模块保证：零定时器、零外发/收费、跨重启状态一致、$O(1)$ 预留不泄漏、一键禁用即作废在途提议。
+  - 主线须提供：真实预算账本扣费（`confirm` 后调用 `settle`/`fail`）、`nextWakeAt` 宿主打点唤醒、`requireFreshInterests: true` 凭证传入与真实执行闸门。
+  - 自然流量待验：线上真实模型耗时分布、真实账本对账延迟与真实多平台并发密度下的命中率。
+
+### 最短离线验收、实跑示例、禁用回退与失败判据
+- **最短离线验收**：`node --test modules/r8-life/test/*.test.mjs`（预期 `74/74` 通过，0 失败，0 跳过）。
+- **已实跑最小接入与一键禁用示例**：
+```bash
+node --input-type=module -e "import { createLifeAdapter } from './modules/r8-life/index.mjs'; const dom = { kind: 'private_chat', domainId: 'bili', sessionId: 'bili-dm-1' }; const ctx = { domain: dom, scopeId: 'bili-ro', subjectId: 'bili-sub-1', allowStudy: true, allowPrivateShare: false, trustedSubject: false, studyCostMicroCny: 200 }; const a = createLifeAdapter({ enabled: false, timezoneOffsetMinutes: 480, dnd: { enabled: true, startHour: 23, endHour: 7 }, context: ctx, budgetContract: { autonomous: { micro_cny: 2000 }, chatReserve: { micro_cny: 1000 }, perRequestMaxMicroCny: 500 } }); const off = a.evaluate({ now: 1800000000000, interests: [] }); a.setEnabled(true); const prop = a.evaluate({ now: 1800000000100, interests: [{ domain: dom, scopeId: 'bili-ro', subjectId: 'bili-sub-1', topicKey: 't-1', timestamp: 1800000000050, eventIds: ['e1', 'e2'] }] }); a.setEnabled(false); a.setManualPaused(true, { now: 1800000000200 }); console.log(JSON.stringify({ off: off.reason, prop: prop.status, effects: prop.allowedEffects, exec: prop.willExecute, reservedAfterRollback: a.getReservedMicroCny() }));"
+```
+- **禁用与一键回退**：调用 `adapter.setEnabled(false)` + `adapter.setManualPaused(true, { now })`，立即作废全部 `pending` 提议并释放预留至 `0`。
+- **失败判据**：任一单测失败、出现 `willExecute !== false` 或 `executeSend !== false`、回退后 `getReservedMicroCny() !== 0`、或异常/快照中出现未脱敏敏感标识，即判定不可上线。
 
 ## 1. 文件结构
 
@@ -104,7 +137,7 @@ const adapter = createLifeAdapter({
 
 ## 4. 离线验收结果与可复跑数据
 
-环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
+环境：Node `v24.16.0`（离线抽象夹具）。
 - 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **74/74 通过**（0 失败，0 跳过），含 R7/B 站只读灰度开关、全约束防主动分享/抢占与一键回退不自动恢复测试。
 - 轻量离线可观测性验收：`node --test modules/r8-life/test/observability.test.mjs` -> **3/3 通过**（输出脱敏摘要 `< 4KB`，零新生产导出）
   - **主线可用指标**：发起/延期/放弃/打断/无需动作/提前确认拒绝/实际确认/重复计数、$O(1)$ 预留与零泄漏校验、失败原因归因（缺授权/用户打断/预算耗尽/证据撤回/撤权）及数据不足拦截（`insufficient_data`）。
