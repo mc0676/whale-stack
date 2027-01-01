@@ -6,21 +6,12 @@
 
 import { EPISTEMIC_STATUS, EVIDENCE_KINDS, ORIGIN_TYPES, SUGGESTION_TYPES } from './constants.mjs';
 import { analyzeMemoryDeepening } from './engine.mjs';
+import { compareStrings, isNonEmptyString, validateDomainTriplet } from './validate.mjs';
 
 export const REVIEWED_DOMAIN_KINDS = Object.freeze({
   GROUP_CHAT: 'group_chat',
   PRIVATE_CHAT: 'private_chat',
 });
-
-const ALLOWED_DOMAIN_KINDS = new Set(Object.values(REVIEWED_DOMAIN_KINDS));
-
-function isNonEmptyString(val) {
-  return typeof val === 'string' && val.trim().length > 0;
-}
-
-function compareStrings(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 /**
  * Strictly validate the public event contract:
@@ -43,17 +34,21 @@ export function validateReviewedEvent(raw) {
   ) {
     return { ok: false, reason: 'invalid_timestamp' };
   }
-  if (!raw.domain || typeof raw.domain !== 'object' || Array.isArray(raw.domain)) {
-    return { ok: false, reason: 'invalid_domain' };
-  }
-  if (!ALLOWED_DOMAIN_KINDS.has(raw.domain.kind)) {
-    return { ok: false, reason: 'invalid_domain_kind' };
-  }
-  if (!isNonEmptyString(raw.domain.domainId)) {
-    return { ok: false, reason: 'invalid_domainId' };
-  }
-  if (!isNonEmptyString(raw.domain.sessionId)) {
-    return { ok: false, reason: 'invalid_sessionId' };
+  const cleanDomain = validateDomainTriplet(raw.domain);
+  if (!cleanDomain) {
+    return {
+      ok: false,
+      reason:
+        !raw.domain || typeof raw.domain !== 'object' || Array.isArray(raw.domain)
+          ? 'invalid_domain'
+          : !REVIEWED_DOMAIN_KINDS[raw.domain.kind?.toUpperCase?.()] &&
+              raw.domain.kind !== 'group_chat' &&
+              raw.domain.kind !== 'private_chat'
+            ? 'invalid_domain_kind'
+            : !isNonEmptyString(raw.domain.domainId)
+              ? 'invalid_domainId'
+              : 'invalid_sessionId',
+    };
   }
   if (!isNonEmptyString(raw.scopeId)) {
     return { ok: false, reason: 'invalid_scopeId' };
@@ -74,11 +69,7 @@ export function validateReviewedEvent(raw) {
       version: 1,
       eventId: raw.eventId.trim(),
       timestamp: raw.timestamp,
-      domain: Object.freeze({
-        kind: raw.domain.kind,
-        domainId: raw.domain.domainId.trim(),
-        sessionId: raw.domain.sessionId.trim(),
-      }),
+      domain: cleanDomain,
       scopeId: raw.scopeId.trim(),
       subjectId: raw.subjectId.trim(),
       topicKey: raw.topicKey.trim(),

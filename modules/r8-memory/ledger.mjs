@@ -13,8 +13,13 @@
 
 import { createHash } from 'node:crypto';
 import { DEFAULT_POLICY } from './constants.mjs';
-import { parseTimestamp } from './validate.mjs';
-import { REVIEWED_DOMAIN_KINDS, validateReviewedEvent } from './reviewed.mjs';
+import {
+  compareStrings,
+  isNonEmptyString,
+  parseTimestamp,
+  validateDomainTriplet,
+} from './validate.mjs';
+import { validateReviewedEvent } from './reviewed.mjs';
 
 export const DEFAULT_LEDGER_LIMITS = Object.freeze({
   maxPartitions: 1000,
@@ -29,19 +34,10 @@ export const DEFAULT_LEDGER_POLICY = Object.freeze({
   tombstoneTtlMs: 90 * 24 * 60 * 60 * 1000, // 90 days
 });
 
-const ALLOWED_DOMAIN_KINDS = new Set(Object.values(REVIEWED_DOMAIN_KINDS));
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-
-function isNonEmptyString(val) {
-  return typeof val === 'string' && val.trim().length > 0;
-}
 
 function isNonNegativeSafeInt(val) {
   return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0;
-}
-
-function compareStrings(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function hashValue(value) {
@@ -92,19 +88,13 @@ function normalizeLedgerPolicy(raw = {}) {
 
 function validateDomainScopeSubject(obj) {
   if (!obj || typeof obj !== 'object') return null;
-  const { domain, scopeId, subjectId } = obj;
-  if (!domain || typeof domain !== 'object') return null;
-  if (!ALLOWED_DOMAIN_KINDS.has(domain.kind)) return null;
-  if (!isNonEmptyString(domain.domainId) || !isNonEmptyString(domain.sessionId)) return null;
-  if (!isNonEmptyString(scopeId) || !isNonEmptyString(subjectId)) return null;
+  const cleanDomain = validateDomainTriplet(obj.domain);
+  if (!cleanDomain) return null;
+  if (!isNonEmptyString(obj.scopeId) || !isNonEmptyString(obj.subjectId)) return null;
   return {
-    domain: {
-      kind: domain.kind,
-      domainId: domain.domainId.trim(),
-      sessionId: domain.sessionId.trim(),
-    },
-    scopeId: scopeId.trim(),
-    subjectId: subjectId.trim(),
+    domain: { ...cleanDomain },
+    scopeId: obj.scopeId.trim(),
+    subjectId: obj.subjectId.trim(),
   };
 }
 

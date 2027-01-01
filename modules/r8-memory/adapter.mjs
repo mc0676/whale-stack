@@ -8,7 +8,7 @@
  */
 
 import { EVIDENCE_KINDS, ORIGIN_TYPES } from './constants.mjs';
-import { parseTimestamp } from './validate.mjs';
+import { isNonEmptyString, parseTimestamp } from './validate.mjs';
 import { SELECTOR_CATEGORIES, selectMemorySuggestions } from './selector.mjs';
 
 export const ADAPTER_ROLES = Object.freeze({
@@ -37,10 +37,6 @@ const NON_EVIDENCE_ROLES = new Set([
   ADAPTER_ROLES.MODEL_RESTATEMENT,
   ADAPTER_ROLES.TOOL_QUERY,
 ]);
-
-function isNonEmptyString(val) {
-  return typeof val === 'string' && val.trim().length > 0;
-}
 
 function isValidPlatformActorId(val) {
   if (!isNonEmptyString(val)) return false;

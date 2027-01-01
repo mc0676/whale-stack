@@ -1,36 +1,37 @@
 # R8 记忆深化模块 · 交接说明 (`modules/r8-memory/`)
 
-独立离线 Node 24 ESM 建议引擎（零外部依赖、无网络/付费调用、无落库、不改实际注入与权重），提供：
-- `analyzeMemoryDeepening()`、`analyzeReviewed(rows, asOf)`、`createReviewedLedger(options)`、`selectMemorySuggestions(input)` / `toTrustedScope(scope)`、`runImpressionForgettingCycle(options)`、`adaptLegacyMemoryRecords()` / `compareBridgePolicies()`。
+独立离线 Node 24 ESM 建议引擎（零外部依赖、无网络/付费调用、无落库、不改实际注入与权重）。
 
-## 1. 独立真值表验收与缺陷修复 ([truth_table.test.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/test/truth_table.test.mjs))
+## 1. 公开接口与模块职责
 
-- **独立真值表与变异体校验**：手工编写不调用被测逻辑的独立真值表，并用故意错误的变异体副本验证断言可有效检出缺陷。
-- **本轮发现并修复的缺陷**（[selector.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/selector.mjs)）：
-  1. **纠错链 `A→B→C`**：此前 `selector.mjs` 仅淘汰旧 `fact`/`speculation`，未淘汰更早时间戳的旧 `corrected`（`B`），导致 `B` 与 `C` 误触发 `conflict_withheld`。现已修复为仅保留最新 `latestCorrTs` 的纠错，旧 `corrected` 记 `outdated` 淘汰。
-  2. **不同人同 ID 隔离**：此前 `selector.mjs` 的 `byId` 仅按 `id` 分组，导致同一作用域内不同 `subjectId` 共享相同 `id` 时误判冲突。现已改为按 `[subjectId, id]` 分组，不同人的同句或同 ID 互不混同。
-- **已验证覆盖结论**：
-  - 纠错链 `A→B→C`、多条独立证据只撤一条、显式遗忘与 `explicitRemember` 冲突（标记 `review_retracted_protected_memory` 人工复核）、重复回放、撤回旧版本不影响新版本、增量恢复与从头计算一致。
-  - 人物印象、标题（`topicKey`）、详情（`value`）、`interests`、派生引用（`quote`）与 `diagnostics`/快照中均无已撤回内容残留。
+- **批处理建议引擎**（[engine.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/engine.mjs)）：`analyzeMemoryDeepening({ memories, evidence, asOf, policy })` — 输出 `consolidation`、`decay`（含 `recommendedEffect: 'lower_priority'`）、`correction`、`person_impression` 建议（附 `epistemicStatus: 'fact' | 'speculation'`、`provenance`、`uncertainty`、`validUntil`）。
+- **联合验收无状态入口**（[reviewed.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/reviewed.mjs)）：`analyzeReviewed(rows, asOf)`、`validateReviewedEvent`、`REVIEWED_DOMAIN_KINDS` — 仅 `decision === 'pass'` 进入分析，附加无正文 `interests` 数组。
+- **增量可撤回账本**（[ledger.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/ledger.mjs)）：`createReviewedLedger({ snapshot, policy, limits })` — 仅存 SHA-256 `valueHash` 与元数据，支持撤回墓碑、单调淘汰水位线防复活、保守冲突暂扣、原子快照恢复及过期清理。
+- **UTF-8 预算建议选择器**（[selector.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/selector.mjs)）：`selectMemorySuggestions(input)`、`toTrustedScope(scope)`、`SELECTOR_CATEGORIES`、`OMISSION_REASONS` — 先按可信域与撤回过滤，防高频水话淹没、保持引用完整、按 `[subjectId, id]` 隔离不同人同 ID，并阻止旧字符串 `sourceDomain` 伪造新版三元组域。
+- **公开契约只读适配与闭环演练**（[adapter.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/adapter.mjs)、[lifecycle.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/lifecycle.mjs)）：`adaptLegacyMemoryRecords()`、`compareBridgePolicies()`、`runImpressionForgettingCycle()`。
 
-## 2. 可复现性能基线与优化对照
+## 2. 本轮减负收敛与边界审计
 
-环境（无标识机器信息）：`Node v24.16.0`、`win32 x64`、`12 vCPU`、PRNG 种子 `0x20270101`（[benchmark.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/bench/benchmark.mjs)）。
+- **共享校验收敛**：将分散在 `engine.mjs`、`reviewed.mjs`、`ledger.mjs`、`selector.mjs`、`adapter.mjs` 的重复工具（`isNonEmptyString`、`compareStrings`、`valuesEqual`、`validateDomainTriplet`、`ALLOWED_REVIEWED_DOMAIN_KINDS`）统一收敛至 [validate.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/validate.mjs)，保持 25 项公开导出零变更。
+- **多套策略边界审计**：
+  - **时间判定**：`reviewed.mjs` 与 `ledger.mjs` 强制正整数毫秒 `timestamp`；`engine.mjs` / `selector.mjs` / `adapter.mjs` 兼容旧版非负毫秒及 ISO 字符串。
+  - **旧字符串入口防绕过**：`selector.mjs` 显式校验 `candScope.isTriplet === (trusted.domain !== null)`，阻止旧版字符串 `sourceDomain`（如伪造序列化三元组）绕过新版 `domain` 三元组校验。
+  - **脱敏与零原文**：`interests`、`ledger.snapshot()`、`omitted`、`diagnostics` 与 `adapter` 降级记录均不回显正文。
+- **未删减保留项**：保留 `adapter.mjs` 与 `lifecycle.mjs` 及其导出以维持向后兼容与离线策略对照能力；保留 `ledger` 的 SHA-256 哈希与确定性排序以保证零原文与顺序无关性。
 
-| 场景 | 基线 p50 / p95 (ms) | 优化后 p50 / p95 (ms) | 正确性摘要 (SHA-256 前12位) |
-|---|---:|---:|---|
-| `engine_5k_mem_5k_ev` | 63.43 / 71.58 | **43.76 / 49.38** | `38c11db8db20` |
-| `engine_20k_mem_5k_ev` | 338.93 / 338.93 | **109.03 / 109.03** | `1e9c9be7d68f`（3.1x） |
-| `engine_skewed_single_topic_5k_ev` | 26.35 / 28.17 | **12.59 / 16.33** | `c43bd33fa9a3`（2.1x） |
-| `selector_5k_cjk_quotes_8k_budget` | 10.99 / 15.04 | **11.36 / 12.23** | `168631aa6428` |
-| `selector` 大预算 2,000 条全选 | 1307.07 | **15.95** | 字节数完全一致（82x） |
-| `ledger_restart_vs_full_consistency_2k` | 26.01 / 34.20 | 26.66 / 27.91 | `a861b92fea62` |
+## 3. 离线验收与性能基线
 
-## 3. 离线测试结果
+环境：`Node v24.16.0`、`win32 x64`、`12 vCPU`、种子 `0x20270101`。
 
-- `node --test modules/r8-memory/test/*.test.mjs`：**58/58 通过**（0 失败，0 跳过）。
+- `node --test modules/r8-memory/test/*.test.mjs`：**60/60 通过**（0 失败，0 跳过；含 [convergence_audit.test.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-memory/modules/r8-memory/test/convergence_audit.test.mjs) 导出快照与防绕过校验）。
+- `node modules/r8-memory/bench/benchmark.mjs`（全部 SHA-256 摘要与收敛前完全一致）：
+  - `engine_5k_mem_5k_ev`：p50 `42.92 ms` / p95 `44.20 ms`（`38c11db8db20`）
+  - `engine_20k_mem_5k_ev`：p50 `98.08 ms` / p95 `98.08 ms`（`1e9c9be7d68f`）
+  - `engine_skewed_single_topic_5k_ev`：p50 `8.88 ms` / p95 `11.05 ms`（`c43bd33fa9a3`）
+  - `selector_5k_cjk_quotes_8k_budget`：p50 `10.37 ms` / p95 `12.84 ms`（`168631aa6428`）
+  - `ledger_restart_vs_full_consistency_2k`：p50 `24.89 ms` / p95 `28.90 ms`（`a861b92fea62`）
 
-## 4. 未覆盖项与剩余风险
+## 4. 局限与回退方案
 
-- 尚未在真实集成仓中与真实 SQLite 及上下文注入管线联跑，当前仅在独立工作区完成抽象夹具与独立真值表验证。
-- 若不同人/实体在同一作用域内以**完全相同 `subjectId` + 相同 `id`** 写入不同值，仍按保守原则触发 `conflict_withheld`。
+- **局限**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时，全部验收基于抽象夹具；若发生墓碑/分区容量淘汰，单调水位线会保守拒绝 `<= cutoffTs` 的迟到历史补录。
+- **回退方案**：本模块完全隔离于 `modules/r8-memory/`，未改动 `bridge/`、`memory/` 与 `contracts/`；主线接入异常时关闭开关或移除引用即可零副作用回退。

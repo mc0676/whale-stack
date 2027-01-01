@@ -11,8 +11,42 @@ import {
   ORIGIN_TYPES,
 } from './constants.mjs';
 
-function isNonEmptyString(value) {
+export function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function compareStrings(a, b) {
+  const sa = a ?? '';
+  const sb = b ?? '';
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+export function valuesEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export const ALLOWED_REVIEWED_DOMAIN_KINDS = Object.freeze(new Set(['group_chat', 'private_chat']));
+
+export function validateDomainTriplet(domain) {
+  if (!domain || typeof domain !== 'object' || Array.isArray(domain)) {
+    return null;
+  }
+  if (
+    !ALLOWED_REVIEWED_DOMAIN_KINDS.has(domain.kind) ||
+    !isNonEmptyString(domain.domainId) ||
+    !isNonEmptyString(domain.sessionId)
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    kind: domain.kind,
+    domainId: domain.domainId.trim(),
+    sessionId: domain.sessionId.trim(),
+  });
 }
 
 export function parseTimestamp(value) {

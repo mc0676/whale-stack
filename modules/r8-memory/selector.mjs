@@ -9,11 +9,15 @@
  * Never mutates actual injection or weights.
  */
 
-import { parseTimestamp } from './validate.mjs';
-import { REVIEWED_DOMAIN_KINDS } from './reviewed.mjs';
+import {
+  compareStrings,
+  isNonEmptyString,
+  parseTimestamp,
+  validateDomainTriplet,
+  valuesEqual,
+} from './validate.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const ALLOWED_DOMAIN_KINDS = new Set(Object.values(REVIEWED_DOMAIN_KINDS));
 
 export const SELECTOR_CATEGORIES = Object.freeze({
   FACT: 'fact',
@@ -46,24 +50,8 @@ const CATEGORY_PRIORITY = Object.freeze({
   [SELECTOR_CATEGORIES.SPECULATION]: 300,
 });
 
-function isNonEmptyString(val) {
-  return typeof val === 'string' && val.trim().length > 0;
-}
-
-function compareStrings(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 function utf8Bytes(str) {
   return Buffer.byteLength(str, 'utf8');
-}
-
-function valuesEqual(a, b) {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
-    return false;
-  }
-  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /**
@@ -79,20 +67,10 @@ export function toTrustedScope(rawScope) {
   const subjectId = isNonEmptyString(rawScope.subjectId) ? rawScope.subjectId.trim() : null;
 
   if (rawScope.domain && typeof rawScope.domain === 'object') {
-    const { kind, domainId, sessionId } = rawScope.domain;
-    if (
-      !ALLOWED_DOMAIN_KINDS.has(kind) ||
-      !isNonEmptyString(domainId) ||
-      !isNonEmptyString(sessionId) ||
-      !isNonEmptyString(rawScope.scopeId)
-    ) {
+    const cleanDomain = validateDomainTriplet(rawScope.domain);
+    if (!cleanDomain || !isNonEmptyString(rawScope.scopeId)) {
       throw new Error('Invalid trustedScope: malformed domain triplet or scopeId');
     }
-    const cleanDomain = Object.freeze({
-      kind,
-      domainId: domainId.trim(),
-      sessionId: sessionId.trim(),
-    });
     const cleanScopeId = rawScope.scopeId.trim();
     return Object.freeze({
       sourceDomain: JSON.stringify([cleanDomain.kind, cleanDomain.domainId, cleanDomain.sessionId]),
@@ -118,22 +96,19 @@ export function toTrustedScope(rawScope) {
 
 function extractCandidateScope(raw) {
   if (raw.domain && typeof raw.domain === 'object') {
-    const { kind, domainId, sessionId } = raw.domain;
-    if (
-      !ALLOWED_DOMAIN_KINDS.has(kind) ||
-      !isNonEmptyString(domainId) ||
-      !isNonEmptyString(sessionId) ||
-      !isNonEmptyString(raw.scopeId)
-    ) {
+    const cleanDomain = validateDomainTriplet(raw.domain);
+    if (!cleanDomain || !isNonEmptyString(raw.scopeId)) {
       return null;
     }
     return {
-      sourceDomain: JSON.stringify([kind, domainId.trim(), sessionId.trim()]),
+      isTriplet: true,
+      sourceDomain: JSON.stringify([cleanDomain.kind, cleanDomain.domainId, cleanDomain.sessionId]),
       permissionScope: raw.scopeId.trim(),
     };
   }
   if (isNonEmptyString(raw.sourceDomain) && isNonEmptyString(raw.permissionScope)) {
     return {
+      isTriplet: false,
       sourceDomain: raw.sourceDomain.trim(),
       permissionScope: raw.permissionScope.trim(),
     };
@@ -266,9 +241,11 @@ export function selectMemorySuggestions(input = {}) {
     const candScope = extractCandidateScope(raw);
     const candSubjectId = isNonEmptyString(raw.subjectId) ? raw.subjectId.trim() : null;
     const subjectMismatch = trusted.subjectId !== null && candSubjectId !== trusted.subjectId;
+    const formatMismatch = candScope && candScope.isTriplet !== (trusted.domain !== null);
 
     if (
       !candScope ||
+      formatMismatch ||
       candScope.sourceDomain !== trusted.sourceDomain ||
       candScope.permissionScope !== trusted.permissionScope ||
       subjectMismatch

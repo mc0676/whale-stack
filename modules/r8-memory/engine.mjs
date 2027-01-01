@@ -23,25 +23,13 @@ import {
   SUGGESTION_TYPES,
 } from './constants.mjs';
 import {
+  compareStrings,
   normalizePolicy,
   parseTimestamp,
   validateEvidenceItem,
   validateMemoryItem,
+  valuesEqual,
 } from './validate.mjs';
-
-function valuesEqual(a, b) {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
-    return false;
-  }
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
-function compareStrings(a, b) {
-  const sa = a ?? '';
-  const sb = b ?? '';
-  return sa < sb ? -1 : sa > sb ? 1 : 0;
-}
 
 function determineEpistemic(items, minIndependentForFact, hasConflict = false) {
   if (hasConflict) {
