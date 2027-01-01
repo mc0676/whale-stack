@@ -292,10 +292,17 @@ export function selectMemorySuggestions(input = {}) {
       continue;
     }
 
-    const validUntil =
-      raw.validUntil !== undefined && raw.validUntil !== null
-        ? parseTimestamp(raw.validUntil)
-        : null;
+    let validUntil = null;
+    if (raw.validUntil !== undefined && raw.validUntil !== null) {
+      validUntil = parseTimestamp(raw.validUntil);
+      if (validUntil === null) {
+        recordOmission({
+          id,
+          reason: OMISSION_REASONS.INVALID_CANDIDATE,
+        });
+        continue;
+      }
+    }
     if (validUntil !== null && asOf > validUntil) {
       recordOmission({
         id,

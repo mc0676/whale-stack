@@ -10,7 +10,7 @@
 modules/r8-memory/
 ├── index.mjs       # 统一对外导出（25 项）
 ├── constants.mjs   # 冻结枚举与默认策略
-├── validate.mjs    # 抽象契约校验与无碰撞分区键
+├── validate.mjs    # 抽象契约校验、严格时间戳解析与无碰撞分区键
 ├── engine.mjs      # analyzeMemoryDeepening() 批处理建议引擎
 ├── reviewed.mjs    # analyzeReviewed() / validateReviewedRow() 联合验收接口
 ├── ledger.mjs      # createReviewedLedger() 增量账本与有界快照
@@ -19,40 +19,20 @@ modules/r8-memory/
 └── lifecycle.mjs   # runImpressionForgettingCycle() 30 天闭环演练
 ```
 
-## 2. 最小接入示例
+## 2. 严格时间解析与兼容性说明
 
-```js
-import {
-  analyzeReviewed,
-  createReviewedLedger,
-  selectMemorySuggestions,
-  toTrustedScope,
-} from './index.mjs';
+- **`parseTimestamp(value)`**（[validate.mjs](validate.mjs)）：
+  - 仅接受非负安全整数毫秒，或严格 ISO-8601 带显式时区字符串（`YYYY-MM-DDTHH:mm:ss(.sss)?(Z|[+-]HH:MM)`）。
+  - 精确校验闰年与每月天数（拒绝 `2027-02-30`、平年 `02-29`）、小时/分/秒与偏移范围、毫秒位数（<=3 位），完全不调用依赖宿主 `TZ` 的 `Date.parse`。
+  - 拒绝无时区/纯日期字符串（如 `"2027-01-01T12:00:00"`、`"2027-01-01"`），避免跨时区产生最多 13 小时歧义；`validUntil` 非法时显式拒绝，不静默清空也不替换为当前时间。
+  - **旧格式兼容风险**：若上游存在无时区历史时间字符串，需在接入层显式补全唯一时区偏移（如 `+08:00` 或 `Z`）后再传入，否则按非法时间拦截。
 
-const ledger = createReviewedLedger();
-const { interests } = ledger.ingest(reviewedRows, Date.now());
-const snap = ledger.snapshot(); // 仅含 SHA-256 哈希与元数据，零原文
+## 3. 离线验收结果
 
-const selection = selectMemorySuggestions({
-  asOf: Date.now(),
-  trustedScope: toTrustedScope({
-    domain: { kind: 'group_chat', domainId: 'd1', sessionId: 's1' },
-    scopeId: 'scope_1',
-  }),
-  query: { topicKeys: ['pref:tea'] },
-  byteBudget: 4096,
-  candidates,
-});
-```
-
-## 3. 离线验收与发版前兼容性结果
-
-- `node --test modules/r8-memory/test/*.test.mjs`：**70/70 通过**（0 失败，0 跳过）。
-  - **最小打包与路径兼容**（[packaging_compat.test.mjs](test/packaging_compat.test.mjs)）：仅复制 9 个运行时文件至含中文空格的临时目录，从任意工作目录及清空环境变量启动子进程，验证 25 项导出正常加载、零文件副作用、跨进程快照重启与正常退出。
-  - **时区与顺序稳定性**：同一匿名历史在 `UTC`、`Asia/Shanghai`、`America/Los_Angeles` 三个系统时区、UTC+8 日界（`00:00`）/日切（`04:00`）与逆序载入下输出完全一致；不可恢复旧快照 fail-closed 抛错，缺来源旧记录显式降级（`backfilledCount: 0`）。
+- `node --test modules/r8-memory/test/*.test.mjs`：**72/72 通过**（0 失败，0 跳过；含 [timestamp_strict.test.mjs](test/timestamp_strict.test.mjs) 严格日历/闰年/偏移/溢出及全入口拒错验证，以及 [packaging_compat.test.mjs](test/packaging_compat.test.mjs) 三时区/中文空格路径/跨进程重启验证）。
 - `node modules/r8-memory/bench/observability_check.mjs`：通过（296 字节 <= 4KB，`status: "pass"`，`simulatedOnly: true`）。
 
 ## 4. 未覆盖项与回退方案
 
-- **未覆盖项**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；`Date.parse` 若接收**不带时区偏移的本地日期时间字符串**仍依赖宿主时区，调用方应统一传正整数毫秒或带 `Z`/偏移的 ISO 字符串。
+- **未覆盖项**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；全部验收基于抽象夹具。
 - **回退方案**：本模块完全隔离于 `modules/r8-memory/`，未改动 `bridge/`、`memory/` 与 `contracts/`；主线接入异常时关闭开关或移除引用即可零副作用回退。

@@ -49,15 +49,52 @@ export function validateDomainTriplet(domain) {
   });
 }
 
-export function parseTimestamp(value) {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-    return value;
+const ISO_STRICT_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function daysInMonth(year, month) {
+  if (month === 2) {
+    const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return isLeap ? 29 : 28;
   }
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed) && parsed >= 0) {
-      return parsed;
+  if (month === 4 || month === 6 || month === 9 || month === 11) {
+    return 30;
+  }
+  return 31;
+}
+
+export function parseTimestamp(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const match = ISO_STRICT_RE.exec(trimmed);
+    if (!match) return null;
+
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const ms = match[7] ? Number(match[7].padEnd(3, '0')) : 0;
+
+    if (month < 1 || month > 12) return null;
+    if (day < 1 || day > daysInMonth(year, month)) return null;
+    if (hour > 23 || minute > 59 || second > 59) return null;
+
+    let offsetMs = 0;
+    if (match[8] !== 'Z') {
+      const sign = match[9] === '-' ? -1 : 1;
+      const offH = Number(match[10]);
+      const offM = Number(match[11]);
+      if (offH > 23 || offM > 59) return null;
+      offsetMs = sign * (offH * 60 + offM) * 60_000;
     }
+
+    const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, ms) - offsetMs;
+    return Number.isSafeInteger(utcMs) && utcMs >= 0 ? utcMs : null;
   }
   return null;
 }
@@ -155,9 +192,13 @@ export function validateEvidenceItem(raw) {
     }
   }
 
-  const validUntil = raw.validUntil !== undefined && raw.validUntil !== null
-    ? parseTimestamp(raw.validUntil)
-    : null;
+  let validUntil = null;
+  if (raw.validUntil !== undefined && raw.validUntil !== null) {
+    validUntil = parseTimestamp(raw.validUntil);
+    if (validUntil === null) {
+      return { ok: false, reason: 'invalid_validUntil' };
+    }
+  }
 
   const epistemicHint =
     raw.epistemicHint === EPISTEMIC_STATUS.FACT || raw.epistemicHint === EPISTEMIC_STATUS.SPECULATION
@@ -232,9 +273,13 @@ export function validateMemoryItem(raw) {
     return { ok: false, reason: 'invalid_lastVerifiedAt' };
   }
 
-  const validUntil = raw.validUntil !== undefined && raw.validUntil !== null
-    ? parseTimestamp(raw.validUntil)
-    : null;
+  let validUntil = null;
+  if (raw.validUntil !== undefined && raw.validUntil !== null) {
+    validUntil = parseTimestamp(raw.validUntil);
+    if (validUntil === null) {
+      return { ok: false, reason: 'invalid_validUntil' };
+    }
+  }
 
   const evidenceEventIds = Array.isArray(raw.evidenceEventIds)
     ? Object.freeze(raw.evidenceEventIds.filter(isNonEmptyString).map((s) => s.trim()))
