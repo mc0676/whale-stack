@@ -18,6 +18,7 @@ import { redactText } from './redact.mjs';
 const INTROSPECTION_TAG_SET = Object.freeze(
   new Set([
     'think',
+    'thinking',
     'thought',
     'reasoning',
     'reflection',

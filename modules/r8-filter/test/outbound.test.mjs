@@ -275,3 +275,19 @@ test('REPRO: Chinese introspection/tool tags and U+200B inside tag names are str
     assert.equal(res.text, safe);
   }
 });
+
+test('outbound guard strips <thinking> tags in both guardOutbound and streaming createOutboundGuard', () => {
+  const sample = 'before <thinking>internal reasoning</thinking> after';
+  const whole = guardOutbound(sample);
+  assert.equal(whole.decision, DECISIONS.REDACT);
+  assert.equal(whole.text, 'before  after');
+  assert.ok(!JSON.stringify(whole).includes('internal reasoning'));
+
+  const g = createOutboundGuard();
+  const p1 = g.push('t-thinking', 'before <think');
+  const p2 = g.push('t-thinking', 'ing>internal reasoning</thinking> after');
+  const pf = g.flush('t-thinking');
+  const streamed = p1.emitted + p2.emitted + pf.emitted;
+  assert.equal(streamed, 'before  after');
+  assert.ok(!JSON.stringify([p1, p2, pf]).includes('internal reasoning'));
+});
