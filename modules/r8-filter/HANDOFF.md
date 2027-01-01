@@ -16,8 +16,10 @@
 环境：`Node v24.16.0`（`win32 x64`），纯抽象夹具，无联网、无真实样本。
 
 - 命令：`node --test modules/r8-filter/test/*.test.mjs`
-- 结果：`tests 44 | pass 44 | fail 0 | skipped 0`（含导出与行为快照、独立真值表与突变体对照、安全防旁路与随机变形矩阵、中英文及零宽混淆内省/工具边界标签全切点回归、流式全切点与并发超限、性能基线与差分回归）。
-- 性能基线（种子 `20270101`）：流式单字符切割 P50 ~`1.1 ms`（优化前 `14.66 ms`）、128 并发回合 P50 ~`1.8 ms`（优化前 `18.51 ms`）、40 段跨段 ~20KB P50 ~`1.7 ms`、24KB 长中文 P50 ~`0.2 ms`。
+- 结果：`tests 45 | pass 45 | fail 0 | skipped 0`（含导出与行为快照、独立真值表与突变体对照、安全防旁路与随机变形矩阵、中英文及零宽混淆标签全切点回归、流式全切点与并发超限、性能基线与差分回归，以及离线可观测性验收 [observability.test.mjs](file:///C:/Users/vomag/Pictures/claude/code/whale-r8-filter/modules/r8-filter/test/observability.test.mjs)）。
+- 性能基线（种子 `20270101`）：流式单字符切割 P50 ~`0.8 ms`、128 并发回合 P50 ~`2.6 ms`、40 段跨段 ~20KB P50 ~`1.4 ms`、24KB 长中文 P50 ~`0.35 ms`。
+- **主线可用指标**（已离线就绪、摘要 < 4KB、零原文/零 ID）：`decisions`（`pass`/`redact`/`abstract`/`block`）、`degradedCount`、`streamCancelled`、`streamOverflow`、`riskRecallRate`、`falsePositiveRate`、`latencyP50Ms`/`latencyP95Ms`，及样本不足态 `status: 'insufficient_data'`。
+- **待补指标**（需主线联合验收接入后采集）：真实桥/宿主的端到端会话丢弃率、真实 QQ 历史样本误伤/漏出分布、跨进程重启后的持久化审计计数。
 
 ## 3. 局限与剩余风险
 
