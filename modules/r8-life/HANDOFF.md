@@ -31,8 +31,12 @@ modules/r8-life/
 │   ├── oracle.test.mjs         # 独立真值表、故意错误变异对照、O(1) 预留不变量与多域公平性测试
 │   ├── reverify-gates.test.mjs # 确认前窗口门控矩阵（互动中、低精力、夜间静默、已解决、DND、私聊分享）
 │   ├── observability.test.mjs  # 离线可观测性、故障注入归因、<4KB 脱敏摘要与数据不足拦截验收
-│   └── upstream-contract.test.mjs # 上游 30 日边界、空数组清旧缓存、新鲜凭证要求与异常降级测试
+│   ├── upstream-contract.test.mjs # 上游 30 日边界、空数组清旧缓存、新鲜凭证要求与异常降级测试
+│   └── packaging.test.mjs      # 最小打包、中文空格路径、跨进程重启、TZ/DST 对照与旧快照拒绝测试
 └── HANDOFF.md                  # 本文档
+
+最小运行打包必需文件（10 个纯 ESM 文件，零外部依赖、零 `node_modules`）：
+`index.mjs`、`constants.mjs`、`validate.mjs`、`state.mjs`、`planner.mjs`、`reviewed.mjs`、`session.mjs`、`lifecycle.mjs`、`longterm-sim.mjs`、`adapter.mjs`。
 ```
 
 ## 2. 输入输出与抽象数据约定
@@ -77,15 +81,27 @@ modules/r8-life/
 | B 站只读浏览（`modules/bili-adapter/index.mjs`） | `createBiliAdapter` 仅回合内 `effect: 'read'` 工具执行 | 无离线抽象阅读建议与 `nextWakeAt` | 仅输出 `kind: 'abstract_read_suggestion'`、`allowedEffects: ['read']`、`willExecute: false`，不调用真实工具 |
 | 活动信号与勿扰/提醒（`social` / `private-windows`） | 主人私聊活跃、`UTC+8` 跨日、轮询式提醒 | 缺统一 `globalLurk`、时区化 `dnd`、手动暂停与事件驱动 `nextWakeAt` | `createLifeAdapter` 统一响应 `globalLurk`、`dnd`（支持任意 `timezoneOffsetMinutes`）、`manualPaused`/`revoke`（立即作废排队与在途提议并释放预留），无活动返回 `nextWakeAt: null` |
 
-### 默认关闭的灰度设计
+### 默认关闭灰度、旧快照迁移策略与应急停止
 1. **默认关闭**：`createLifeAdapter({ enabled: false })` 默认关闭；未显式开启时 `evaluate()` 固定返回 `enabled: false, reason: 'feature_disabled', nextWakeAt: null, willExecute: false`。
 2. **只读灰度**：开启后仅输出抽象阅读建议（`allowedEffects: ['read']`），`reverifyAndConfirm()` 仍受 `enabled && !manualPaused && !globalLurk` 门控。
-3. **随时回退**：`setEnabled(false)` 或 `setManualPaused(true, { now })` 立即阻断新建议并释放全部未确认预留。
+3. **最小接入示例**：
+```js
+import { createLifeAdapter } from './modules/r8-life/index.mjs';
+const adapter = createLifeAdapter({
+  enabled: false, // 灰度期默认关闭
+  timezoneOffsetMinutes: 480,
+  dnd: { enabled: true, startHour: 23, endHour: 7 },
+  context: { domain: { kind: 'group_chat', domainId: 'd1', sessionId: 's1' }, scopeId: 'sc1', subjectId: 'sub1', allowStudy: true, studyCostMicroCny: 300 },
+  budgetContract: { autonomous: { micro_cny: 2000 }, chatReserve: { micro_cny: 1000 } },
+});
+```
+4. **旧版本快照迁移/拒绝**：当前仅支持 `version === 1`；`version !== 1` 或损坏/篡改快照一律 fail-closed 抛 `TypeError` 并原子保护现有状态，不自动降级迁移，由外层重建空白会话。
+5. **应急停止**：调用 `adapter.setEnabled(false)` 或 `adapter.setManualPaused(true, { now })`（及 `adapter.revoke(...)`）立即作废全部 `pending` 提议并释放预留至 `0`。
 
 ## 4. 离线验收结果与可复跑数据
 
 环境：Node `v24.16.0`（Windows PowerShell，仅离线抽象夹具）。
-- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **64/64 通过**（0 失败，0 跳过）
+- 全量测试：`node --test modules/r8-life/test/*.test.mjs` -> **67/67 通过**（0 失败，0 跳过），含最小打包、中文空格路径、跨进程重启与 `UTC`/`Asia/Shanghai`/`America/New_York` DST 对照。
 - 轻量离线可观测性验收：`node --test modules/r8-life/test/observability.test.mjs` -> **3/3 通过**（输出脱敏摘要 `< 4KB`，零新生产导出）
   - **主线可用指标**：发起/延期/放弃/打断/无需动作/提前确认拒绝/实际确认/重复计数、$O(1)$ 预留与零泄漏校验、失败原因归因（缺授权/用户打断/预算耗尽/证据撤回/撤权）及数据不足拦截（`insufficient_data`）。
   - **待补指标**：真实线上模型耗时分位、真实外部工具执行成功率及真实账本结算对账延迟（需合入主线观测面板后采集）。
