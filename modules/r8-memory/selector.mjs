@@ -305,6 +305,23 @@ export function selectMemorySuggestions(input = {}) {
       continue;
     }
 
+    if (raw.ttlClass !== undefined && raw.ttlClass !== null) {
+      if (raw.ttlClass !== 'long_term' && raw.ttlClass !== 'short_term') {
+        recordOmission({
+          id,
+          reason: OMISSION_REASONS.INVALID_CANDIDATE,
+        });
+        continue;
+      }
+      if (raw.ttlClass === 'long_term' && raw.ephemeral === true) {
+        recordOmission({
+          id,
+          reason: OMISSION_REASONS.INVALID_CANDIDATE,
+        });
+        continue;
+      }
+    }
+
     const isShortTerm = raw.ttlClass === 'short_term' || raw.ephemeral === true;
     if (
       isShortTerm &&

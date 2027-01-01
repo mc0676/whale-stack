@@ -102,6 +102,19 @@ export function validateReviewedEvent(raw) {
     validUntil = raw.validUntil;
   }
 
+  let ttlClass = 'long_term';
+  if (raw.ttlClass !== undefined && raw.ttlClass !== null) {
+    if (raw.ttlClass !== 'long_term' && raw.ttlClass !== 'short_term') {
+      return { ok: false, reason: 'invalid_ttlClass' };
+    }
+    if (raw.ttlClass === 'long_term' && raw.ephemeral === true) {
+      return { ok: false, reason: 'conflicting_ttlClass' };
+    }
+    ttlClass = raw.ttlClass;
+  } else if (raw.ephemeral === true) {
+    ttlClass = 'short_term';
+  }
+
   return {
     ok: true,
     value: Object.freeze({
@@ -113,12 +126,27 @@ export function validateReviewedEvent(raw) {
       subjectId: raw.subjectId.trim(),
       topicKey: raw.topicKey.trim(),
       value: raw.value.trim(),
-      ttlClass: raw.ttlClass === 'short_term' || raw.ephemeral === true ? 'short_term' : 'long_term',
+      ttlClass,
       explicitRemember: Boolean(raw.explicitRemember || raw.pinned),
       importantExperience: Boolean(raw.importantExperience || raw.importance === 'high'),
       validUntil,
     }),
   };
+}
+
+export function validateReviewedRow(row) {
+  if (row.ttlClass !== undefined) {
+    if (
+      row.event &&
+      typeof row.event === 'object' &&
+      row.event.ttlClass !== undefined &&
+      row.event.ttlClass !== row.ttlClass
+    ) {
+      return { ok: false, reason: 'conflicting_ttlClass' };
+    }
+    return { ok: false, reason: 'misplaced_ttlClass_on_row' };
+  }
+  return validateReviewedEvent(row.event);
 }
 
 /**
@@ -146,7 +174,7 @@ export function analyzeReviewed(rows, asOf, options = {}) {
       continue;
     }
 
-    const res = validateReviewedEvent(row.event);
+    const res = validateReviewedRow(row);
     if (!res.ok) {
       rejectedReviewed.push({
         index: i,

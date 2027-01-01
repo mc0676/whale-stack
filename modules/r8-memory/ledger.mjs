@@ -22,7 +22,7 @@ import {
 import {
   DEFAULT_REVIEWED_SHORT_TERM_TTL_MS,
   isReviewedEventExpired,
-  validateReviewedEvent,
+  validateReviewedRow,
 } from './reviewed.mjs';
 
 export const DEFAULT_LEDGER_LIMITS = Object.freeze({
@@ -361,7 +361,7 @@ export function createReviewedLedger(options = {}) {
       if (!row || typeof row !== 'object' || row.decision !== 'pass') {
         continue;
       }
-      const res = validateReviewedEvent(row.event);
+      const res = validateReviewedRow(row);
       if (!res.ok) {
         diagnostics.rejectedReviewed.push({
           index: i,
@@ -665,6 +665,13 @@ export function createReviewedLedger(options = {}) {
               !SHA256_HEX_RE.test(ev.valueHash)
             ) {
               throw new Error('Invalid ledger snapshot: malformed event record');
+            }
+            if (
+              ev.ttlClass !== undefined &&
+              ev.ttlClass !== 'long_term' &&
+              ev.ttlClass !== 'short_term'
+            ) {
+              throw new Error('Invalid ledger snapshot: invalid ttlClass');
             }
             eventsMap.set(ev.eventId.trim(), {
               eventId: ev.eventId.trim(),
