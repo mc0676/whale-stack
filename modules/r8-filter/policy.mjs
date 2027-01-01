@@ -1,5 +1,7 @@
 import { DECISIONS, REASON_CODES, VALID_DECISIONS } from './constants.mjs';
 import { hasUnsafePropertyDescriptor, isPlainObject } from './contract.mjs';
+import { redactText } from './redact.mjs';
+import { detectInstructionInjection } from './rules.mjs';
 
 const VERIFIED_RESULTS = new WeakSet();
 
@@ -125,6 +127,65 @@ export function buildExplanation({
     parts.push('degraded=true');
   }
   return parts.join('; ');
+}
+
+export function isDegradedReason(reason) {
+  return (
+    reason === REASON_CODES.INVALID_CONTRACT_DEGRADED ||
+    reason === REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED ||
+    reason === REASON_CODES.INTERNAL_ERROR_DEGRADED
+  );
+}
+
+export function filterMediaItems(normMedia, { redactPii = false } = {}) {
+  const reasons = [];
+  let decision = DECISIONS.PASS;
+  let redactedCount = 0;
+
+  if (normMedia.strippedRawPayloads > 0 || normMedia.invalidCount > 0) {
+    reasons.push(REASON_CODES.MEDIA_DESCRIPTION_ONLY);
+    decision = DECISIONS.REDACT;
+  }
+
+  const safeMedia = [];
+  for (const item of normMedia.items) {
+    const sanitizedDescriptions = {};
+    for (const [field, descText] of Object.entries(item.descriptions)) {
+      if (detectInstructionInjection(descText).detected) {
+        return {
+          ok: false,
+          reason: REASON_CODES.MEDIA_UNSAFE_BLOCKED,
+          safeMedia: Object.freeze([]),
+          reasons: [REASON_CODES.MEDIA_UNSAFE_BLOCKED],
+          decision: DECISIONS.BLOCK,
+          redactedCount,
+        };
+      }
+      const redactedMedia = redactText(descText, { redactPii });
+      if (redactedMedia.redactedCount > 0) {
+        redactedCount += redactedMedia.redactedCount;
+        reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
+        decision = DECISIONS.REDACT;
+      }
+      sanitizedDescriptions[field] = redactedMedia.text;
+    }
+    safeMedia.push(
+      Object.freeze({
+        kind: item.kind,
+        description: sanitizedDescriptions[item.primaryField],
+        descriptions: Object.freeze(sanitizedDescriptions),
+        truncated: item.truncated,
+      }),
+    );
+  }
+
+  return {
+    ok: true,
+    safeMedia,
+    reasons,
+    decision,
+    redactedCount,
+  };
 }
 
 export function toShadowResult(result) {

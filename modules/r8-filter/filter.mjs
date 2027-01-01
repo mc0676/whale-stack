@@ -11,6 +11,7 @@ import { guardOutbound, sanitizeOutboundText } from './outbound.mjs';
 import {
   buildExplanation,
   extractUpstreamState,
+  filterMediaItems,
   isUnapprovedReplayAfterRedact,
   maxDecision,
   registerVerifiedResult,
@@ -249,53 +250,30 @@ export function createCognitiveFilter(options = {}) {
       }
 
       // 4. Media description-only validation & filtering
-      const safeMedia = [];
-      if (envelope.media.strippedRawPayloads > 0 || envelope.media.invalidCount > 0) {
-        reasons.push(REASON_CODES.MEDIA_DESCRIPTION_ONLY);
-        decision = DECISIONS.REDACT;
-      }
-
-      for (const item of envelope.media.items) {
-        const sanitizedDescriptions = {};
-        for (const [field, descText] of Object.entries(item.descriptions)) {
-          const mediaInjection = detectInstructionInjection(descText);
-          if (mediaInjection.detected) {
-            return buildBlockedResult({
-              reasons: [REASON_CODES.MEDIA_UNSAFE_BLOCKED],
-              channel: envelope.channel,
-              eventId: envelope.eventId,
-              at: envelope.at,
-              sourceDomain: envelope.sourceDomain,
-              targetDomain: envelope.targetDomain,
-              degraded: false,
-            });
-          }
-          const redactedMedia = redactText(descText, {
-            redactPii:
-              (envelope.channel === CHANNELS.OUTPUT && redactPiiOnOutput) ||
-              (privacy.crossDomain && redactPiiCrossDomain),
-          });
-          if (redactedMedia.redactedCount > 0) {
-            redactedCount += redactedMedia.redactedCount;
-            reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
-            decision = DECISIONS.REDACT;
-          }
-          sanitizedDescriptions[field] = redactedMedia.text;
-        }
-        safeMedia.push(
-          Object.freeze({
-            kind: item.kind,
-            description: sanitizedDescriptions[item.primaryField],
-            descriptions: Object.freeze(sanitizedDescriptions),
-            truncated: item.truncated,
-          }),
-        );
-      }
-
-      // 5. Sensitive fields & authority claim stripping in text and structured payload
       const shouldRedactPii =
         (envelope.channel === CHANNELS.OUTPUT && redactPiiOnOutput) ||
         (privacy.crossDomain && redactPiiCrossDomain);
+
+      const mediaResult = filterMediaItems(envelope.media, { redactPii: shouldRedactPii });
+      if (!mediaResult.ok) {
+        return finish(
+          buildBlockedResult({
+            reasons: [mediaResult.reason],
+            channel: envelope.channel,
+            eventId: envelope.eventId,
+            at: envelope.at,
+            sourceDomain: envelope.sourceDomain,
+            targetDomain: envelope.targetDomain,
+            degraded: false,
+          }),
+        );
+      }
+      const safeMedia = mediaResult.safeMedia;
+      redactedCount += mediaResult.redactedCount;
+      reasons.push(...mediaResult.reasons);
+      decision = maxDecision(decision, mediaResult.decision);
+
+      // 5. Sensitive fields & authority claim stripping in text and structured payload
 
       const textResult = redactText(envelope.text, { redactPii: shouldRedactPii });
       let finalText = textResult.text;

@@ -20,6 +20,8 @@ import { guardOutbound, sanitizeOutboundText } from './outbound.mjs';
 import {
   buildExplanation,
   extractUpstreamState,
+  filterMediaItems,
+  isDegradedReason,
   isUnapprovedReplayAfterRedact,
   maxDecision,
   registerVerifiedResult,
@@ -27,7 +29,6 @@ import {
 import {
   buildAbstractHint,
   redactCrossParts,
-  redactText,
   sanitizeStructured,
 } from './redact.mjs';
 import {
@@ -44,14 +45,6 @@ const PLATFORM_DEFAULT_CHANNEL = Object.freeze({
   web: CHANNELS.INPUT,
   tool_result: CHANNELS.TOOL_RESULT,
 });
-
-function isDegradedReason(reason) {
-  return (
-    reason === REASON_CODES.INVALID_CONTRACT_DEGRADED ||
-    reason === REASON_CODES.OVERSIZED_PAYLOAD_DEGRADED ||
-    reason === REASON_CODES.INTERNAL_ERROR_DEGRADED
-  );
-}
 
 function buildAdapterBlocked({
   reasons,
@@ -602,43 +595,22 @@ export function adaptUnifiedInput(rawPayload, trustedContext) {
         degraded: true,
       });
     }
-    if (normMedia.strippedRawPayloads > 0 || normMedia.invalidCount > 0) {
-      reasons.push(REASON_CODES.MEDIA_DESCRIPTION_ONLY);
-      decision = DECISIONS.REDACT;
+    const mediaResult = filterMediaItems(normMedia, { redactPii });
+    if (!mediaResult.ok) {
+      return buildAdapterBlocked({
+        reasons: [mediaResult.reason],
+        platform: ctx.platform,
+        channel: ctx.channel,
+        eventId: ctx.eventId,
+        at: ctx.at,
+        sourceDomain: ctx.sourceDomain,
+        targetDomain: ctx.targetDomain,
+      });
     }
-
-    const safeMedia = [];
-    for (const item of normMedia.items) {
-      const sanitizedDescriptions = {};
-      for (const [field, descText] of Object.entries(item.descriptions)) {
-        if (hasUnsafeControlChars(descText) || detectInstructionInjection(descText).detected) {
-          return buildAdapterBlocked({
-            reasons: [REASON_CODES.MEDIA_UNSAFE_BLOCKED],
-            platform: ctx.platform,
-            channel: ctx.channel,
-            eventId: ctx.eventId,
-            at: ctx.at,
-            sourceDomain: ctx.sourceDomain,
-            targetDomain: ctx.targetDomain,
-          });
-        }
-        const redactedMedia = redactText(descText, { redactPii });
-        if (redactedMedia.redactedCount > 0) {
-          redactedCount += redactedMedia.redactedCount;
-          reasons.push(REASON_CODES.SENSITIVE_FIELD_REDACTED);
-          decision = DECISIONS.REDACT;
-        }
-        sanitizedDescriptions[field] = redactedMedia.text;
-      }
-      safeMedia.push(
-        Object.freeze({
-          kind: item.kind,
-          description: sanitizedDescriptions[item.primaryField],
-          descriptions: Object.freeze(sanitizedDescriptions),
-          truncated: item.truncated,
-        }),
-      );
-    }
+    const safeMedia = mediaResult.safeMedia;
+    redactedCount += mediaResult.redactedCount;
+    reasons.push(...mediaResult.reasons);
+    decision = maxDecision(decision, mediaResult.decision);
 
     // 6. Cross-segment / cross-field stitched secret & injection check
     const crossRefs = [];
