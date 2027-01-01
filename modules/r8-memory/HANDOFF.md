@@ -10,7 +10,7 @@
 modules/r8-memory/
 ├── index.mjs       # 统一对外导出（25 项）
 ├── constants.mjs   # 冻结枚举与默认策略
-├── validate.mjs    # 抽象契约校验、严格时间戳解析与无碰撞分区键
+├── validate.mjs    # 抽象契约校验、严格时间戳解析、安全抽象 ID 脱敏与无碰撞分区键
 ├── engine.mjs      # analyzeMemoryDeepening() 批处理建议引擎
 ├── reviewed.mjs    # analyzeReviewed() / validateReviewedRow() 联合验收接口
 ├── ledger.mjs      # createReviewedLedger() 增量账本与有界快照
@@ -19,20 +19,17 @@ modules/r8-memory/
 └── lifecycle.mjs   # runImpressionForgettingCycle() 30 天闭环演练
 ```
 
-## 2. 严格时间解析与兼容性说明
+## 2. 隐私脱敏与诊断收敛 ([privacy_sentinel.test.mjs](test/privacy_sentinel.test.mjs))
 
-- **`parseTimestamp(value)`**（[validate.mjs](validate.mjs)）：
-  - 仅接受非负安全整数毫秒，或严格 ISO-8601 带显式时区字符串（`YYYY-MM-DDTHH:mm:ss(.sss)?(Z|[+-]HH:MM)`）。
-  - 精确校验闰年与每月天数（拒绝 `2027-02-30`、平年 `02-29`）、小时/分/秒与偏移范围、毫秒位数（<=3 位），完全不调用依赖宿主 `TZ` 的 `Date.parse`。
-  - 拒绝无时区/纯日期字符串（如 `"2027-01-01T12:00:00"`、`"2027-01-01"`），避免跨时区产生最多 13 小时歧义；`validUntil` 非法时显式拒绝，不静默清空也不替换为当前时间。
-  - **旧格式兼容风险**：若上游存在无时区历史时间字符串，需在接入层显式补全唯一时区偏移（如 `+08:00` 或 `Z`）后再传入，否则按非法时间拦截。
+- **不可见域、撤回、未验证与非法候选**：`selectMemorySuggestions()` 的 `omitted` 仅输出安全临时编号（`ref: 'cand_' + i`）与 `reason`，绝不回显原始 `id`（如邮箱）、`subjectId`、`topicKey`、`value` 或 `quote`；同类 `engine.mjs`、`ledger.mjs`、`adapter.mjs` 诊断与追溯输出均通过 `safeAbstractId()`（仅放行 `/^[A-Za-z0-9_.:-]{1,64}$/` 安全抽象 ID）脱敏。
+- **保留可信合法抽象 ID 兼容性**：常规抽象 ID（如 `c_core_2`、`e1`、`legacy_no_prov`）在域内正常保留，不破坏既有集成与测试契约。
 
 ## 3. 离线验收结果
 
-- `node --test modules/r8-memory/test/*.test.mjs`：**72/72 通过**（0 失败，0 跳过；含 [timestamp_strict.test.mjs](test/timestamp_strict.test.mjs) 严格日历/闰年/偏移/溢出及全入口拒错验证，以及 [packaging_compat.test.mjs](test/packaging_compat.test.mjs) 三时区/中文空格路径/跨进程重启验证）。
+- `node --test modules/r8-memory/test/*.test.mjs`：**74/74 通过**（0 失败，0 跳过；含 [privacy_sentinel.test.mjs](test/privacy_sentinel.test.mjs) 异常邮箱/跨域同名/多语种全 JSON 哨兵验证、[timestamp_strict.test.mjs](test/timestamp_strict.test.mjs) 严格时间解析与 [packaging_compat.test.mjs](test/packaging_compat.test.mjs) 三时区/中文空格路径/跨进程重启验证）。
 - `node modules/r8-memory/bench/observability_check.mjs`：通过（296 字节 <= 4KB，`status: "pass"`，`simulatedOnly: true`）。
 
 ## 4. 未覆盖项与回退方案
 
-- **未覆盖项**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；全部验收基于抽象夹具。
+- **未覆盖项**：尚未接入真实集成仓 SQLite（`memory_graph.py` / `verified_evidence.py`）与 `bridge/` 运行时；主线接入时若上游传入含特殊字符的域内合法 ID，需在诊断消费侧适配安全 `ref` 编号。
 - **回退方案**：本模块完全隔离于 `modules/r8-memory/`，未改动 `bridge/`、`memory/` 与 `contracts/`；主线接入异常时关闭开关或移除引用即可零副作用回退。

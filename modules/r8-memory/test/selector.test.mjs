@@ -324,5 +324,5 @@ test('counterexamples: zero byteBudget, correction supersedes old fact, retracte
   assert.equal(res.selected.length, 1);
   assert.equal(res.selected[0].id, 'new_correction');
   assert.ok(res.omitted.some((o) => o.id === 'old_wrong_fact' && o.reason === 'outdated'));
-  assert.ok(res.omitted.some((o) => o.id === 'quoted_retracted' && o.reason === 'retracted'));
+  assert.ok(res.omitted.some((o) => o.reason === 'retracted' && !('id' in o)));
 });

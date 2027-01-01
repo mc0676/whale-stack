@@ -26,6 +26,7 @@ import {
   compareStrings,
   normalizePolicy,
   parseTimestamp,
+  safeAbstractId,
   validateEvidenceItem,
   validateMemoryItem,
   valuesEqual,
@@ -153,9 +154,9 @@ export function analyzeMemoryDeepening(input = {}) {
     const ev = res.value;
     if (ev.timestamp > asOf) {
       diagnostics.futureEvents.push({
-        eventId: ev.eventId,
-        sourceDomain: ev.sourceDomain,
-        permissionScope: ev.permissionScope,
+        eventId: safeAbstractId(ev.eventId, `ev_future_${i}`),
+        sourceDomain: safeAbstractId(ev.sourceDomain, 'redacted_domain'),
+        permissionScope: safeAbstractId(ev.permissionScope, 'redacted_scope'),
         timestamp: ev.timestamp,
         asOf,
         code: DIAGNOSTIC_CODES.FUTURE_EVIDENCE,
@@ -238,15 +239,8 @@ export function analyzeMemoryDeepening(input = {}) {
       const samePartitionMem = memoryByPartitionAndId.get(pk)?.get(refMemId);
       const allMemPartitions = memoryPartitionsById.get(refMemId);
       if (!samePartitionMem && allMemPartitions && allMemPartitions.size > 0) {
-        const [firstOtherPk] = allMemPartitions;
-        const otherMem = memoryByPartitionAndId.get(firstOtherPk)?.get(refMemId);
         diagnostics.isolationViolations.push({
-          eventId: ev.eventId,
-          sourceDomain: ev.sourceDomain,
-          permissionScope: ev.permissionScope,
-          targetMemoryId: refMemId,
-          targetSourceDomain: otherMem?.sourceDomain ?? null,
-          targetPermissionScope: otherMem?.permissionScope ?? null,
+          ref: safeAbstractId(ev.eventId, 'ev_redacted'),
           code: DIAGNOSTIC_CODES.CROSS_DOMAIN_TARGET_BLOCKED,
         });
         continue;
@@ -258,10 +252,7 @@ export function analyzeMemoryDeepening(input = {}) {
         samePartitionMem.subjectId !== ev.subjectId
       ) {
         diagnostics.rejectedEvidence.push({
-          eventId: ev.eventId,
-          sourceDomain: ev.sourceDomain,
-          permissionScope: ev.permissionScope,
-          targetMemoryId: refMemId,
+          ref: safeAbstractId(ev.eventId, 'ev_redacted'),
           code: DIAGNOSTIC_CODES.SUBJECT_MISMATCH,
           reason: 'target_memory_subject_mismatch',
         });
@@ -277,10 +268,7 @@ export function analyzeMemoryDeepening(input = {}) {
         const targetPartitions = eventIdPartitions.get(targetEventId);
         if (targetPartitions && !targetPartitions.has(pk)) {
           diagnostics.isolationViolations.push({
-            eventId: ev.eventId,
-            sourceDomain: ev.sourceDomain,
-            permissionScope: ev.permissionScope,
-            targetEventId,
+            ref: safeAbstractId(ev.eventId, 'ev_redacted'),
             code: DIAGNOSTIC_CODES.CROSS_DOMAIN_RETRACTION_BLOCKED,
           });
           continue;
@@ -619,9 +607,7 @@ export function analyzeMemoryDeepening(input = {}) {
     for (const ev of remaining) {
       if (ev.topicKey === null) {
         diagnostics.rejectedEvidence.push({
-          eventId: ev.eventId,
-          sourceDomain: ev.sourceDomain,
-          permissionScope: ev.permissionScope,
+          ref: safeAbstractId(ev.eventId, 'ev_redacted'),
           code: DIAGNOSTIC_CODES.MISSING_TOPIC_KEY,
           reason: 'untargeted_evidence_missing_topicKey',
         });

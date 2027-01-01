@@ -8,7 +8,7 @@
  */
 
 import { EVIDENCE_KINDS, ORIGIN_TYPES } from './constants.mjs';
-import { isNonEmptyString, parseTimestamp } from './validate.mjs';
+import { isNonEmptyString, parseTimestamp, safeAbstractId } from './validate.mjs';
 import { SELECTOR_CATEGORIES, selectMemorySuggestions } from './selector.mjs';
 
 export const ADAPTER_ROLES = Object.freeze({
@@ -86,25 +86,26 @@ export function adaptLegacyMemoryRecords(records = [], options = {}) {
     }
 
     const id = raw.id.trim();
+    const safeId = safeAbstractId(id, `rec_${i}`);
     const role = raw.eventRole;
 
     // 1. Revoked / retired / inactive -> exclude immediately
     if (raw.revoked === true || raw.retired === 1 || raw.is_active === 0) {
-      excludedRevoked.push({ id, reason: 'revoked_or_retired' });
-      traceability.push({ id, role, status: 'excluded', reason: 'revoked_or_retired' });
+      excludedRevoked.push({ id: safeId, reason: 'revoked_or_retired' });
+      traceability.push({ id: safeId, role, status: 'excluded', reason: 'revoked_or_retired' });
       continue;
     }
 
     // 2. Non-evidence roles (retrieval, injection, token_hit, bridge, model, tool)
     if (NON_EVIDENCE_ROLES.has(role)) {
-      nonEvidenceIgnored.push({ id, role, reason: 'non_independent_role' });
-      traceability.push({ id, role, status: 'ignored_non_evidence', reason: 'non_independent_role' });
+      nonEvidenceIgnored.push({ id: safeId, role, reason: 'non_independent_role' });
+      traceability.push({ id: safeId, role, status: 'ignored_non_evidence', reason: 'non_independent_role' });
       continue;
     }
 
     if (!INDEPENDENT_ROLES.has(role)) {
-      downgraded.push({ id, reason: 'unknown_event_role', epistemicStatus: 'speculation' });
-      traceability.push({ id, role, status: 'downgraded', reason: 'unknown_event_role' });
+      downgraded.push({ id: safeId, reason: 'unknown_event_role', epistemicStatus: 'speculation' });
+      traceability.push({ id: safeId, role, status: 'downgraded', reason: 'unknown_event_role' });
       continue;
     }
 
@@ -114,23 +115,24 @@ export function adaptLegacyMemoryRecords(records = [], options = {}) {
     const scopeCheck = normalizeScopeFromLegacy(raw.source, raw.origin_chat);
     if (ts === null || !hasSeq || !scopeCheck.ok) {
       const reason = !scopeCheck.ok ? scopeCheck.reason : 'missing_provenance';
-      downgraded.push({ id, reason, epistemicStatus: 'speculation', backfilled: false });
-      traceability.push({ id, role, status: 'downgraded', reason });
+      downgraded.push({ id: safeId, reason, epistemicStatus: 'speculation', backfilled: false });
+      traceability.push({ id: safeId, role, status: 'downgraded', reason });
       continue;
     }
 
     const scope = scopeCheck.scope;
+    const safeScope = safeAbstractId(scope, 'redacted_scope');
 
     // 4. Group vs private isolation: privacy=1 or is_private=true inside group scope is blocked
     const isGroupScope = scope.startsWith('group:');
     if (isGroupScope && (raw.privacy === 1 || raw.is_private === true)) {
       downgraded.push({
-        id,
-        scope,
+        id: safeId,
+        scope: safeScope,
         reason: 'mixed_group_private_blocked',
         epistemicStatus: 'speculation',
       });
-      traceability.push({ id, role, scope, status: 'blocked', reason: 'mixed_group_private_blocked' });
+      traceability.push({ id: safeId, role, scope: safeScope, status: 'blocked', reason: 'mixed_group_private_blocked' });
       continue;
     }
 
@@ -143,18 +145,18 @@ export function adaptLegacyMemoryRecords(records = [], options = {}) {
 
     if (!actorId) {
       downgraded.push({
-        id,
-        scope,
+        id: safeId,
+        scope: safeScope,
         reason: 'unmappable_identity',
         epistemicStatus: 'speculation',
       });
-      traceability.push({ id, role, scope, status: 'downgraded', reason: 'unmappable_identity' });
+      traceability.push({ id: safeId, role, scope: safeScope, status: 'downgraded', reason: 'unmappable_identity' });
       continue;
     }
 
     if (ts > asOf) {
-      downgraded.push({ id, scope, reason: 'future_beyond_as_of', epistemicStatus: 'speculation' });
-      traceability.push({ id, role, scope, status: 'excluded', reason: 'future_beyond_as_of' });
+      downgraded.push({ id: safeId, scope: safeScope, reason: 'future_beyond_as_of', epistemicStatus: 'speculation' });
+      traceability.push({ id: safeId, role, scope: safeScope, status: 'excluded', reason: 'future_beyond_as_of' });
       continue;
     }
 

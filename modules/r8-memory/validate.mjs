@@ -11,6 +11,15 @@ import {
   ORIGIN_TYPES,
 } from './constants.mjs';
 
+const SAFE_ABSTRACT_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+export function safeAbstractId(value, fallback = 'redacted') {
+  if (typeof value === 'string' && SAFE_ABSTRACT_ID_RE.test(value)) {
+    return value;
+  }
+  return fallback;
+}
+
 export function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }

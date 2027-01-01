@@ -13,6 +13,7 @@ import {
   compareStrings,
   isNonEmptyString,
   parseTimestamp,
+  safeAbstractId,
   validateDomainTriplet,
   valuesEqual,
 } from './validate.mjs';
@@ -234,7 +235,7 @@ export function selectMemorySuggestions(input = {}) {
     ) {
       retractedBlocked++;
       recordOmission({
-        id,
+        ref: `cand_${i}`,
         reason: OMISSION_REASONS.RETRACTED,
       });
       continue;
@@ -254,7 +255,7 @@ export function selectMemorySuggestions(input = {}) {
     ) {
       crossDomainBlocked++;
       recordOmission({
-        id,
+        ref: `cand_${i}`,
         reason: OMISSION_REASONS.CROSS_DOMAIN_ISOLATED,
       });
       continue;
@@ -262,8 +263,7 @@ export function selectMemorySuggestions(input = {}) {
 
     if (raw.verified === false || raw.isRecall === true || raw.isReinjection === true) {
       recordOmission({
-        id,
-        topicKey: isNonEmptyString(raw.topicKey) ? raw.topicKey.trim() : null,
+        ref: `cand_${i}`,
         reason: OMISSION_REASONS.UNVERIFIED_OR_RECALL,
       });
       continue;
@@ -277,7 +277,7 @@ export function selectMemorySuggestions(input = {}) {
       raw.value === undefined
     ) {
       recordOmission({
-        id,
+        ref: `cand_${i}`,
         reason: OMISSION_REASONS.INVALID_CANDIDATE,
       });
       continue;
@@ -285,8 +285,8 @@ export function selectMemorySuggestions(input = {}) {
 
     if (ts > asOf) {
       recordOmission({
-        id,
-        topicKey: raw.topicKey.trim(),
+        id: safeAbstractId(id, `cand_${i}`),
+        topicKey: safeAbstractId(raw.topicKey.trim(), 'redacted_topic'),
         reason: OMISSION_REASONS.FUTURE_BEYOND_AS_OF,
       });
       continue;
@@ -297,7 +297,7 @@ export function selectMemorySuggestions(input = {}) {
       validUntil = parseTimestamp(raw.validUntil);
       if (validUntil === null) {
         recordOmission({
-          id,
+          ref: `cand_${i}`,
           reason: OMISSION_REASONS.INVALID_CANDIDATE,
         });
         continue;
@@ -305,8 +305,8 @@ export function selectMemorySuggestions(input = {}) {
     }
     if (validUntil !== null && asOf > validUntil) {
       recordOmission({
-        id,
-        topicKey: raw.topicKey.trim(),
+        id: safeAbstractId(id, `cand_${i}`),
+        topicKey: safeAbstractId(raw.topicKey.trim(), 'redacted_topic'),
         reason: OMISSION_REASONS.OUTDATED,
       });
       continue;
@@ -315,14 +315,14 @@ export function selectMemorySuggestions(input = {}) {
     if (raw.ttlClass !== undefined && raw.ttlClass !== null) {
       if (raw.ttlClass !== 'long_term' && raw.ttlClass !== 'short_term') {
         recordOmission({
-          id,
+          ref: `cand_${i}`,
           reason: OMISSION_REASONS.INVALID_CANDIDATE,
         });
         continue;
       }
       if (raw.ttlClass === 'long_term' && raw.ephemeral === true) {
         recordOmission({
-          id,
+          ref: `cand_${i}`,
           reason: OMISSION_REASONS.INVALID_CANDIDATE,
         });
         continue;
@@ -338,8 +338,8 @@ export function selectMemorySuggestions(input = {}) {
       asOf - ts >= shortTermTtlMs
     ) {
       recordOmission({
-        id,
-        topicKey: raw.topicKey.trim(),
+        id: safeAbstractId(id, `cand_${i}`),
+        topicKey: safeAbstractId(raw.topicKey.trim(), 'redacted_topic'),
         reason: OMISSION_REASONS.OUTDATED,
       });
       continue;
@@ -579,7 +579,7 @@ export function selectMemorySuggestions(input = {}) {
   omitted.sort(
     (a, b) =>
       compareStrings(a.reason, b.reason) ||
-      compareStrings(a.id, b.id) ||
+      compareStrings(a.id ?? a.ref ?? '', b.id ?? b.ref ?? '') ||
       compareStrings(a.topicKey ?? '', b.topicKey ?? ''),
   );
 

@@ -17,6 +17,7 @@ import {
   compareStrings,
   isNonEmptyString,
   parseTimestamp,
+  safeAbstractId,
   validateDomainTriplet,
 } from './validate.mjs';
 import {
@@ -373,7 +374,7 @@ export function createReviewedLedger(options = {}) {
       const ev = res.value;
       if (ev.timestamp > asOf) {
         diagnostics.futureEvents.push({
-          eventId: ev.eventId,
+          eventId: safeAbstractId(ev.eventId, `ev_future_${i}`),
           timestamp: ev.timestamp,
           asOf,
           code: 'future_evidence_beyond_as_of',
@@ -404,7 +405,7 @@ export function createReviewedLedger(options = {}) {
 
       if (existingPart && existingPart.tombstones.has(ev.eventId)) {
         diagnostics.retractedReplayBlocked.push({
-          eventId: ev.eventId,
+          eventId: safeAbstractId(ev.eventId, 'ev_redacted'),
           code: 'retracted_replay_blocked',
         });
         continue;
@@ -412,7 +413,7 @@ export function createReviewedLedger(options = {}) {
 
       if (effectiveCutoff > 0 && ev.timestamp <= effectiveCutoff) {
         diagnostics.cutoffRejected.push({
-          eventId: ev.eventId,
+          eventId: safeAbstractId(ev.eventId, 'ev_redacted'),
           timestamp: ev.timestamp,
           cutoffTs: effectiveCutoff,
           code: 'stale_or_evicted_cutoff_rejected',
