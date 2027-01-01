@@ -349,11 +349,12 @@ export function selectMemorySuggestions(input = {}) {
       compareStrings(JSON.stringify(a.value), JSON.stringify(b.value)),
   );
 
-  // 2a. Same-ID conflict & duplicate check
+  // 2a. Same-(subjectId, id) conflict & duplicate check (different subjects with same id never collide)
   const byId = new Map();
   for (const item of inScopeCandidates) {
-    if (!byId.has(item.id)) byId.set(item.id, []);
-    byId.get(item.id).push(item);
+    const subjIdKey = JSON.stringify([item.subjectId, item.id]);
+    if (!byId.has(subjIdKey)) byId.set(subjIdKey, []);
+    byId.get(subjIdKey).push(item);
   }
 
   const afterIdCheck = [];
@@ -407,11 +408,14 @@ export function selectMemorySuggestions(input = {}) {
       const latestCorrTs = Math.max(...corrections.map((c) => c.timestamp));
       const kept = [];
       for (const it of items) {
-        if (
+        const isSupersededFactOrSpec =
           (it.category === SELECTOR_CATEGORIES.FACT ||
             it.category === SELECTOR_CATEGORIES.SPECULATION) &&
-          it.timestamp <= latestCorrTs
-        ) {
+          it.timestamp <= latestCorrTs;
+        const isOlderCorrection =
+          it.category === SELECTOR_CATEGORIES.CORRECTED && it.timestamp < latestCorrTs;
+
+        if (isSupersededFactOrSpec || isOlderCorrection) {
           recordOmission({
             id: it.id,
             category: it.category,
